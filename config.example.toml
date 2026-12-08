@@ -1,0 +1,16 @@
+[deepseek]
+base_url = "https://api.deepseek.com"
+model = "deepseek-flash"
+api_key = ""
+
+[copernicus]
+endpoint = "https://eodata.dataspace.copernicus.eu"
+bucket = "eodata"
+region = "default"
+access_key = ""
+secret_key = ""
+cache_dir = "data/cache/dem"
+
+[rag]
+model_path = './models/bge-m3'
+device = "cuda"
