@@ -3,10 +3,16 @@
 import argparse
 import json
 
-from demo import build_demo
+import sys
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] == "repair":
+        from mesh_repair.__main__ import main as repair_main
+
+        raise SystemExit(repair_main(sys.argv[2:]))
+    from demo import build_demo
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--demo", action="store_true", help="Run with simulated geometry tools")
     parser.add_argument("osm", nargs="?", default="demo.osm")

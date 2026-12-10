@@ -1,1 +1,5 @@
 /sources
+/config.local.toml
+__pycache__/
+/.venv/
+/.mesh-repair/
