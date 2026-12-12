@@ -1,1 +1,1 @@
-"""Independent LangGraph repair agents."""
+"""Planning and execution agents for surface mesh repair."""

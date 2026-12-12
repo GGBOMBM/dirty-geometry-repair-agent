@@ -1,16 +1,21 @@
-[deepseek]
-base_url = "https://api.deepseek.com"
+[execution_agent]
+base_url = ""
 model = "deepseek-flash"
 api_key = ""
-
-[copernicus]
-endpoint = "https://eodata.dataspace.copernicus.eu"
-bucket = "eodata"
-region = "default"
-access_key = ""
-secret_key = ""
-cache_dir = "data/cache/dem"
+max_calls = 24
 
 [rag]
+enabled = true
 model_path = './models/bge-m3'
 device = "cuda"
+python_executable = 'D:/coding/python/anaconda/envs/agents/python.exe'
+
+
+[repair_agent]
+# Leave all three fields blank to use the local rule-based planner.
+# base_url is an OpenAI-compatible API root, before /chat/completions.
+base_url = ""
+model = "codexMix"
+api_key = ""
+timeout_seconds = 20
+max_calls = 12

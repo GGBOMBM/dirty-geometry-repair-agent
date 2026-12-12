@@ -1,1 +1,0 @@
-"""Auditable surface mesh repair."""

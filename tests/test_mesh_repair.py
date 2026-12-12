@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -10,9 +11,14 @@ import unittest
 import meshio
 import numpy as np
 
-from mesh_repair.engine import Journal, RepairRun, run_tetgen
-from mesh_repair.geometry import Mesh, Snapshots, inspect
-from mesh_repair.tools import manifold_union_components
+from agents.workflow import RepairRun
+from agents.diagnosis import analyze_causes
+from geometry.localize import localize
+from geometry.mesh import Mesh, inspect
+from geometry.tetgen import run_tetgen
+from mcp_servers.tools import fill_small_holes, manifold_union_components
+from storage.journal import Journal
+from storage.snapshots import Snapshots
 
 
 POINTS = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0], [0., 0, 1]])
@@ -20,6 +26,27 @@ FACES = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]])
 
 
 class GeometryTests(unittest.TestCase):
+    def test_localizes_self_intersections_by_shell(self):
+        points = np.array([[0., 0, 0], [3., 0, 0], [0., 3, 0], [1., .3, 0]])
+        mesh = Mesh(points, np.array([[0, 1, 2], [1, 0, 3]]))
+        pairs = []
+        d = inspect(mesh, intersection_pairs=pairs)
+        evidence = analyze_causes(localize(mesh, pairs, d.self_intersections))
+        self.assertEqual((evidence["face_components"], evidence["same_component_pairs"],
+                          evidence["cross_component_pairs"]), (1, 1, 0))
+        self.assertIn("same_component_self_intersection", [x["cause"] for x in evidence["findings"]])
+
+    def test_coincident_boundary_is_classified_as_seam_and_not_filled(self):
+        mesh = Mesh(np.vstack((POINTS[:3], POINTS[:3])), np.array([[0, 1, 2], [3, 5, 4]]))
+        pairs = []
+        diagnostics = inspect(mesh, intersection_pairs=pairs)
+        report = analyze_causes(localize(mesh, pairs, diagnostics.self_intersections))
+        self.assertEqual(report["fillable_boundary_count"], 0)
+        self.assertEqual(pairs, [(0, 1)])
+        self.assertEqual([item["cause"] for item in report["findings"]],
+                         ["unwelded_seam", "unwelded_seam", "coincident_triangles"])
+        np.testing.assert_array_equal(fill_small_holes(mesh).faces, mesh.faces)
+
     def test_tiers_and_intersections(self):
         self.assertEqual(inspect(Mesh(POINTS, FACES)).tier, 2)
         self.assertEqual(inspect(Mesh(POINTS, FACES[:-1])).open_edges, 3)
@@ -49,12 +76,41 @@ class GeometryTests(unittest.TestCase):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_planner_aligns_t_junction_and_logs_evidence(self):
+        points = np.vstack((POINTS, [0.37, 0, 1e-6]))
+        faces = np.vstack((FACES[1:], [[1, 4, 2], [4, 0, 2]]))
+        self.assertEqual(inspect(Mesh(points, faces)).open_edges, 3)
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            config = base / "config.toml"
+            config.touch()
+            original, output = base / "input.ply", base / "output.ply"
+            meshio.write(original, meshio.Mesh(points, [("triangle", faces)]))
+            run = subprocess.run(
+                [sys.executable, "-m", "mesh_repair", str(original), "--out", str(output),
+                 "--store", str(base / "audit"), "--config", str(config),
+                 "--native-dir", str(base / "no-native")], capture_output=True, text=True, timeout=80,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            report = json.loads(run.stdout)
+            self.assertEqual(report["achieved_tier"], 2)
+            self.assertEqual(report["tool_calls"], 1)
+            np.testing.assert_array_equal(meshio.read(output).points, points)
+            log = json.loads(Path(report["run_log"]).read_text(encoding="utf-8"))
+            self.assertEqual(log["plans"][0]["actions"][0], "align_t_junction_seams")
+            self.assertEqual(log["analyses"][0]["report"]["seam_split_count"], 1)
+            self.assertIn("tool_ms", log["nodes"][1]["report"])
+
     def test_real_mcp_and_case_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             input_mesh = base / "input.ply"
+            config = base / "config.toml"
+            config.touch()
             meshio.write(input_mesh, meshio.Mesh(POINTS, [("triangle", FACES[:-1])]))
-            command = [sys.executable, "-m", "mesh_repair", str(input_mesh), "--store", str(base / "audit")]
+            command = [sys.executable, "-m", "mesh_repair", str(input_mesh),
+                       "--store", str(base / "audit"), "--config", str(config),
+                       "--native-dir", str(base / "no-native")]
             for name in ("first", "second"):
                 output = base / f"{name}.ply"
                 run = subprocess.run([*command, "--out", str(output)], capture_output=True,
@@ -73,7 +129,8 @@ class WorkflowTests(unittest.TestCase):
             partial = snapshots.save(Mesh(POINTS, FACES[:-1]))
             done = snapshots.save(Mesh(POINTS, FACES))
             with closing(sqlite3.connect(":memory:")) as db:
-                engine = RepairRun(Journal(db), snapshots, 2, 8, 2, "tetgen")
+                engine = RepairRun(Journal(db), snapshots, 2, 8, 2, "tetgen",
+                                   native_dir=Path(directory) / "no-native")
                 engine.planner.actions = lambda d: ["cleanup", "orient"] if d.faces == 2 else ["orient", "fill_small_holes"]
 
                 async def execute(action, artifact):

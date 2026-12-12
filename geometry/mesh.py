@@ -1,12 +1,10 @@
+"""Surface mesh I/O, content-addressed snapshots, and acceptance checks."""
+
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from itertools import combinations
 from pathlib import Path
-import hashlib
-import os
-import re
-import tempfile
 
 import mapbox_earcut
 import meshio
@@ -75,41 +73,6 @@ def read_mesh(path: Path) -> tuple[Mesh, list[str]]:
     return Mesh(points, np.asarray(faces, dtype=np.int64)), sorted(set(warnings))
 
 
-class Snapshots:
-    def __init__(self, root: Path):
-        self.root = root
-        self.root.mkdir(parents=True, exist_ok=True)
-
-    def save(self, mesh: Mesh) -> str:
-        points = np.asarray(mesh.points, dtype="<f8", order="C")
-        faces = np.asarray(mesh.faces, dtype="<i8", order="C")
-        digest = hashlib.sha256(f"mesh-v1:{points.shape}:{faces.shape}:".encode())
-        digest.update(memoryview(points).cast("B") if points.size else b"")
-        digest.update(memoryview(faces).cast("B") if faces.size else b"")
-        artifact = digest.hexdigest()
-        path = self.root / f"{artifact}.npz"
-        if not path.exists():
-            with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as handle:
-                temporary = Path(handle.name)
-                try:
-                    np.savez(handle, points=points, faces=faces)
-                except BaseException:
-                    handle.close()
-                    temporary.unlink(missing_ok=True)
-                    raise
-            try:
-                os.replace(temporary, path)
-            finally:
-                temporary.unlink(missing_ok=True)
-        return artifact
-
-    def load(self, artifact: str) -> Mesh:
-        if not re.fullmatch(r"[a-f0-9]{64}", artifact):
-            raise ValueError("Invalid artifact ID")
-        with np.load(self.root / f"{artifact}.npz", allow_pickle=False) as data:
-            return Mesh(data["points"], data["faces"])
-
-
 def edges(faces: np.ndarray) -> dict[tuple[int, int], list[tuple[int, bool]]]:
     result = {}
     for index, (a, b, c) in enumerate(faces.tolist()):
@@ -167,7 +130,7 @@ def _intersects(a, b, na, nb, shared):
     return lo < allowed.min() - EPS or hi > allowed.max() + EPS
 
 
-def intersections(points, faces) -> int:
+def intersections(points, faces, *, sample=None) -> int:
     triangles = points[faces]
     lower, upper = triangles.min(axis=1), triangles.max(axis=1)
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
@@ -182,6 +145,8 @@ def intersections(points, faces) -> int:
             shared = points[np.intersect1d(faces[i], faces[j], assume_unique=True)]
             if len(shared) == 3 or _intersects(triangles[i], triangles[j], normals[i], normals[j], shared):
                 count += 1
+                if sample is not None and len(sample) < 128:
+                    sample.append((int(i), int(j)))
         active.append(j)
     return count
 
@@ -208,7 +173,7 @@ class Diagnostics:
         return {**asdict(self), "tier": self.tier, "watertight": self.faces > 0 and self.open_edges == 0}
 
 
-def inspect(mesh: Mesh) -> Diagnostics:
+def inspect(mesh: Mesh, *, intersection_pairs=None) -> Diagnostics:
     if (mesh.points.ndim != 2 or mesh.points.shape[1] != 3 or not np.isfinite(mesh.points).all()
             or mesh.faces.ndim != 2 or mesh.faces.shape[1] != 3 or mesh.faces.dtype.kind not in "iu"
             or np.any(mesh.faces < 0) or np.any(mesh.faces >= len(mesh.points))):
@@ -217,12 +182,18 @@ def inspect(mesh: Mesh) -> Diagnostics:
         return Diagnostics(len(mesh.points), 0, 0, 0, 0, 0, 0, 0)
     points = mesh.normalized()
     degenerate = degenerate_mask(points, mesh.faces)
-    incidence = edges(mesh.faces[~degenerate])
+    valid_faces = mesh.faces[~degenerate]
+    incidence = edges(valid_faces)
+    sample = [] if intersection_pairs is not None else None
+    count = intersections(points, valid_faces, sample=sample)
+    if intersection_pairs is not None:
+        indices = np.flatnonzero(~degenerate)
+        intersection_pairs.extend((int(indices[a]), int(indices[b])) for a, b in sample)
     return Diagnostics(
         len(mesh.points), len(mesh.faces), int(degenerate.sum()),
         len(mesh.faces) - len(np.unique(np.sort(mesh.faces, axis=1), axis=0)),
         sum(len(items) == 1 for items in incidence.values()),
         sum(len(items) == 2 and items[0][1] == items[1][1] for items in incidence.values()),
         sum(len(items) > 2 for items in incidence.values()),
-        intersections(points, mesh.faces[~degenerate]),
+        count,
     )

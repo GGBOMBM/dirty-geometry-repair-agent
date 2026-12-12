@@ -1,17 +1,26 @@
 import argparse
 import asyncio
 from contextlib import closing
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+from time import perf_counter
+import tomllib
 
 import meshio
 
-from .engine import Journal, RepairRun
-from .geometry import Snapshots, read_mesh
+from agents.executor import ChatExecutor
+from agents.planner import ChatPlanner, PlannerConfig
+from agents.workflow import RepairRun
+from geometry.mesh import read_mesh
+from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
+from storage.embedding import BgeM3, RagConfig
+from storage.journal import Journal
+from storage.snapshots import Snapshots
 
 
 def publish(mesh, output, engine):
@@ -39,9 +48,12 @@ def main(argv=None) -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--target", type=int, choices=(2, 3), default=2)
     parser.add_argument("--store", type=Path, default=Path(".mesh-repair"))
+    parser.add_argument("--config", type=Path, help="Planner TOML file. Defaults to config.local.toml if present.")
     parser.add_argument("--budget", type=int, default=24)
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--tetgen", default="tetgen")
+    parser.add_argument("--native-dir", type=Path, default=DEFAULT_NATIVE_DIR)
+    parser.add_argument("--native-wsl", help="WSL distribution for Linux native tools on Windows.")
     parser.add_argument("--from-node", type=int, help="Start a linked run from a saved snapshot node.")
     args = parser.parse_args(argv)
     if (args.input is None) == (args.from_node is None):
@@ -52,11 +64,37 @@ def main(argv=None) -> int:
         parser.error("--out must use OBJ, STL, PLY, OFF, VTK, VTU, or MSH.")
     if args.out.exists():
         parser.error("Output already exists. Choose a new path.")
+    config_path = args.config or Path("config.local.toml")
+    try:
+        if args.config or config_path.is_file():
+            with config_path.open("rb") as file:
+                settings = tomllib.load(file)
+        else:
+            settings = {}
+        config = PlannerConfig.from_config(settings, "repair_agent")
+        executor_config = PlannerConfig.from_config(settings, "execution_agent")
+        if executor_config and config is None:
+            raise ValueError("[execution_agent] requires a configured [repair_agent]")
+        rag_config = RagConfig.from_section(settings.get("rag", {}), config_path)
+    except (OSError, ValueError) as exc:
+        parser.error(f"Invalid planner configuration: {exc}")
     store = args.store.resolve()
     snapshots = Snapshots(store / "objects")
     with closing(sqlite3.connect(store / "repair.sqlite3")) as db:
         journal = Journal(db)
-        engine = RepairRun(journal, snapshots, args.target, args.budget, args.timeout, args.tetgen)
+        engine = RepairRun(journal, snapshots, args.target, args.budget, args.timeout, args.tetgen,
+                           model_planner=ChatPlanner(config) if config else None,
+                           model_executor=ChatExecutor(executor_config) if executor_config else None,
+                           native_dir=args.native_dir, native_wsl=args.native_wsl,
+                           semantic=BgeM3(rag_config) if rag_config else None)
+        started = perf_counter()
+        log_path = store / "runs" / f"{engine.id}.json"
+        report = {"run_id": engine.id, "target": args.target,
+                  "source": str(args.input.resolve()) if args.input else f"node:{args.from_node}",
+                  "requested_output": str(args.out.resolve()),
+                  "journal": str(store / "repair.sqlite3"), "run_log": str(log_path),
+                  "started_at": datetime.now(timezone.utc).isoformat(),
+                  "native_tools": sorted(engine.native_tools)}
         try:
             origin, warnings = None, []
             if args.from_node is not None:
@@ -71,8 +109,7 @@ def main(argv=None) -> int:
                 mesh, warnings = read_mesh(args.input)
                 artifact = snapshots.save(mesh)
             winner, root_or_best = asyncio.run(engine.search(artifact, source, origin))
-            report = {"run_id": engine.id, "target": args.target, "warnings": warnings,
-                      "journal": str(store / "repair.sqlite3"), "tool_calls": len(engine.attempts)}
+            report["warnings"] = warnings
             if winner is None:
                 _, tier, tetgen = engine.validate(root_or_best.artifact)
                 engine.finish("needs_review")
@@ -86,13 +123,32 @@ def main(argv=None) -> int:
                 report.update(status="accepted", output=str(args.out.resolve()), winner_node=winner.id,
                               export_node=export_node, achieved_tier=validation["tier"],
                               replayed_case=engine.replayed_case, validation=validation)
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-            return 0 if winner else 2
-        except (ValueError, OSError, meshio.ReadError, meshio.WriteError) as exc:
+            exit_code = 0 if winner else 2
+        except KeyboardInterrupt:
+            engine.finish("interrupted")
+            report.update(status="interrupted")
+            exit_code = 130
+        except Exception as exc:
             engine.finish("failed")
-            print(json.dumps({"run_id": engine.id, "status": "failed", "error": str(exc)},
-                             ensure_ascii=False), file=sys.stderr)
-            return 1
+            report.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+            exit_code = 1
+        report.update(tool_calls=len(engine.attempts), model_calls=engine.model_calls,
+                      planner_model_replies=engine.planner_replies,
+                      executor_model_calls=engine.executor_model_calls,
+                      executor_model_replies=engine.executor_replies,
+                      planner_model=config.model if config else None,
+                      executor_model=executor_config.model if executor_config else None,
+                      agent_mode="dual_llm" if engine.dual_agents else "planner_llm" if config else "rules",
+                      elapsed_ms=round((perf_counter() - started) * 1000))
+        report["rag"] = engine.semantic.report() if engine.semantic else {"status": "disabled"}
+        try:
+            journal.write_run_log(log_path, report)
+        except OSError as exc:
+            report.update(run_log=None, log_error=str(exc))
+            exit_code = 1
+        print(json.dumps(report, ensure_ascii=False, indent=2),
+              file=sys.stderr if exit_code in (1, 130) else sys.stdout)
+        return exit_code
 
 
 if __name__ == "__main__":
