@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -16,6 +17,7 @@ import meshio
 from agents.executor import ChatExecutor
 from agents.planner import ChatPlanner, PlannerConfig
 from agents.workflow import RepairRun
+from geometry.fidelity import DEFAULT_TOLERANCE
 from geometry.mesh import read_mesh
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
 from storage import DEFAULT_LOG_DIR
@@ -38,9 +40,16 @@ def publish(mesh, output, engine):
         diagnostics, tier, tetgen = engine.validate(artifact)
         if tier < engine.target:
             raise ValueError(f"Exported mesh failed acceptance: {diagnostics.report()}, TetGen={tetgen}")
+        # The tier judges topology only; refuse to publish a surface that no longer
+        # describes the input, which a rebuild-style repair could otherwise satisfy.
+        fidelity = engine.fidelity(artifact)
+        if not engine.within_fidelity(artifact):
+            raise ValueError(
+                f"Exported mesh drifted from the input surface by {fidelity['agreement_max']:.3g} "
+                f"of the bounding-box diagonal (limit {engine.max_deviation:g}): {fidelity}")
         # Publish the complete file atomically and fail if the destination already exists.
         os.link(temporary, output)
-        return artifact, {**diagnostics.report(), "tier": tier, "tetgen": tetgen}
+        return artifact, {**diagnostics.report(), "tier": tier, "tetgen": tetgen, "fidelity": fidelity}
 
 
 def main(argv=None) -> int:
@@ -83,6 +92,10 @@ def main(argv=None) -> int:
         policy = settings.get('repair_policy', {})
         if not isinstance(policy, dict) or type(policy.get('economy', False)) is not bool:
             raise ValueError('[repair_policy].economy must be a boolean')
+        max_deviation = policy.get('max_deviation', DEFAULT_TOLERANCE)
+        if (type(max_deviation) not in (int, float) or not math.isfinite(max_deviation)
+                or max_deviation < 0):
+            raise ValueError('[repair_policy].max_deviation must be a nonnegative number')
     except (OSError, ValueError) as exc:
         parser.error(f"Invalid planner configuration: {exc}")
     store = (args.store or Path('.mesh-repair')).resolve()
@@ -97,7 +110,8 @@ def main(argv=None) -> int:
                            model_executor=ChatExecutor(executor_config) if executor_config else None,
                            native_dir=args.native_dir, native_wsl=args.native_wsl,
                            semantic=BgeM3(rag_config) if rag_config else None,
-                           economy=args.economy or policy.get('economy', False))
+                           economy=args.economy or policy.get('economy', False),
+                           max_deviation=float(max_deviation))
         started = perf_counter()
         log_path = logs / 'runs' / f'{engine.id}.json'
         worker_log = logs / 'workers' / f'{engine.id}.stderr.log'
@@ -119,6 +133,7 @@ def main(argv=None) -> int:
                   "started_at": datetime.now(UTC).isoformat(),
                   "native_tools": sorted(engine.native_tools),
                   "native_tools_missing": not engine.native_tools,
+                  "max_deviation": engine.max_deviation,
                   "rag_model_path": str(rag_config.model_path) if rag_config else None,
                   "rag_weights_missing": rag_warning is not None,
                   "warnings": startup_warnings}

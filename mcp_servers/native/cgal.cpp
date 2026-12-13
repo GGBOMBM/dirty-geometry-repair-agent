@@ -15,6 +15,10 @@ namespace PMP = CGAL::Polygon_mesh_processing;
 using Point = CGAL::Exact_predicates_inexact_constructions_kernel::Point_3;
 using Surface = CGAL::Surface_mesh<Point>;
 
+// PMP::triangulate_hole itself handles large boundary loops; this is only a sanity
+// cap. It used to be 64, which silently skipped every real hole in print models.
+constexpr std::size_t kMaxHoleEdges = 4096;
+
 MeshData repair(const MeshData& input, const std::string& action) {
     std::vector<Point> points;
     std::vector<std::vector<std::size_t>> faces;
@@ -47,7 +51,7 @@ MeshData repair(const MeshData& input, const std::string& action) {
                 static_cast<void>(edge);
                 ++size;
             }
-            if (size < 3 || size > 64) {
+            if (size < 3 || size > kMaxHoleEdges) {
                 continue;
             }
             std::vector<Surface::Face_index> patch;

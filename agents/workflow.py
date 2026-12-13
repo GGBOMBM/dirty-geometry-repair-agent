@@ -16,6 +16,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
 from geometry.localize import localize
 from geometry.mesh import Diagnostics, inspect
 from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
@@ -120,7 +121,8 @@ class RepairRun:
     def __init__(self, journal: Journal, snapshots: Snapshots, target, budget, timeout, tetgen, max_depth=8,
                  *, model_planner: ChatPlanner | None = None, native_dir: Path = DEFAULT_NATIVE_DIR,
                  native_wsl: str | None = None, semantic: BgeM3 | None = None,
-                 model_executor: ChatExecutor | None = None, economy: bool = False):
+                 model_executor: ChatExecutor | None = None, economy: bool = False,
+                 max_deviation: float | None = DEFAULT_TOLERANCE):
         self.journal = journal
         self.snapshots = snapshots
         self.target = target
@@ -160,6 +162,32 @@ class RepairRun:
         self.intersection_pairs = {}
         self.localizations = {}
         self.replayed_case = None
+        self.root_artifact: str | None = None
+        self.deviations: dict[str, dict] = {}
+        # The tiers judge topology only, so a rebuild can reach tier 2 while no
+        # longer describing the input. None disables the gate.
+        self.max_deviation = max_deviation
+
+    def fidelity(self, artifact: str) -> dict:
+        """How far a snapshot moved from the run's original input."""
+        if self.root_artifact is None or artifact == self.root_artifact:
+            return {"status": "reference"}
+        if artifact not in self.deviations:
+            self.deviations[artifact] = surface_deviation(
+                self.snapshots.load(self.root_artifact), self.snapshots.load(artifact))
+        return self.deviations[artifact]
+
+    def within_fidelity(self, artifact: str) -> bool:
+        if self.max_deviation is None:
+            return True
+        report = self.fidelity(artifact)
+        if report.get("status") != "measured":
+            return True
+        return report["agreement_max"] <= self.max_deviation
+
+    def acceptable(self, node: Node) -> bool:
+        """A snapshot counts only when it is both valid and still the same object."""
+        return node.tier >= self.target and self.within_fidelity(node.artifact)
 
     def validate(self, artifact: str) -> tuple[Diagnostics, int, dict | None]:
         if artifact not in self.diagnostics:
@@ -176,10 +204,15 @@ class RepairRun:
 
     def record(self, parent, artifact, action, source, trace, **details) -> Node:
         d, tier, tetgen = self.validate(artifact)
-        status = "accepted" if tier >= self.target else "candidate"
+        fidelity = self.fidelity(artifact)
+        accepted = tier >= self.target and (
+            self.max_deviation is None or fidelity.get("status") != "measured"
+            or fidelity["agreement_max"] <= self.max_deviation)
+        status = "accepted" if accepted else "candidate"
         node_id = self.journal.node(self.id, parent, artifact, action, status,
                                     {"geometry": d.report(), "tetgen": tetgen, "tier": tier,
                                      "source": source, "validator": VALIDATOR,
+                                     "fidelity": fidelity,
                                      "tool_version": trace[-1]["version"] if action else None, **details})
         return Node(node_id, artifact, d, trace, tier)
 
@@ -326,9 +359,9 @@ class RepairRun:
                     current = await self.step(current, name, 'economy') or current
         self.journal.agent_event(self.id, root.id, 'economy', {
             'actions': [step['name'] for step in current.trace], 'candidate_node': current.id,
-            'passed': current.tier >= self.target,
+            'passed': self.acceptable(current),
         })
-        if current.tier >= self.target:
+        if self.acceptable(current):
             return {'winner': current}
         if current.id != root.id:
             frontier = state['frontier'].copy()
@@ -394,7 +427,7 @@ class RepairRun:
                 node = await self.step(current, name, f"case:{case_id}")
                 if node is None:
                     break
-                if node.tier >= self.target:
+                if self.acceptable(node):
                     self.replayed_case = case_id
                     return {"winner": node}
                 rank = self.planner.priority(node)
@@ -714,7 +747,7 @@ class RepairRun:
         else:
             self.feedback.append(feedback)
         self.journal.agent_event(self.id, parent.id, "executor_feedback", feedback)
-        if result is not None and result.tier >= self.target:
+        if result is not None and self.acceptable(result):
             return {"winner": result}
 
         frontier, best = state["frontier"].copy(), state["best"]
@@ -731,7 +764,7 @@ class RepairRun:
         parent = state["parent"]
         action, *remaining = state["pending_actions"]
         node = await self.step(parent, action, state["plan_source"])
-        if node is not None and node.tier >= self.target:
+        if node is not None and self.acceptable(node):
             return {"winner": node}
 
         frontier = state["frontier"].copy()
@@ -827,8 +860,9 @@ class RepairRun:
                  datetime.now(UTC).isoformat(timespec="seconds")))
         binding = ACTIVE_USAGE.set(self.usage)
         try:
+            self.root_artifact = artifact
             root = self.record(None, artifact, None, "input", [])
-            if root.tier >= self.target:
+            if self.acceptable(root):
                 return root, root
             state = await self.build_graph().ainvoke(
                 {"root": root, "best": root, "explored": {},

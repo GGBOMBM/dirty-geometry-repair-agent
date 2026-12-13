@@ -13,7 +13,7 @@ import numpy as np
 
 from agents.diagnosis import analyze_causes
 from agents.workflow import RepairRun
-from geometry.localize import localize
+from geometry.localize import MAX_CGAL_HOLE_EDGES, is_cgal_hole, is_small_hole, localize
 from geometry.mesh import Mesh, inspect
 from geometry.tetgen import run_tetgen
 from mcp_servers.tools import fill_small_holes, manifold_union_components
@@ -72,6 +72,17 @@ class GeometryTests(unittest.TestCase):
     def test_missing_tetgen_does_not_pass_tier_three(self):
         result = run_tetgen(Mesh(POINTS, FACES), "missing-tetgen-acceptance-test", 1)
         self.assertEqual(result["status"], "unavailable")
+
+    def test_hole_eligibility_is_not_capped_at_64_edges(self):
+        """PMP::triangulate_hole handles large loops; only an absurd fill is refused."""
+        loop = {"consistent_winding": True, "vertex_count": 128, "coincident_boundary_edges": 0}
+        self.assertTrue(is_cgal_hole(loop))
+        self.assertFalse(is_cgal_hole({**loop, "vertex_count": MAX_CGAL_HOLE_EDGES + 1}))
+        self.assertFalse(is_cgal_hole({**loop, "coincident_boundary_edges": 1}))
+        self.assertFalse(is_cgal_hole({**loop, "consistent_winding": False}))
+        # Small loops stay with the cheap in-process filler.
+        self.assertTrue(is_small_hole({**loop, "vertex_count": 3}))
+        self.assertFalse(is_small_hole(loop))
 
 
 class WorkflowTests(unittest.TestCase):

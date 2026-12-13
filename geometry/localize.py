@@ -57,8 +57,14 @@ def is_small_hole(evidence: dict) -> bool:
             and evidence["coincident_boundary_edges"] == 0)
 
 
+# A boundary loop CGAL can triangulate. The 64-edge ceiling it used to carry was our
+# own guard, not a library limit: PMP::triangulate_hole handles large loops and the
+# result is re-validated afterwards. Keep only a sanity cap against absurd fills.
+MAX_CGAL_HOLE_EDGES = 4096
+
+
 def is_cgal_hole(evidence: dict) -> bool:
-    return (evidence["consistent_winding"] and 3 <= evidence["vertex_count"] <= 64
+    return (evidence["consistent_winding"] and 3 <= evidence["vertex_count"] <= MAX_CGAL_HOLE_EDGES
             and evidence["coincident_boundary_edges"] == 0)
 
 

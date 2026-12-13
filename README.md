@@ -15,6 +15,8 @@ uv pip install -r requirements.txt
 
 精确自交谓词可能改变临界接触的相交对数。验收版本为 `surface-v2-libigl`，历史审计保留原版本与计数，旧验收版本的案例需要以当前验收器复验后才能进入当前案例库。
 
+档位只判定拓扑，因此一个把表面整体重采样或体素化的"修复"也能达到第二档。所以每个快照还会与本次运行的原始输入比较表面偏差：两侧各取两万个面积加权采样点，用 libigl 的精确点到三角形距离计算，并按输入包围盒最长边归一化。只看一个方向会误伤正常操作——补洞只增加表面（修复→输入变大），相交壳并集只删除内部表面（输入→修复变大）——因此判据取两个方向的较小值，它只在表面被整体替换时才会变大。默认上限 `[repair_policy].max_deviation = 1e-4`；实测重连、定向、补洞、并集都低于 `1e-12`，而把顶点量化到 1/20 已达 `5.5e-4`。导出前会对重新读入的文件再查一次，超限即拒绝发布。
+
 主 Agent 根据诊断选择动作，从 Agent 通过 MCP 调用隔离的本地工具进程。同一次运行复用同一个工具进程，避免每次调用都重新加载解释器和几何依赖；工具自身报错不影响该进程，只有传输失败才会重建。当前工具覆盖清理、定向、小孔填补、移除挂片、Manifold 合并和相交封闭分量并集。并集将相交的外向封闭分量视为同一个实体。自交检测使用浮点几何与按包围盒归一化的容差。复杂的单壳自交、大孔和需要保留属性的修复仍需要后续工具。
 
 命令行入口 `main.py` 和 `mesh_repair.py` 位于仓库根目录，其他源码按职责归档。
@@ -91,10 +93,19 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 原生工具属于可选依赖。默认从仓库下的 `.mesh-repair/native/bin` 发现已经构建的 worker，也可以用 `--native-dir` 指定目录。Windows 优先使用同名 `.exe`，也支持在 WSL 的标准 `/mnt/<盘符>` 挂载下启动 Linux worker。可用 `--native-wsl` 指定发行版。运行报告中的 `native_tools` 列出已发现的工具。每个 worker 通过独立进程调用，候选结果仍由原验收器检查。
 
+在 Windows 上可以直接用 vcpkg 安装的 CGAL、Geogram 和 OCCT 编译出 `.exe`，不需要 WSL：
+
+```powershell
+# 需要已安装 Visual Studio 的 C++ 工作负载；默认 vcpkg 在 D:\dev\vcpkg
+& .\mcp_servers\native\build-windows.bat
+```
+
+脚本调用 `vcvars64`，以 vcpkg 工具链配置 CMake，编译三个 worker 并把 `.exe` 与运行期 DLL 复制到 `.mesh-repair/native/bin`。已验证的组合是 vcpkg `cgal 6.1`、`opencascade 7.9.2`、`geogram`（Boost 1.89 / Eigen / GMP / MPFR / TBB 由其带入）。
+
 | 工具 | 适用场景 |
 |---|---|
 | `cgal_repair_soup` | 清理面片汤、统一朝向和缝合重合边界。 |
-| `cgal_fill_holes` | 对 3–64 条边组成、方向一致且没有重合接缝的独立闭环补面。 |
+| `cgal_fill_holes` | 对方向一致且没有重合接缝的独立闭环补面。`PMP::triangulate_hole` 本身不限环长，代码只保留 4096 条边的兜底上限——此前 64 条边的限制是本项目自己加的，会把真实模型的洞全部跳过。 |
 | `geogram_repair` | 近重合点焊接、移除重复面和修复局部拓扑。合并容差为包围盒最大跨度的 `1e-7`。 |
 | `occ_sew_faces` | 将三角面构造成平面 BRep 面并缝合近重合边。缝合容差为包围盒最大跨度的 `2e-6`。 |
 

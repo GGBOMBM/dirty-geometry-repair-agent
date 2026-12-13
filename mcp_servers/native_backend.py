@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from geometry.localize import boundary_regions, is_cgal_hole
+from geometry.localize import MAX_CGAL_HOLE_EDGES, boundary_regions, is_cgal_hole
 from geometry.mesh import Mesh, edges
 
 DEFAULT_NATIVE_DIR = Path(__file__).resolve().parents[1] / ".mesh-repair" / "native" / "bin"
@@ -60,7 +60,9 @@ class NativeTool:
         if self.action == "cgal_fill_holes":
             rings = [info for _, _, info in boundary_regions(edges(mesh.faces), mesh.points)]
             if not rings or not all(map(is_cgal_hole, rings)):
-                raise ValueError("CGAL hole filling requires separate, oriented boundary loops of 3–64 edges")
+                raise ValueError(
+                    "CGAL hole filling requires separate, consistently wound boundary loops "
+                    f"of at most {MAX_CGAL_HOLE_EDGES} edges without coincident seams")
 
         magnitude = max(float(np.abs(mesh.points).max()), np.finfo(float).tiny)
         scaled = mesh.points / magnitude
