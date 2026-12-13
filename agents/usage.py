@@ -1,9 +1,9 @@
 """Per-run provider token accounting with optional configured USD rates."""
 
+import math
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
-import math
+from decimal import ROUND_HALF_UP, Decimal
 
 from langchain_core.callbacks import BaseCallbackHandler
 
@@ -22,7 +22,7 @@ class Pricing:
         optional = 'cached_input_usd_per_million'
         if (not isinstance(section, dict) or not fields <= section.keys()
                 or section.keys() - fields - {optional}
-                or any(type(value) not in (int, float) or not 0 <= value or not math.isfinite(value)
+                or any(type(value) not in (int, float) or not value >= 0 or not math.isfinite(value)
                        for value in section.values())):
             raise ValueError('pricing requires nonnegative input and output USD rates per million tokens')
         return cls(**section)

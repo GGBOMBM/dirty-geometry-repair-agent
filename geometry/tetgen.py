@@ -1,10 +1,10 @@
 """TetGen acceptance for tier-three surface meshes."""
 
 import hashlib
-from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+from pathlib import Path
 
 from .mesh import Mesh
 

@@ -1,15 +1,15 @@
 import argparse
 import asyncio
-from contextlib import closing
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import sqlite3
 import sys
 import tempfile
-from time import perf_counter
 import tomllib
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+from time import perf_counter
 
 import meshio
 
@@ -18,8 +18,8 @@ from agents.planner import ChatPlanner, PlannerConfig
 from agents.workflow import RepairRun
 from geometry.mesh import read_mesh
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
-from storage.embedding import BgeM3, RagConfig
 from storage import DEFAULT_LOG_DIR
+from storage.embedding import BgeM3, RagConfig
 from storage.journal import Journal
 from storage.snapshots import Snapshots
 
@@ -106,7 +106,7 @@ def main(argv=None) -> int:
                   "source": str(args.input.resolve()) if args.input else f"node:{args.from_node}",
                   "requested_output": str(args.out.resolve()),
                   "journal": str(database), "run_log": str(log_path),
-                  "started_at": datetime.now(timezone.utc).isoformat(),
+                  "started_at": datetime.now(UTC).isoformat(),
                   "native_tools": sorted(engine.native_tools)}
         try:
             origin, warnings = None, []

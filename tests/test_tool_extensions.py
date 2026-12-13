@@ -1,13 +1,14 @@
 import asyncio
-from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from test_mesh_repair import FACES, POINTS
 
 from agents.executor import ChatExecutor, ExecutionAgent
 from agents.planner import ChatPlanner, PlannerConfig, PlannerError
@@ -17,7 +18,6 @@ from geometry.planar_caps import horizontal_patch_replacements, planar_cap_repla
 from mcp_servers.extensions import Recipe, boundary_matches
 from storage.journal import Journal
 from storage.snapshots import Snapshots
-from test_mesh_repair import FACES, POINTS
 
 
 def split_seam() -> Mesh:

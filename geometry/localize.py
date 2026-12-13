@@ -20,8 +20,11 @@ def _region(points, mesh, kind, face_ids, **evidence):
     }
 
 
-def boundary_regions(incidence, points):
-    _, vertex_keys = np.unique(points, axis=0, return_inverse=True)
+def boundary_regions(incidence, points, vertex_keys=None):
+    """Summarize each boundary loop. Callers that already deduplicated the point
+    array pass ``vertex_keys`` to avoid repeating the same lexicographic sort."""
+    if vertex_keys is None:
+        _, vertex_keys = np.unique(points, axis=0, return_inverse=True)
     graph = defaultdict(set)
     coincident = defaultdict(int)
     for (a, b), adjacent in incidence.items():
@@ -34,7 +37,7 @@ def boundary_regions(incidence, points):
         border = [(a, b) for a in vertices for b in graph[a] if a < b]
         neighbors = [incidence[edge][0] for edge in border]
         outgoing = defaultdict(int)
-        for (a, b), (_, forward) in zip(border, neighbors):
+        for (a, b), (_, forward) in zip(border, neighbors, strict=False):
             outgoing[a if forward else b] += 1
         closed = all(len(graph[v]) == 2 for v in vertices)
         directed = closed and all(outgoing[v] == 1 for v in vertices)
@@ -91,7 +94,7 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
             long_edge_face=seam.face, opposing_faces=seam.opposing_faces,
             normalized_offset=seam.normalized_offset, segment_fraction=seam.segment_fraction)
 
-    for vertices, ids, evidence in boundary_regions(incidence, mesh.points):
+    for vertices, ids, evidence in boundary_regions(incidence, mesh.points, vertex_keys):
         fillable += is_small_hole(evidence)
         cgal_fillable += is_cgal_hole(evidence)
         boundary_count += 1

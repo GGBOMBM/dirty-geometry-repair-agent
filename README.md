@@ -15,7 +15,7 @@ uv pip install -r requirements.txt
 
 精确自交谓词可能改变临界接触的相交对数。验收版本为 `surface-v2-libigl`，历史审计保留原版本与计数，旧验收版本的案例需要以当前验收器复验后才能进入当前案例库。
 
-主 Agent 根据诊断选择动作，从 Agent 通过 MCP 调用隔离的本地工具进程。当前工具覆盖清理、定向、小孔填补、移除挂片、Manifold 合并和相交封闭分量并集。并集将相交的外向封闭分量视为同一个实体。自交检测使用浮点几何与按包围盒归一化的容差。复杂的单壳自交、大孔和需要保留属性的修复仍需要后续工具。
+主 Agent 根据诊断选择动作，从 Agent 通过 MCP 调用隔离的本地工具进程。同一次运行复用同一个工具进程，避免每次调用都重新加载解释器和几何依赖；工具自身报错不影响该进程，只有传输失败才会重建。当前工具覆盖清理、定向、小孔填补、移除挂片、Manifold 合并和相交封闭分量并集。并集将相交的外向封闭分量视为同一个实体。自交检测使用浮点几何与按包围盒归一化的容差。复杂的单壳自交、大孔和需要保留属性的修复仍需要后续工具。
 
 命令行入口 `main.py` 和 `mesh_repair.py` 位于仓库根目录，其他源码按职责归档。
 
@@ -98,4 +98,10 @@ cmake --build .mesh-repair/native --parallel 2
 
 ```powershell
 .\.venv\Scripts\python -m unittest discover -s tests -v
+```
+
+静态检查使用根目录 `pyproject.toml` 中的 Ruff 配置。
+
+```powershell
+uvx ruff check main.py mesh_repair.py agents geometry mcp_servers storage tests
 ```

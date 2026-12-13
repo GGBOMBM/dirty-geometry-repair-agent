@@ -1,18 +1,17 @@
 """Discovery and invocation of local compiled geometry workers."""
 
-from dataclasses import dataclass
 import hashlib
 import io
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
 from geometry.localize import boundary_regions, is_cgal_hole
 from geometry.mesh import Mesh, edges
-
 
 DEFAULT_NATIVE_DIR = Path(__file__).resolve().parents[1] / ".mesh-repair" / "native" / "bin"
 NATIVE_ACTIONS = {
@@ -99,7 +98,7 @@ class NativeTool:
                 or np.any(triangles >= len(points)) or output.read().strip()):
             raise ValueError("Invalid native mesh data")
         restored = (points * span + origin) * magnitude
-        lookup = {tuple(p): original for p, original in zip(normalized, mesh.points)}
+        lookup = {tuple(p): original for p, original in zip(normalized, mesh.points, strict=False)}
         for index, p in enumerate(points):
             match = lookup.get(tuple(p))
             if match is not None:
@@ -113,7 +112,7 @@ class NativeTool:
 def discover_native(directory: Path, wsl_distribution: str | None, timeout: float) -> dict[str, NativeTool]:
     directory = directory.resolve()
     backends = {}
-    for action, backend in NATIVE_ACTIONS.items():
+    for _action, backend in NATIVE_ACTIONS.items():
         if backend not in backends:
             name = f"mesh_repair_{backend}"
             path = directory / (name + ".exe" if sys.platform == "win32" else name)

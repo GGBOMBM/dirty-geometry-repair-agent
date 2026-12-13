@@ -6,7 +6,6 @@ from geometry.mesh import Diagnostics
 from mcp_servers.extensions import Recipe
 from mcp_servers.surface_program import SurfaceProgram
 
-
 MAX_PROPOSALS = 3
 DEFECTS = ("open_edges", "reversed_edges", "nonmanifold_edges", "self_intersections",
            "degenerate_faces", "duplicate_faces")

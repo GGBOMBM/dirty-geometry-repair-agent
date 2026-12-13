@@ -1,17 +1,17 @@
 """SQLite repair history and similarity search over validated repair cases."""
 
 import json
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import sqlite3
 import tempfile
+from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
 from geometry.mesh import Diagnostics
-from .embedding import BgeM3, DIMENSION, diagnosis_text
 
+from .embedding import DIMENSION, BgeM3, diagnosis_text
 
 VALIDATOR = "surface-v2-libigl"
 DEFECT_COLUMNS = tuple(f"(json_extract(vector, '$[{index}]') > 0)" for index in range(6))
@@ -192,7 +192,7 @@ class Journal:
             for run, _, vector in records:
                 vectors[run] = vector
         weight = semantic.config.semantic_weight
-        semantic_scores = dict(zip(vectors, np.clip(np.stack(list(vectors.values())) @ query[0], -1, 1))) if vectors else {}
+        semantic_scores = dict(zip(vectors, np.clip(np.stack(list(vectors.values())) @ query[0], -1, 1), strict=False)) if vectors else {}
         ranked = []
         scores = {}
         for geometry_score, run, actions in shortlist:

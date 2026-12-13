@@ -1,6 +1,6 @@
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 from split_dirty_buildings import face_groups, read_obj, split_source, terrain_signature
 

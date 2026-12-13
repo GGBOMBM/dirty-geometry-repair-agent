@@ -5,8 +5,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .mesh import degenerate_mask, edges
-
+from .mesh import degenerate_mask, edge_groups
 
 MAX_NORMALIZED_OFFSET = 2e-5
 MAX_SHORT_EDGE_FRACTION = 0.02
@@ -70,5 +69,11 @@ def surface_incidence(faces, normalized, *, degenerate=None):
     if degenerate is None:
         degenerate = degenerate_mask(normalized, faces)
     valid = np.flatnonzero(~degenerate)
-    return {edge: [(int(valid[i]), forward) for i, forward in adjacent]
-            for edge, adjacent in edges(faces[valid]).items()}
+    if not len(valid):
+        return {}
+    keys, starts, _, incident, direction, stride = edge_groups(faces[valid])
+    owners = valid[incident].tolist()
+    forwards = direction.tolist()
+    ends = np.r_[starts[1:], len(incident)].tolist()
+    return {(key // stride, key % stride): list(zip(owners[start:end], forwards[start:end], strict=False))
+            for key, start, end in zip(keys.tolist(), starts.tolist(), ends, strict=False)}

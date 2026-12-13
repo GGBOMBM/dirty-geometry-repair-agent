@@ -1,16 +1,15 @@
 """Local BGE-M3 dense embeddings for mesh repair case search."""
 
-from dataclasses import dataclass
 import hashlib
-from importlib.metadata import version
 import json
 import math
-from pathlib import Path
 import subprocess
 import sys
+from dataclasses import dataclass
+from importlib.metadata import version
+from pathlib import Path
 
 import numpy as np
-
 
 DIMENSION = 1024
 SUMMARY_VERSION = "repair-diagnosis-v2"

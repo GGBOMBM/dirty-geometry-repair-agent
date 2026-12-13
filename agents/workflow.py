@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
 import heapq
+import json
+import re
+import uuid
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
-import re
 from time import perf_counter
 from typing import TypedDict
-import uuid
 
 from langgraph.graph import END, START, StateGraph
 
@@ -21,18 +22,39 @@ from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
 from mcp_servers.extensions import MAX_TOLERANCE, OPERATORS, Recipe, boundary_matches
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, discover_native
-from storage.embedding import BgeM3, diagnosis_text
-from mcp_servers.tools import tool_versions
 from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS
-from storage.journal import CaseCandidate, VALIDATOR, Journal
+from mcp_servers.tools import tool_versions
+from storage.embedding import BgeM3, diagnosis_text
+from storage.journal import VALIDATOR, CaseCandidate, Journal
 from storage.snapshots import Snapshots
 
 from .diagnosis import analyze_causes
 from .executor import ChatExecutor, ExecutionAgent
 from .extensions import DEFECTS, MAX_PROPOSALS, StagedExtension, check_improvement, compatible_extension
-from .planner import ChatPlanner, InspectRegions, PlannerError
 from .observations import inspect_snapshot
+from .planner import ChatPlanner, InspectRegions, PlannerError
 from .usage import ACTIVE_USAGE, ModelUsage
+
+FEEDBACK_BUDGET_BYTES = 24_000
+CASE_HINT_BUDGET_BYTES = 8_000
+
+
+def bounded_entries(entries: list[dict], limit: int, max_items: int | None = None) -> list[dict]:
+    """Keep the newest entries that fit a serialized byte budget.
+
+    Feedback accumulates for the whole run, so a long repair would otherwise grow
+    the planner prompt without bound. The oldest entries are dropped first.
+    """
+    kept, total = [], 0
+    for entry in reversed(entries):
+        if max_items is not None and len(kept) >= max_items:
+            break
+        size = len(json.dumps(entry, ensure_ascii=False, default=str))
+        if kept and total + size > limit:
+            break
+        kept.append(entry)
+        total += size
+    return list(reversed(kept))
 
 
 @dataclass
@@ -80,7 +102,11 @@ class PlanningAgent:
             actions.append("fill_small_holes")
         if d.self_intersections and not (d.open_edges or d.reversed_edges or d.nonmanifold_edges):
             actions.append("manifold_union_components")
-        actions.append("manifold_merge")
+        # Manifold conversion needs a closed, consistently oriented surface, so it is a
+        # doomed attempt on a shell that only self-intersects. Keeping it out of that plan
+        # leaves the snapshot free to reach the extension proposals designed for it.
+        if d.open_edges or d.nonmanifold_edges or not actions:
+            actions.append("manifold_merge")
         return actions
 
     def priority(self, node: Node) -> tuple:
@@ -446,10 +472,14 @@ class RepairRun:
         details = {"snapshot_node": parent.id, "attempt": self.extension_proposals,
                    "source": "economy" if automatic else "planner"}
         started = perf_counter()
+        if not automatic and self.extension_proposals >= MAX_PROPOSALS:
+            # Nothing was attempted, so this is not a recipe failure and must not
+            # be reported back to the planner as one.
+            self.journal.agent_event(self.id, parent.id, "extension_skipped", {
+                "snapshot_node": parent.id, "status": "budget_exhausted"})
+            return None
         try:
             if not automatic:
-                if self.extension_proposals >= MAX_PROPOSALS:
-                    raise ValueError("Extension proposal budget exhausted")
                 self.extension_proposals += 1
             details["attempt"] = self.extension_proposals
             recipe = Recipe.parse(proposal)
@@ -511,7 +541,8 @@ class RepairRun:
                 "tetgen_status": tetgen["status"] if tetgen else None,
                 "remaining_tool_calls": self.budget - len(self.attempts),
                 "current_trace": [step["name"] for step in parent.trace],
-                "feedback": self.feedback[-8:], "case_hints": state.get("case_hints", []),
+                "feedback": bounded_entries(self.feedback, FEEDBACK_BUDGET_BYTES, 8),
+                "case_hints": bounded_entries(state.get("case_hints", []), CASE_HINT_BUDGET_BYTES),
             }
             if self.economy_fallback is not None:
                 context['economy_result'] = self.economy_fallback
@@ -804,7 +835,10 @@ class RepairRun:
             return winner, root if winner else state["best"]
         finally:
             ACTIVE_USAGE.reset(binding)
-            self.journal.save_model_usage(self.id, self.usage.report())
+            try:
+                self.journal.save_model_usage(self.id, self.usage.report())
+            finally:
+                await self.executor.aclose()
 
     def finish(self, status: str, winner: Node | None = None, root: Node | None = None):
         candidate = None

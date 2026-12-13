@@ -1,9 +1,9 @@
 """A bounded dataflow for Planner-authored local mesh repair algorithms."""
 
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
-import json
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -11,7 +11,6 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from geometry.mesh import Mesh, edges
 from geometry.planar_caps import oriented_patch_rim, retriangulate
 from geometry.surface_patches import coplanar_patches, intersection_pairs
-
 
 PROGRAM_OPERATORS = {
     'select_coplanar': {'produces': 'patches', 'direction': ['any', 'horizontal', 'vertical', 'oblique'],

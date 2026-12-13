@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import json
 import math
-from pathlib import Path
 import re
 import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated
 from urllib.parse import urlsplit
 
 import httpx
 from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from typing import Annotated
 
 from .usage import ACTIVE_USAGE, Pricing, RequestUsage
-
 
 TOOL_DESCRIPTIONS = {
     "cleanup": "Weld exactly coincident vertices and remove duplicate and degenerate faces.",

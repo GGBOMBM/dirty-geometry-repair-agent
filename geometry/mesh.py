@@ -82,6 +82,35 @@ def edges(faces: np.ndarray) -> dict[tuple[int, int], list[tuple[int, bool]]]:
     return result
 
 
+def edge_groups(faces: np.ndarray):
+    """Group the three half-edges of every face by undirected vertex pair.
+
+    Returns group keys, group starts and counts, the owning face and direction of
+    every half-edge, and the stride that encodes a vertex pair as one integer.
+    Group G covers the half-edge slice ``starts[G]:starts[G] + counts[G]`` of
+    ``incident`` and ``direction``, ordered by face index. The vectorized form
+    replaces the per-face Python loop of :func:`edges` on the hot acceptance and
+    localization paths.
+    """
+    if not len(faces):
+        empty = np.empty(0, dtype=np.int64)
+        return empty, empty, empty, empty, np.empty(0, dtype=bool), 1
+    source = faces.reshape(-1)
+    target = np.roll(faces, -1, axis=1).reshape(-1)
+    forward = source < target
+    low = np.where(forward, source, target)
+    high = np.where(forward, target, source)
+    stride = int(faces.max()) + 1
+    # A stable sort keeps each group in ascending face order, matching edges().
+    order = np.argsort(low * stride + high, kind="stable")
+    keys = (low * stride + high)[order]
+    incident = np.repeat(np.arange(len(faces), dtype=np.int64), 3)[order]
+    direction = forward[order]
+    starts = np.flatnonzero(np.r_[True, keys[1:] != keys[:-1]])
+    counts = np.diff(np.r_[starts, len(keys)])
+    return keys[starts], starts, counts, incident, direction, stride
+
+
 def degenerate_mask(points: np.ndarray, faces: np.ndarray) -> np.ndarray:
     a, b, c = points[faces].transpose(1, 0, 2)
     return np.linalg.norm(np.cross(b - a, c - a), axis=1) <= 1e-14
@@ -148,17 +177,17 @@ def inspect(mesh: Mesh, *, intersection_pairs=None) -> Diagnostics:
     points = mesh.normalized()
     degenerate = degenerate_mask(points, mesh.faces)
     valid_faces = mesh.faces[~degenerate]
-    incidence = edges(valid_faces)
     sample = [] if intersection_pairs is not None else None
     count = intersections(points, valid_faces, sample=sample)
     if intersection_pairs is not None:
         indices = np.flatnonzero(~degenerate)
         intersection_pairs.extend((int(indices[a]), int(indices[b])) for a, b in sample)
+    _, starts, counts, _, direction, _ = edge_groups(valid_faces)
+    shared = counts == 2
+    conflicting = direction[starts[shared]] == direction[starts[shared] + 1]
     return Diagnostics(
         len(mesh.points), len(mesh.faces), int(degenerate.sum()),
         len(mesh.faces) - len(np.unique(np.sort(mesh.faces, axis=1), axis=0)),
-        sum(len(items) == 1 for items in incidence.values()),
-        sum(len(items) == 2 and items[0][1] == items[1][1] for items in incidence.values()),
-        sum(len(items) > 2 for items in incidence.values()),
+        int((counts == 1).sum()), int(conflicting.sum()), int((counts > 2).sum()),
         count,
     )

@@ -1,18 +1,18 @@
-from contextlib import closing
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from threading import Thread
 import unittest
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
 
 import meshio
+from test_mesh_repair import FACES, POINTS
 
 from storage.cost_report import summarize_cost
-from test_mesh_repair import FACES, POINTS
 
 
 class PlannerTests(unittest.TestCase):

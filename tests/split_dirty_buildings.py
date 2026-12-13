@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
 import hashlib
 import json
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import meshio
@@ -14,7 +14,6 @@ import numpy as np
 import tinyobjloader
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
-
 
 ROOT = Path(__file__).resolve().parents[1]
 TERRAIN_FILES = {"terrain.obj", "terrain_m.obj"}
@@ -142,7 +141,7 @@ def write_component(mesh: Surface, face_ids: list[int], source: Path, target: Pa
             header.append(b"mtllib " + os.fsencode(relative) + b"\n")
     header.append(b"o " + target.stem.encode("ascii") + b"\n")
     for prefix, indices, data in zip((b"v ", b"vt ", b"vn "), slots,
-                                     (mesh.vertices, mesh.texcoords, mesh.normals)):
+                                     (mesh.vertices, mesh.texcoords, mesh.normals), strict=False):
         header.extend(prefix + data[index] + b"\n" for index in indices)
     with target.open("xb") as file:
         file.writelines(header)

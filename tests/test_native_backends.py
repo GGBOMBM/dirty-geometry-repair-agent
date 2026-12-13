@@ -1,18 +1,18 @@
 import asyncio
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
+from test_mesh_repair import FACES, POINTS
 
 from agents.executor import ExecutionAgent
 from agents.workflow import RepairRun
 from geometry.mesh import Mesh, inspect
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, _only_reindexed, discover_native
-from storage.snapshots import Snapshots
 from storage.journal import Journal
-from test_mesh_repair import FACES, POINTS
+from storage.snapshots import Snapshots
 
 
 class NativeBackendTests(unittest.TestCase):

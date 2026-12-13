@@ -1,12 +1,12 @@
 """Aggregate recorded model usage for a repair batch without opening model clients."""
 
 import argparse
+import json
+import sqlite3
 from collections import Counter
 from contextlib import closing
 from decimal import Decimal
-import json
 from pathlib import Path
-import sqlite3
 
 from . import DEFAULT_LOG_DIR
 

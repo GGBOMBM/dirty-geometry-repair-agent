@@ -1,0 +1,126 @@
+"""Runtime guards for the agent layer: worker reuse, prompt budgets, tool budgets."""
+
+import asyncio
+import json
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+import numpy as np
+
+from agents.executor import ExecutionAgent
+from agents.extensions import MAX_PROPOSALS
+from agents.workflow import PlanningAgent, bounded_entries
+from geometry.mesh import Diagnostics, Mesh
+from storage.journal import Journal
+from storage.snapshots import Snapshots
+
+TETRAHEDRON = Mesh(
+    np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0], [0., 0, 1]]),
+    np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]),
+)
+
+
+class BoundedEntriesTests(unittest.TestCase):
+    def test_keeps_the_newest_entries_that_fit(self):
+        entries = [{"index": index, "pad": "x" * 200} for index in range(20)]
+        kept = bounded_entries(entries, 1000)
+        self.assertLess(len(kept), len(entries))
+        self.assertEqual(kept, entries[-len(kept):])
+        self.assertEqual(kept[-1], entries[-1])
+        self.assertLessEqual(sum(len(json.dumps(entry)) for entry in kept), 1000 + 250)
+
+    def test_respects_the_item_limit(self):
+        entries = [{"index": index} for index in range(20)]
+        self.assertEqual(bounded_entries(entries, 1_000_000, 8), entries[-8:])
+
+    def test_a_single_oversized_entry_is_still_offered(self):
+        entries = [{"pad": "x" * 5000}]
+        self.assertEqual(bounded_entries(entries, 10), entries)
+
+    def test_empty_input(self):
+        self.assertEqual(bounded_entries([], 1000), [])
+
+
+class ActionPlanningTests(unittest.TestCase):
+    def test_manifold_merge_is_offered_only_when_it_can_apply(self):
+        planner = PlanningAgent()
+        closed_self_intersecting = Diagnostics(4, 2, 0, 0, 0, 0, 0, 1)
+        self.assertNotIn("manifold_merge", planner.actions(closed_self_intersecting))
+        nonmanifold_only = Diagnostics(6, 4, 0, 0, 0, 0, 1, 0)
+        self.assertIn("manifold_merge", planner.actions(nonmanifold_only))
+        open_surface = Diagnostics(4, 3, 0, 0, 3, 0, 0, 0)
+        self.assertIn("manifold_merge", planner.actions(open_surface))
+
+
+class WorkerSessionTests(unittest.TestCase):
+    def _agent(self, directory, timeout=120):
+        snapshots = Snapshots(Path(directory) / "objects")
+        return ExecutionAgent(snapshots, timeout), snapshots.save(TETRAHEDRON)
+
+    def test_one_worker_serves_the_whole_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, artifact = self._agent(directory)
+
+            async def scenario():
+                try:
+                    first = await agent.execute("cleanup", artifact)
+                    task = agent._task
+                    second = await agent.execute("orient", artifact)
+                    self.assertIs(agent._task, task)
+                    self.assertIsNotNone(first["artifact"])
+                    self.assertIsNotNone(second["artifact"])
+                finally:
+                    await agent.aclose()
+                self.assertIsNone(agent._task)
+                self.assertIsNone(agent._requests)
+
+            asyncio.run(scenario())
+
+    def test_a_tool_error_keeps_the_worker_alive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, artifact = self._agent(directory)
+
+            async def scenario():
+                try:
+                    # Rejected by the tool itself, not by the transport.
+                    with self.assertRaises(RuntimeError):
+                        await agent.execute("manifold_union_components", artifact)
+                    task = agent._task
+                    await agent.execute("cleanup", artifact)
+                    self.assertIs(agent._task, task)
+                finally:
+                    await agent.aclose()
+
+            asyncio.run(scenario())
+
+    def test_closing_without_a_session_is_harmless(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, _ = self._agent(directory)
+            asyncio.run(agent.aclose())
+
+
+class ExtensionBudgetTests(unittest.TestCase):
+    def test_exhausted_budget_is_not_reported_as_a_rejection(self):
+        from agents.workflow import RepairRun
+
+        with tempfile.TemporaryDirectory() as directory:
+            snapshots = Snapshots(Path(directory) / "objects")
+            artifact = snapshots.save(TETRAHEDRON)
+            with closing(sqlite3.connect(":memory:")) as db:
+                engine = RepairRun(Journal(db), snapshots, 2, 8, 2, "tetgen",
+                                   native_dir=Path(directory) / "no-native")
+                node = engine.record(None, artifact, None, "input", [])
+                engine.extension_proposals = MAX_PROPOSALS
+                result = asyncio.run(engine.stage_extension(node, {"steps": [{"op": "retriangulate_planar_base"}]}))
+                self.assertIsNone(result)
+                self.assertEqual(engine.feedback, [])
+                stages = [stage for (stage,) in db.execute("SELECT stage FROM agent_events")]
+                self.assertIn("extension_skipped", stages)
+                self.assertNotIn("extension_rejected", stages)
+
+
+if __name__ == "__main__":
+    unittest.main()

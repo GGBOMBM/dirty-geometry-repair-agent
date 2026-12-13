@@ -1,0 +1,15 @@
+# Tool configuration only. Runtime dependencies live in requirements.txt, which
+# is the single place the city and terrain workflows are pinned.
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+# Errors, imports and a small set of semantic checks. Line length (E501) is not
+# enforced: the acceptance and program modules keep long single-expression chains
+# that read better unwrapped.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["agents", "geometry", "mcp_servers", "storage"]

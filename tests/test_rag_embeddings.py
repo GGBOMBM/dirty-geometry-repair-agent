@@ -1,14 +1,14 @@
-import sqlite3
-from contextlib import closing
 import json
-from pathlib import Path
+import sqlite3
 import unittest
+from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 
 from geometry.mesh import Diagnostics
 from storage.embedding import DIMENSION, RagConfig
-from storage.journal import CaseCandidate, Journal, VALIDATOR, fingerprint
+from storage.journal import VALIDATOR, CaseCandidate, Journal, fingerprint
 
 
 class FakeSemantic:

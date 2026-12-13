@@ -1,25 +1,24 @@
 import asyncio
-from contextlib import closing
 import json
-from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
+from pathlib import Path
 
 import meshio
 import numpy as np
 
-from agents.workflow import RepairRun
 from agents.diagnosis import analyze_causes
+from agents.workflow import RepairRun
 from geometry.localize import localize
 from geometry.mesh import Mesh, inspect
 from geometry.tetgen import run_tetgen
 from mcp_servers.tools import fill_small_holes, manifold_union_components
 from storage.journal import Journal
 from storage.snapshots import Snapshots
-
 
 POINTS = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0], [0., 0, 1]])
 FACES = np.array([[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]])

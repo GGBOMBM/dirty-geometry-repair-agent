@@ -1,9 +1,9 @@
 """Validated recipes composed from a fixed set of surface repair operators."""
 
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
-import json
 from typing import Annotated, Literal
 
 import numpy as np
@@ -12,9 +12,9 @@ from scipy.spatial import cKDTree
 
 from geometry.mesh import Mesh, edges
 from geometry.planar_caps import retriangulate_horizontal_patch, retriangulate_planar_base
+
 from .surface_program import SurfaceProgram
 from .tools import TOOLS, tool_versions
-
 
 MIN_TOLERANCE = 1e-9
 MAX_TOLERANCE = 2e-5
@@ -49,8 +49,8 @@ def boundary_matches(mesh: Mesh, tolerance: float) -> tuple[dict[int, int], int,
     points = mesh.normalized()[vertices]
     distances, neighbors = cKDTree(points).query(points, k=3, distance_upper_bound=tolerance)
     unique = {}
-    for index, (row, gaps) in enumerate(zip(neighbors, distances)):
-        others = [(int(other), float(gap)) for other, gap in zip(row, gaps)
+    for index, (row, gaps) in enumerate(zip(neighbors, distances, strict=False)):
+        others = [(int(other), float(gap)) for other, gap in zip(row, gaps, strict=False)
                   if other != index and other < len(vertices)]
         if len(others) == 1:
             unique[index] = others[0]
