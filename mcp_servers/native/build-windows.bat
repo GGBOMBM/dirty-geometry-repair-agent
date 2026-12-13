@@ -14,11 +14,33 @@ if not exist "%VCPKG_ROOT%\scripts\buildsystems\vcpkg.cmake" (
   echo VCPKG_TOOLCHAIN_NOT_FOUND under %VCPKG_ROOT% & exit /b 1
 )
 
-call "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" 2>nul
-if errorlevel 1 call "%VCINSTALLDIR%\Auxiliary\Build\vcvars64.bat" 2>nul
+rem Visual Studio is not always in the standard location, so resolve vcvars64 via
+rem vswhere when the usual paths do not exist.
+set "VCVARS="
+if exist "%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" set "VCVARS=%ProgramFiles%\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+if defined VCVARS goto have_vcvars
+if defined VCINSTALLDIR if exist "%VCINSTALLDIR%\Auxiliary\Build\vcvars64.bat" set "VCVARS=%VCINSTALLDIR%\Auxiliary\Build\vcvars64.bat"
+if defined VCVARS goto have_vcvars
+rem Labels instead of blocks: a `for` inside an if-block cannot be read back in the
+rem same block without delayed expansion.
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if not exist "%VSWHERE%" goto no_vcvars
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -property installationPath`) do set "VSINSTALL=%%i"
+if not defined VSINSTALL goto no_vcvars
+if not exist "%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat" goto no_vcvars
+set "VCVARS=%VSINSTALL%\VC\Auxiliary\Build\vcvars64.bat"
+
+:have_vcvars
+call "%VCVARS%"
 where cl >nul 2>&1 || (
-  echo MSVC_VCVARS_NOT_FOUND - run this from a Developer Command Prompt & exit /b 1
+  echo MSVC_CL_NOT_FOUND - the C++ workload is incomplete & exit /b 1
 )
+goto after_vcvars
+
+:no_vcvars
+echo MSVC_VCVARS_NOT_FOUND - install the Visual Studio C++ workload & exit /b 1
+
+:after_vcvars
 
 cmake -S "%ROOT%\mcp_servers\native" -B "%BUILD%" -G "NMake Makefiles" ^
       -DCMAKE_BUILD_TYPE=Release ^

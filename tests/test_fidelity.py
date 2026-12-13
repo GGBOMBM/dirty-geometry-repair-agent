@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from agents.workflow import RepairRun
+from agents.workflow import RESHAPING_TOLERANCE, Node, RepairRun
 from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
 from geometry.mesh import Mesh
 from mcp_servers.tools import fill_small_holes, manifold_union_components, orient
@@ -100,6 +100,29 @@ class GateTests(unittest.TestCase):
     def test_a_preserving_repair_still_wins(self):
         _, winner, _, _ = self.run_engine(Mesh(POINTS, FACES), DEFAULT_TOLERANCE)
         self.assertIsNotNone(winner)
+
+
+class ReshapingToleranceTests(unittest.TestCase):
+    """A chain that reshaped the surface keeps the looser bound for the whole run."""
+
+    def limit_for(self, trace):
+        with tempfile.TemporaryDirectory() as directory:
+            engine = RepairRun(Journal(sqlite3.connect(":memory:")), Snapshots(Path(directory)),
+                               2, 2, 5, "tetgen", max_deviation=DEFAULT_TOLERANCE)
+            return engine.fidelity_limit(Node(1, "artifact", None, trace, 2))
+
+    def test_an_ordinary_chain_uses_the_strict_limit(self):
+        self.assertEqual(self.limit_for([{"name": "cleanup", "version": "v"}]), DEFAULT_TOLERANCE)
+
+    def test_a_reshaping_step_relaxes_the_limit(self):
+        limit = self.limit_for([{"name": "cgal_remove_self_intersections", "version": "v"}])
+        self.assertEqual(limit, RESHAPING_TOLERANCE)
+
+    def test_the_relaxation_survives_later_steps(self):
+        """A cleanup after the repair must not be judged as an untouched surface."""
+        limit = self.limit_for([{"name": "cgal_remove_self_intersections", "version": "v"},
+                                {"name": "cleanup", "version": "v"}])
+        self.assertEqual(limit, RESHAPING_TOLERANCE)
 
 
 if __name__ == "__main__":

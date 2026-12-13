@@ -184,30 +184,29 @@ class RepairRun:
                 self.snapshots.load(self.root_artifact), self.snapshots.load(artifact))
         return self.deviations[artifact]
 
-    def within_fidelity(self, artifact: str) -> bool:
-        if self.max_deviation is None:
+    def within_fidelity(self, artifact: str, limit: float | None = None) -> bool:
+        limit = self.max_deviation if limit is None else limit
+        if limit is None:
             return True
         report = self.fidelity(artifact)
         if report.get("status") != "measured":
             return True
-        return report["agreement_max"] <= self.max_deviation
+        return report["agreement_max"] <= limit
 
     def acceptable(self, node: Node) -> bool:
         """A snapshot counts only when it is both valid and still the same object."""
         if node.tier < self.target:
             return False
-        limit = self.fidelity_limit(node)
-        if limit is None:
-            return True
-        report = self.fidelity(node.artifact)
-        return report.get("status") != "measured" or report["agreement_max"] <= limit
+        return self.within_fidelity(node.artifact, self.fidelity_limit(node))
 
     def fidelity_limit(self, node: Node) -> float | None:
         """The deviation this snapshot may have, given the action that produced it."""
         if self.max_deviation is None:
             return None
-        last = node.trace[-1]["name"] if node.trace else None
-        if last in RESHAPING_ACTIONS:
+        # Any reshaping step in the chain relaxes the bound, not only the last one: a
+        # cleanup that follows a self-intersection repair must not be judged as though
+        # the surface had never been reshaped.
+        if any(step["name"] in RESHAPING_ACTIONS for step in node.trace):
             return max(self.max_deviation, RESHAPING_TOLERANCE)
         return self.max_deviation
 

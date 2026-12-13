@@ -25,6 +25,11 @@ using Surface = CGAL::Surface_mesh<Point>;
 // cap. It used to be 64, which silently skipped every real hole in print models.
 constexpr std::size_t kMaxHoleEdges = 4096;
 
+// CGAL's default is seven internal passes, which leaves a residual on deeply
+// folded print models (measured: 124 self-intersections down to 7 over six calls).
+// Give one call a larger budget instead of paying for repeated tool calls.
+constexpr int kSelfIntersectionPasses = 20;
+
 // Why a soup is rejected, so the caller can act instead of guessing.
 static std::string soup_problems(const std::vector<std::vector<std::size_t>>& faces) {
     std::set<std::vector<std::size_t>> unique_faces;
@@ -120,7 +125,9 @@ MeshData repair(const MeshData& input, const std::string& action) {
         // Splits the surface along its self-intersection curves and rebuilds the
         // affected patches. Experimental in CGAL but the only thing available for
         // non-coplanar intersections.
-        PMP::experimental::remove_self_intersections(mesh.faces(), mesh);
+        PMP::experimental::remove_self_intersections(
+            mesh.faces(), mesh,
+            CGAL::parameters::number_of_iterations(kSelfIntersectionPasses));
     } else {
         throw std::runtime_error("Unknown CGAL operation");
     }

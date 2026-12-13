@@ -26,7 +26,7 @@ from storage.journal import Journal
 from storage.snapshots import Snapshots
 
 
-def publish(mesh, output, engine):
+def publish(mesh, output, engine, limit=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     # Keep the staging directory on the target volume. Restrict outputs to single-file
     # formats so the validated file is also the file we publish.
@@ -43,10 +43,10 @@ def publish(mesh, output, engine):
         # The tier judges topology only; refuse to publish a surface that no longer
         # describes the input, which a rebuild-style repair could otherwise satisfy.
         fidelity = engine.fidelity(artifact)
-        if not engine.within_fidelity(artifact):
+        if not engine.within_fidelity(artifact, limit):
             raise ValueError(
                 f"Exported mesh drifted from the input surface by {fidelity['agreement_max']:.3g} "
-                f"of the bounding-box diagonal (limit {engine.max_deviation:g}): {fidelity}")
+                f"of the bounding-box diagonal (limit {limit:g}): {fidelity}")
         # Publish the complete file atomically and fail if the destination already exists.
         os.link(temporary, output)
         return artifact, {**diagnostics.report(), "tier": tier, "tetgen": tetgen, "fidelity": fidelity}
@@ -158,7 +158,8 @@ def main(argv=None) -> int:
                 report.update(status="needs_review", best_node=root_or_best.id, achieved_tier=tier,
                               diagnostics=root_or_best.diagnostics.report(), tetgen=tetgen)
             else:
-                exported, validation = publish(snapshots.load(winner.artifact), args.out, engine)
+                exported, validation = publish(snapshots.load(winner.artifact), args.out, engine,
+                                               engine.fidelity_limit(winner))
                 export_node = journal.node(engine.id, winner.id, exported, "export", "accepted",
                                            validation)
                 engine.finish("accepted", winner, root_or_best)
