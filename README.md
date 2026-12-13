@@ -89,6 +89,16 @@ uv pip install -r requirements.txt --torch-backend cpu
 | `geogram_repair` | 近重合点焊接、移除重复面和修复局部拓扑。合并容差为包围盒最大跨度的 `1e-7`。 |
 | `occ_sew_faces` | 将三角面构造成平面 BRep 面并缝合近重合边。缝合容差为包围盒最大跨度的 `2e-6`。 |
 
+TetGen 用于第三档验收，是独立的可选可执行文件，不在上表中。conda-forge 的 win-64 包自带 `Library\bin\tetgen.exe`，`libtet.a` 和 `tet.lib` 只在需要链接时才有用。
+
+```powershell
+conda create -n tetgen -c conda-forge tetgen -y
+.\.venv\Scripts\python -m mesh_repair input.obj --out repaired.obj --target 3 `
+  --tetgen "D:\coding\python\anaconda\envs\tetgen\Library\bin\tetgen.exe"
+```
+
+`--tetgen` 接受 PATH 上的名字或绝对路径，缺省为 `tetgen`。未安装时第三档只报告 `unavailable`，第一、二档不受影响。把 `TETGEN` 环境变量指向该二进制可以让第三档的回归测试一并运行，否则对应测试自动跳过。TetGen 采用 AGPL-3.0-or-later，分发前需自行确认许可影响。
+
 局部诊断发现一条长开边与两条方向相反、近乎共线的短开边匹配时，优先尝试内置的 `align_t_junction_seams`。它使用已有的中间顶点拆分长边相邻面，保留所有顶点坐标，并由第二档检查复验结果。
 
 在 Linux / WSL 安装 CGAL、OCCT 的开发库，并准备带依赖的 Geogram 源码包后，从仓库目录运行。

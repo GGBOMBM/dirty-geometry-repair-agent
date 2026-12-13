@@ -32,6 +32,7 @@
 | 4.3 | Agent | `manifold_merge` 无条件入列 | 注定失败的尝试占用预算 | 已修复 |
 | 5.1 | 运维 | 内容寻址快照只增不减 | 批量跑后存储无上限增长 | 已修复（新增工具） |
 | 6.1 | 工具链 | 无 `pyproject.toml` / 无静态检查 | 全靠人工发现错误 | 已修复 |
+| 7.1 | 验证 | 第三档（TetGen）从未真正执行 | 三档验收中有一档未验证 | 已修复（见第 9 节） |
 
 ---
 
@@ -389,7 +390,6 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
 | **`native-cache` 241 MB 构建缓存** | 属于可重建的编译缓存，清理需要重新构建 CGAL/Geogram/OCCT；没有删除命令，避免误删后长时间无法恢复。 |
 | **`rag-deps` 109.6 MB 放在 `.mesh-repair/` 下** | 这是依赖而非运行产物，位置与 `.venv` 语义冲突；移动会影响既有 `[rag].python_executable` 配置，未动。 |
 | **日志与 SQLite 无保留策略** | `logs/archive` 已 654 文件 / 27.1 MB；`nodes`/`analyses`/`agent_events` 随运行增长，没有裁剪或 VACUUM。保留工具只覆盖 `objects/`。 |
-| **tier 3 从未真正验证** | 本机没有 tetgen，`run_tetgen` 只被测到 `unavailable` 分支。第三档验收在当前环境完全未走过。 |
 | **测试覆盖缺口** | `mcp_servers/surface_program.py`（175 行类型流校验，最复杂的校验逻辑）、`geometry/seams.find_seam_splits`、`publish()` 的导出后复验、`_admit_case()` 的相似案例去重均无直接用例。 |
 | **native 后端静默降级** | 无 WSL 或未构建时 `discover_native` 返回空，运行照常继续，只在报告的 `native_tools` 里体现为空数组，没有显式告警。 |
 | **worker 会话跨事件循环复用** | `_start_worker` 里留了"另一个事件循环持有会话则丢弃句柄"的分支，丢弃时无法 `await` 关闭，会泄漏一个子进程。当前调用方（每次 `asyncio.run` 新建 agent）不会触发。 |
@@ -406,6 +406,36 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
 6. **小收益不值得引入风险。** `surface_incidence` 向量化后只有 1.2–1.6×（字典构造本质上受 Python 限制），仍接受是因为改动能与 `inspect` 共用同一原语；若只有 1.1× 就该放弃。
 
 ---
+
+## 9. 补充：TetGen 与第三档验收（已关闭 7.1）
+
+**vcpkg 装不了.** 本地 `D:\dev\vcpkg`（2731 个 port，2025-12-05 快照）没有 `ports/tetgen`，`vcpkg search tetgen` 无结果，上游 `microsoft/vcpkg/ports/tetgen` 返回 404。vcpkg 里只有二维的 `triangle`，不是同一个东西。
+
+**conda-forge 可以.** `tetgen` 1.6.0 有 win-64 构建，feedstock 的测试段明确要求 `%LIBRARY_BIN%\tetgen.exe` 存在，即安装后自带 CLI——这正是本项目需要的形态（`geometry/tetgen.py` 通过 `subprocess` 调 `tetgen -p`，读 `*.1.ele`）。
+
+```powershell
+conda create -n tetgen -c conda-forge tetgen -y
+.\.venv\Scripts\python -m mesh_repair input.obj --out out.obj --target 3 `
+  --tetgen "D:\coding\python\anaconda\envs\tetgen\Library\bin\tetgen.exe"
+```
+
+不需要激活环境或改 PATH：`run_tetgen` 走 `shutil.which`，绝对路径可直接命中。
+
+**实测记录（Windows，conda 24.11.3）.**
+
+| 项 | 值 |
+|---|---|
+| 包 | `tetgen 1.6.0 hac47afa_2`（conda-forge） |
+| 路径 | `D:\coding\python\anaconda\envs\tetgen\Library\bin\tetgen.exe` |
+| 大小 / SHA-256 | 520,704 B / `982f93c1cfa282076cccecadce01b0428dbc4f873344ec865e8f50ba112cdc9d` |
+| 闭合四面体 | `status=passed`，`tetrahedra=1`，`returncode=0` |
+| 缺一面的曲面 | `status=rejected`，`tetrahedra=0`（tetgen 返回 0 但不产 `.ele`，由非空四面体检查拦下） |
+| 缺一面 + `--target 3` | `accepted`，`achieved_tier=3`，2 次工具调用后判定通过 |
+| 缺两面 + `--target 3` | `needs_review`，退出码 2，**未导出文件** |
+
+**沉淀为测试.** 新增 `tests/test_tetgen_tier3.py`（4 条），由 `TETGEN` 环境变量门控：未设置时整体跳过，设置后覆盖成功、拒绝、CLI 达标、未达标不导出四种情况。这样第三档不再依赖"某次恰好手工跑通"。
+
+**许可提示.** TetGen 为 AGPL-3.0-or-later。仅作为外部验收二进制调用通常无碍，但若项目要分发或商用，需自行确认传染性影响。
 
 ## 附录 A 提交清单
 
@@ -444,8 +474,8 @@ git ls-files -i -c --exclude-standard
 
 | 项目 | 数值 |
 |---|---|
-| 受跟踪文件 | 54（含本文档） |
+| 受跟踪文件 | 55（含本文档与第三档测试） |
 | 源码行数（含 main/mesh_repair 与四个包） | 3,477 |
 | 测试文件 | 10 |
-| 测试用例 | 58（全部通过） |
+| 测试用例 | 62（58 常规通过；4 条第三档需 `TETGEN`，未设置时跳过） |
 | 静态检查 | ruff，全绿 |
