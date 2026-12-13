@@ -1,0 +1,429 @@
+# 脏几何修复 Agent —— 问题、隐患与处理归档
+
+| 项 | 内容 |
+|---|---|
+| 归档日期 | 2026-12-13 |
+| 范围 | `dirty-geometry-repair-agent` 全仓库 + 本机运行环境 |
+| 方法 | 逐模块通读、实测基准、原型验证、全量回归；每条都给出定位、根因、影响、处理与验证 |
+| 结果 | 5 次提交（`030582d92` … `221ccdcd8`），测试 31 → 58，静态检查从无到全绿 |
+
+本文档记录本次会话中发现的问题。**已处理**的条目包含根因与验证方式，**未处理**的条目在第 7 节说明理由，避免后人误以为遗漏。
+
+---
+
+## 0. 总览
+
+| # | 类别 | 问题 | 影响 | 状态 |
+|---|---|---|---|---|
+| 1.1 | 环境 | 工作区 Windows 文件权限缺失 | 所有命令无法执行 | 已修复（仓库外） |
+| 1.2 | 环境/代码 | 畸形 `NO_PROXY` 击穿全部模型路径 | 9 个测试失败；配模型的分支必崩 | 已修复 |
+| 1.3 | 环境 | 进程环境块存在重复键 | 无法用 `$env:` 临时覆盖 | 已规避，未改代码 |
+| 2.1 | 代码 | `main.py` 的 demo/city 分支指向已删模块 | `--demo` 等直接崩溃 | 已修复 |
+| 2.2 | 配置 | `config.example.toml` 不自洽且含私有端点 | 照抄即报配置错误 | 已修复 |
+| 2.3 | 配置 | 明文 API key | 泄露风险 | 已核实未入库，需账号侧轮换 |
+| 2.4 | 仓库 | 残留无源码的 `mesh_repair/` 目录 | `python -m mesh_repair` 靠遮蔽侥幸可用 | 已修复 |
+| 2.5 | 仓库 | 约 2.9 GB 数据目录未忽略 | `git add -A` 会提交 2.9 GB | 已修复 |
+| 3.1 | 性能 | 每次工具调用重建 Python 解释器 | 每个动作固定 ~1.97 s | 已修复（~30×） |
+| 3.2 | 性能 | `edges()` 逐面 Python 循环 | 80k 面 189 ms，超线性 | 已修复（热路径向量化） |
+| 3.3 | 性能 | `localize()` 重复计算点去重 | 单次浪费 56 ms（占 24%） | 已修复 |
+| 3.4 | 正确性陷阱 | MCP 的 anyio 任务组有任务亲和性 | 直接复用会话必崩 | 已修复（专用任务） |
+| 4.1 | Agent | Planner 上下文无体积预算 | 长跑提示词无限膨胀 | 已修复 |
+| 4.2 | Agent | 扩展预算耗尽伪装成配方失败 | 污染 Planner 反馈 | 已修复 |
+| 4.3 | Agent | `manifold_merge` 无条件入列 | 注定失败的尝试占用预算 | 已修复 |
+| 5.1 | 运维 | 内容寻址快照只增不减 | 批量跑后存储无上限增长 | 已修复（新增工具） |
+| 6.1 | 工具链 | 无 `pyproject.toml` / 无静态检查 | 全靠人工发现错误 | 已修复 |
+
+---
+
+## 1. 运行环境
+
+### 1.1 工作区 Windows 文件权限缺失，命令完全无法执行
+
+**现象.** 任何 `pwsh` 调用都在启动阶段失败，命令根本没跑：
+
+```
+sandbox-local: windows-acl workspace grant failed: Win32Error:
+SetNamedSecurityInfoW failed (Win32 5): grantWrite(D:\...\dirty-geometry-repair-agent)
+```
+
+**定位.** `Win32 5` 是拒绝访问。检查显示工作区目录上当前登录用户有 `WRITE_DAC` 但**没有 `WRITE_OWNER`**，DSH 在准备沙箱工作区授权时需要这两个权限。
+
+**影响.** 不能跑测试、不能跑 CLI、不能提交——整个会话的第一步就被卡住。
+
+**处理.** 用 DSH 自带的 `diagnose-windows-sandbox-acl` 脚本一次性诊断并修复：只对缺失权限的对象补当前用户完全控制，备份原始权限后写入并复验。
+
+**验证.** 复验记录 `before:{writeDac:true,writeOwner:false} after:{writeDac:true,writeOwner:true}`，随后命令正常执行。
+
+**注意.** 恢复脚本与备份在仓库**外部**：`D:\coding\python\proj\acl-recovery-dirty-geometry\`（含 `*.json` 与可执行的 `*.json.ps1`）。该目录不属于本工程，未提交。
+
+### 1.2 畸形 `NO_PROXY` 击穿所有模型调用路径
+
+**现象.** 31 个测试中 9 个失败，全部是同一处：
+
+```
+httpx.InvalidURL: Invalid port: ':1]'
+  File "agents/planner.py", line 175, in __init__
+    http_client=httpx.Client(follow_redirects=False, timeout=config.timeout_seconds),
+```
+
+**定位.** 进程环境里 `NO_PROXY` 的值是 `localhost,127.0.0.1,::1,[::1]`。httpx 把每个 no-proxy 条目当成 URL 模式解析，`[::1]` 这种带方括号的字面量在构造 `URLPattern` 时被解析成端口 `:1]`，于是**在创建客户端时**就抛异常——还没有发出任何请求。
+
+**影响.** 不只是测试：任何配置了 `[repair_agent]` 的 CLI 运行都会在 `ChatPlanner(config)` 构造处崩溃，`mesh_repair.py` 直接退出码 1。这是"配了模型就完全不能用"级别的故障。
+
+**根因的两层.** 环境值畸形是外因；内因是代码让一个**显式配置了 endpoint** 的客户端去继承整个进程的代理环境。而且实测构造时 langchain-openai 自己会打印：
+
+> langchain-openai injected a custom httpx transport to apply `http_socket_options`, which disables httpx's proxy auto-detection
+
+也就是说环境代理**本来就作用不到真实请求**，继承环境只剩风险、没有任何收益。
+
+**处理.**
+
+```python
+# agents/planner.py
+http_client=httpx.Client(follow_redirects=False, timeout=config.timeout_seconds,
+                         trust_env=False),
+```
+
+**验证.** 在**故意保留**畸形 `NO_PROXY` 的环境下跑完整测试套件：`Ran 31 tests ... OK`（修复前 9 个失败）。同时确认 `ChatPlanner` 在全畸形环境下可正常构造。
+
+### 1.3 进程环境块存在重复键（排障知识，未改代码）
+
+**现象.** 用 `$env:NO_PROXY = '...'` 临时改值后，PowerShell 读到的是新值，但 Python 子进程读到的仍是旧值。`Get-ChildItem Env:` 直接报"已添加了具有相同键的项"，`Start-Process` 报"字典中的关键字 NO_PROXY 所添加的关键字 no_proxy"。
+
+**根因.** 该进程的环境块里同时存在 `NO_PROXY` 和 `no_proxy` 两条（Windows 环境块允许大小写不同的重复项），PowerShell 的 `$env:` 提供程序大小写不敏感，只更新了其中一条；Python 的 `os.environ` 取到了另一条。
+
+**规避.** 需要干净环境时用 `ProcessStartInfo.Environment` 重建环境块（大小写不敏感字典会合并重复键），而不是改 `$env:`。
+
+**为什么没修.** 这是执行环境（上层注入）的问题，不在本仓库控制范围内；记录在此以免下次重复排查。
+
+---
+
+## 2. 代码与配置缺陷
+
+### 2.1 `main.py` 的 demo / city 分支指向已删除的模块
+
+**现象.**
+
+```
+python main.py --demo
+  File "main.py", line 35, in main
+    from demo import build_demo
+ModuleNotFoundError: No module named 'demo'
+```
+
+`--build-city` / `--build-terrain` 依赖的 `city/` 同样不存在（`demo.py`、`city/` 均不在仓库中）。
+
+**影响.** 三个入口全部不可用，且报错发生在运行时而非启动时——用户以为功能存在。README 也没记录这几个模式，属于遗留死代码。
+
+**处理.** `main.py` 收敛为单一职责：只把 `repair` 转发给 `mesh_repair.py`，其余参数打印用法后退出。
+
+**验证.**
+
+| 命令 | 结果 |
+|---|---|
+| `python main.py` | 打印用法，退出码 1，无 traceback |
+| `python main.py repair --help` | 正常显示修复器参数 |
+| 回归测试 | 无测试引用 `main.py`，未受影响 |
+
+### 2.2 `config.example.toml` 不自洽且含私有端点
+
+**两个独立问题.**
+
+1. **工作区版本写入了私有端点**：`base_url = "https://api.ikuncode.cc/v1"`、`model = "gpt-6.2-sol"`，与文件自身注释"三项留空即用本地规则"矛盾。
+2. **提交版本本身就是坏的**：`[execution_agent]` 只填了 `model`，`base_url`/`api_key` 为空。`PlannerConfig.from_config` 对这种情况抛 `Set all of [execution_agent].base_url, model and api_key`——也就是**照抄示例文件就会启动失败**。
+
+第三个较小的问题：`[rag].python_executable = 'D:/coding/python/anaconda/envs/agents/python.exe'` 是作者机器专属路径。
+
+**处理.** 重写为自洽模板：`[repair_agent]` 三项全空 → 规则模式可用；`[execution_agent]` 与 `provider` 的两种用法改为注释示例；`rag.python_executable` 置空（空 = 进程内编码）。
+
+**验证.** 用 `tomllib` 加载示例文件，确认 `repair_agent=None`、`execution_agent=None`、`RagConfig` 正常解析，即"照抄即可运行"。
+
+### 2.3 明文 API key
+
+**核实结论（未改代码）.**
+
+| 检查 | 结果 |
+|---|---|
+| 是否在 `.gitignore` | 是（`/config.local.toml`） |
+| 是否进过 git 历史 | 否（`git log --all -S` 无命中） |
+| 是否在任何被跟踪文件中 | 否（`git grep --cached` 无命中） |
+| 工作区出现位置 | 仅 `config.local.toml` |
+
+**为什么不改.** 该文件是本地实际运行配置，删除会打断本机环境；仓库侧已是安全的。
+
+**遗留动作.** 如果这把 key 有敏感性，剩下的只有到服务商侧**轮换**，本会话无法代办。本归档**不转载** key 内容。
+
+### 2.4 残留的 `mesh_repair/` 目录
+
+**现象.** 目录里只剩 7 个 `.pyc`，没有任何源文件，git 跟踪数为 0；但 `python -m mesh_repair --help` **竟然能用**。
+
+**根因.** 同名 `mesh_repair.py` 与 `mesh_repair/` 目录并存。`mesh_repair/` 没有 `__init__.py`，只能作为命名空间包，而导入器优先匹配同名源文件，所以恰好被 `mesh_repair.py` 遮蔽。属于**巧合式可用**，一旦有人补了 `__init__.py` 就会改变入口。
+
+**处理.** 删除该目录（先在删除前验证绝对路径、文件清单与跟踪状态）。
+
+**验证.** `python -m mesh_repair --help` 仍正常，现在语义唯一。
+
+### 2.5 约 2.9 GB 数据目录未纳入忽略
+
+**现象.** `git status` 显示三个未跟踪目录：
+
+| 目录 | 规模 | 性质 |
+|---|---|---|
+| `dirty_mesh/` | 87,679 文件 / 457.3 MB | 样例脏网格（.obj 为主） |
+| `models/` | 51 文件 / 2,431.1 MB | BGE-M3 权重 |
+| `.vscode/` | `settings.json` | 含机器专属解释器与 cmake 路径 |
+
+**影响.** 任何人误执行 `git add -A` 就会把 2.9 GB 二进制塞进仓库历史，几乎不可逆。
+
+**处理.** 根锚定的忽略规则：
+
+```gitignore
+/.pytest_cache/
+/.ruff_cache/
+# Local geometry samples and BGE-M3 weights. Neither belongs in version control.
+/dirty_mesh/
+/models/
+# Editor state, including machine-specific interpreter and cmake paths.
+/.vscode/
+```
+
+**验证.**
+
+| 检查 | 结果 |
+|---|---|
+| `git check-ignore -v` 命中 | 三个目录均命中对应行 |
+| `git ls-files -i -c --exclude-standard` | 空（无已跟踪文件被误伤） |
+| `git status` | 上述三个目录不再出现 |
+
+顺带确认 `logs/` 无需处理：它自带 `logs/.gitignore`（内容 `/*`），只保留 `.gitignore` 与 `README.md` 受控。
+
+---
+
+## 3. 性能热点
+
+基准网格：`dirty_mesh/merged_boolean.obj`（142,891 点 / 280,820 面），截取前 N 面做规模扫描。
+
+### 3.1 每次工具调用重建一个 Python 解释器（最大头）
+
+**现象.** `ExecutionAgent.execute()` 每执行**一个动作**就通过 MCP stdio 起一个 `python -m mcp_servers.worker`，调用一次工具就退出。
+
+| 场景 | 实测耗时 |
+|---|---|
+| 裸解释器启动 | 0.04 s |
+| worker 导入链（numpy/trimesh/scipy/shapely/pydantic/mcp…） | **1.95 s** |
+| 真实一次 `cleanup` 走 MCP | **2038 ms** |
+| 同一个 `cleanup` 直接函数调用 | 65 ms |
+
+**结论.** 约 97% 的时间是进程启动，与工具本身无关。
+
+**影响.** 预算 24 时单栋楼最坏 ~47 s 纯等待；`logs/archive` 中 300 栋批跑意味着数小时空转。
+
+**处理.** 改为"每次运行一个 worker"，并在测试中固定住两条语义：工具自身报错**不**重建进程，只有传输失败才重建。
+
+**改造后的实测.**
+
+| 调用序 | 耗时 |
+|---|---|
+| 第 1 次（含启动） | 1.85 s |
+| 第 2 次 | 0.01 s |
+| 第 3 次 | 0.06 s |
+| 第 4 次 | 0.05 s |
+
+### 3.2 实现 3.1 时踩到的正确性陷阱：anyio 任务组亲和性
+
+**现象.** 第一版把 MCP 会话直接存在 agent 上、在 `RepairRun.search()` 的 `finally` 里关闭，结果 9 个测试报：
+
+```
+RuntimeError: Attempted to exit cancel scope in a different task than it was entered in
+```
+
+**根因.** MCP 的 `stdio_client` / `ClientSession` 内部使用 anyio task group，**只能由打开它的那个 asyncio 任务退出**；而 LangGraph 在不同任务里调度图节点——进入发生在节点任务，退出发生在搜索任务。
+
+**处理.** 让一个**专用任务**持有会话并负责进入/退出，调用方通过队列递交请求、等待 future：
+
+- `_serve(requests)`：唯一持有 `AsyncExitStack` 的任务，进入会话后循环取请求；
+- `_start_worker()`：懒启动 + 就绪事件 + 启动异常回传；
+- `execute()`：投递请求、等待结果、超时兜底；
+- `aclose()`：投 `None` 哨兵让专用任务自己收尾。
+
+**验证.** 新增测试覆盖：同一进程内两次调用仍是同一个 task 对象、工具报错后进程存活、未开会话时 `aclose()` 无副作用。
+
+### 3.3 `edges()` 是逐面 Python 循环
+
+**现象.** `geometry/mesh.py` 的 `edges()` 对每个面做 Python 级循环并构造元组字典。
+
+| 面数 | 耗时 | 每面成本 |
+|---|---|---|
+| 5,000 | 5.0 ms | 1.00 µs |
+| 20,000 | 40.6 ms | 2.03 µs |
+| 80,000 | 188.9 ms | 2.36 µs |
+
+**结论.** 每面成本随规模上升（字典扩容与缓存不友好），**超线性**。而它在一次快照周期内至少被调用 2 次（`inspect` 一次、`localize` → `surface_incidence` 一次），另有 `seams`、`boundary_regions` 与各工具调用。
+
+**处理.** 新增向量化原语 `edge_groups()`：把每条半边编码成 `min*stride + max` 的整数键，一次稳定排序后按组切分，返回 `(组键, 组起点, 组计数, 所属面, 方向, 步长)`。同样输入的键计算只要 **4.9 ms（80k 面）**，约 38 倍。
+
+**落地范围（谨慎取舍）.** 只把**热路径**切到新原语：`inspect()` 改为纯向量化计数，`surface_incidence()` 改为由 `edge_groups` 构建。`edges()` 保持原样不动——它仍被 `planar_caps` / `surface_patches` / `extensions` / 各工具使用，改接口的风险大于收益。
+
+### 3.4 `localize()` 把同一份点去重算了两遍
+
+**现象.** `localize()` 与它调用的 `boundary_regions()` **都对同一个 `mesh.points`** 执行 `np.unique(points, axis=0, return_inverse=True)`（三列 lexsort，代价与点数强相关）。
+
+**实测.** 20k 面时单次 **56.2 ms**，而 `localize` 整体 237 ms —— **白算掉 24%**。
+
+**处理.** `boundary_regions(incidence, points, vertex_keys=None)` 增加可选参数，`localize` 传入自己已算好的结果；其它调用方（`tools.fill_small_holes`、`native_backend`）不传，行为不变。
+
+### 3.5 汇总
+
+| 指标（20k 面） | 改造前 | 改造后 |
+|---|---|---|
+| `inspect` | 61.5 ms | 37.6 ms |
+| `localize` | 237 ms | 127.6 ms |
+| 快照周期（两者合计） | 299 ms | **165 ms** |
+| 一次工具动作 | ~1.97 s | 0.01–0.06 s（首次 1.85 s） |
+
+补充：50k 面时 `inspect` 从 273 ms 降到 75 ms。
+
+---
+
+## 4. Agent 策略问题
+
+### 4.1 Planner 上下文没有体积预算
+
+**现象.** `plan_with_feedback` 组装上下文时，`feedback` 只按条数截断（`[-8:]`），每条含 before/after 统计再加最多 1000 字符的执行反馈；`case_hints` 则完全不截断。运行越久、动作越多，提示词越大，而响应侧却硬顶 `max_tokens=1024`。
+
+**处理.** 新增 `bounded_entries(entries, limit, max_items)`，按**序列化字节数**保留最新条目：feedback 上限 24,000 字节（仍限 8 条），case_hints 上限 8,000 字节。单条超限时也会保留最后一条，避免上下文变空。
+
+### 4.2 扩展预算耗尽被伪装成配方失败
+
+**现象.** `stage_extension` 用 `raise ValueError("Extension proposal budget exhausted")` 表达"没预算了"，该异常被同一函数的 `except` 捕获后记为 `extension_rejected`，并追加进 `self.feedback`。于是 Planner 会收到一条并不存在的"配方失败"。
+
+**处理.** 预算检查前移到 `try` 之前，改为记录 `extension_skipped`（`status: budget_exhausted`）并直接返回，不再进入反馈。
+
+**验证.** 测试断言：预算耗尽时 `feedback` 为空，`agent_events` 有 `extension_skipped` 且没有 `extension_rejected`。
+
+### 4.3 `manifold_merge` 无条件进入候选
+
+**现象.** `PlanningAgent.actions()` 结尾无条件 `actions.append("manifold_merge")`。
+
+**分析.** Manifold 转换需要闭合且朝向一致的曲面。对"闭合、无开边/反向边/非流形边、只有单壳自交"的网格，它注定被拒，却占掉一次预算与一条失败记录；而这类快照本来应尽快走到扩展提议（`retriangulate_planar_base` / 表面程序）路径。
+
+**处理.** 改为 `if d.open_edges or d.nonmanifold_edges or not actions:` —— 保留它是唯一候选的情形（例如只有非流形边、规则列表为空），去掉注定失败的追加。
+
+---
+
+## 5. 存储与运维
+
+### 5.1 内容寻址快照只增不减
+
+**现象.** `Snapshots.save()` 把每个中间快照写成 `<sha256>.npz`，从不删除；`logs/archive` 历史已累计 427 MB。
+
+**处理.** 新增 `python -m storage.retention`：
+
+| 参数 | 语义 |
+|---|---|
+| `--keep-runs N` | 保护最近 N 次运行引用到的**全部**快照，绝不删除 |
+| `--max-bytes` | 在保护集之外继续删到该字节数，达标即停 |
+| `--apply` | 默认只出报告；不加就绝不删除 |
+| 删除顺序 | 所属运行由旧到新；无节点引用的孤儿文件最先 |
+| 文件范围 | 只处理匹配 `<sha256>.npz` 的文件 |
+
+**三个安全性设计.**
+
+1. 只读审计库、**不动任何行**：被清理运行的历史仍可查询，只是不能再 `--from-node` 恢复网格（这一取舍写进了 README）。
+2. **空审计库拒绝执行**（`status: no_runs`）：否则所有文件都像孤儿，会把属于另一个库的快照整个删光。
+3. 新旧以 `nodes.id` 自增计数器排序：schema 里没有时间戳，这是唯一可靠的顺序信号（已写在代码注释中）。
+
+**真实集成验证.** 两次不同输入的 CLI 修复产生 3 个产物 → dry-run 报删 2、磁盘不变 → `--apply` 后剩 1（保留运行的那份）。
+
+**实测发现（值得记录）.** 先用**同样的输入跑了两次**，两个运行完全共享快照，磁盘只有 2 个文件、一个都删不掉——内容寻址去重让实际删除量远小于"按运行计账"的直觉预期。这是正确行为：批量跑同样几何不会按运行数线性膨胀。
+
+---
+
+## 6. 工具链缺失
+
+**现象.** 无 `pyproject.toml`、无 ruff/mypy 配置、无 CI；3,477 行源码仅靠 31 个 unittest 保障。
+
+**处理.** 新增根目录 `pyproject.toml`，固定规则集而非继承机器上的临时配置：
+
+```toml
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
+```
+
+**取舍说明.** 不启用 E501（行宽）：模块中最长行 152 字符，强制 120 会引入 13 处纯格式改动，而现有长表达式（验收链、程序校验）不折行反而更易读。
+
+**落地.** 按该配置修正 40 处机械问题（导入排序、`zip` 显式 `strict`、`datetime.UTC` 别名、yoda 条件、未使用循环变量），现在 `ruff check` 全绿。
+
+**验证.** 用 `uvx ruff`（不污染项目 venv）执行；`ruff check` all passed；`compileall` 通过。
+
+---
+
+## 7. 已识别但未处理的事项及理由
+
+| 事项 | 为什么没做 |
+|---|---|
+| **mypy 类型检查** | 代码库几乎没有类型标注，直接接入会产生数百条噪音；要做得先补标注，属独立课题，不宜混在性能提交里。 |
+| **GitHub CI** | 仓库有 remote，但 `test_native_backends` 依赖 WSL + CGAL/OCCT 二进制，在 GitHub runner 上会失败。需要先决定"跳过还是自建镜像"，这属于平台取舍，不应替作者拍板。 |
+| **快照时间戳（按天保留）** | `runs` 表没有时间戳，按"保留 N 天"需要 schema 迁移 + 历史回填（回填还得读 `logs/runs/*.json` 的 mtime）。当前用运行窗口 + 字节预算已覆盖主要场景，暂不引入迁移风险。 |
+| **`edges()` 本身提速** | 剩余调用方（工具、平面帽、表面程序）不在快照周期热路径上；改接口的回归风险大于收益。 |
+| **API key 轮换** | 只能由账号侧完成。 |
+
+---
+
+## 8. 排查方法学（本次的有效做法，建议沿用）
+
+1. **先量化再改。** `edges()` 的收益不是靠读代码猜的——规模扫描发现每面成本从 1.0 µs 涨到 2.36 µs（超线性），才确认是字典扩容导致，而不是常数开销。
+2. **把旧实现留作 oracle。** 向量化重构没有"看起来对"这一步：新增测试直接以旧的字典实现为参照，逐项断言 `open/reversed/nonmanifold` 计数与 `surface_incidence` 整个字典完全相等，否则重构无从证明等价。
+3. **原型里我也会写错。** 第一版 `edge_groups` 用**全部半边**当组键、`ends` 哨兵用了**组数**而不是半边数，两处都是靠断言在原型阶段立刻暴露的——如果直接进代码库再靠人眼审查，很可能带着错误通过测试。
+4. **环境问题与代码问题必须分开验证。** 最初 9 个失败看起来像代码回归，重建干净环境块后确认 31/31 全过，才定论"全是环境"。修复后再回到**原始畸形环境**下复跑，才证明代码真的自愈了。
+5. **不要顺序读取两个管道。** `ReadToEnd()` 先后读 stdout 和 stderr 会死锁（stderr 写满缓冲区后子进程阻塞），应重定向到文件或并发读取。
+6. **小收益不值得引入风险。** `surface_incidence` 向量化后只有 1.2–1.6×（字典构造本质上受 Python 限制），仍接受是因为改动能与 `inspect` 共用同一原语；若只有 1.1× 就该放弃。
+
+---
+
+## 附录 A 提交清单
+
+| 提交 | 时间 | 内容 |
+|---|---|---|
+| `030582d92` | 22:57 | 修复代理环境下的模型客户端崩溃并清理失效入口 |
+| `e6723b134` | 22:59 | 将本地几何样本和模型权重加入 `.gitignore` |
+| `191499c12` | 23:00 | 忽略 `.vscode/` 编辑器配置 |
+| `6bdeaccd9` | 23:15 | 优化网格热路径与工具进程复用，并引入静态检查 |
+| `221ccdcd8` | 23:27 | 新增快照保留策略，按运行窗口清理内容寻址存储 |
+
+## 附录 B 复现与验证命令
+
+```powershell
+# 全量回归测试
+.\.venv\Scripts\python -m unittest discover -s tests -v
+
+# 静态检查（配置见 pyproject.toml）
+uvx ruff check main.py mesh_repair.py agents geometry mcp_servers storage tests
+
+# 字节码编译
+.\.venv\Scripts\python -m compileall -q main.py mesh_repair.py agents geometry mcp_servers storage tests
+
+# 端到端修复（规则模式，不调用模型）
+.\.venv\Scripts\python -m mesh_repair input.obj --out repaired.obj --config config.example.toml
+
+# 快照清理：先看计划，确认后再删
+.\.venv\Scripts\python -m storage.retention --store .mesh-repair --keep-runs 20
+.\.venv\Scripts\python -m storage.retention --keep-runs 20 --apply
+
+# 确认没有已跟踪文件被忽略规则误伤
+git ls-files -i -c --exclude-standard
+```
+
+## 附录 C 当前基线
+
+| 项目 | 数值 |
+|---|---|
+| 受跟踪文件 | 54（含本文档） |
+| 源码行数（含 main/mesh_repair 与四个包） | 3,477 |
+| 测试文件 | 10 |
+| 测试用例 | 58（全部通过） |
+| 静态检查 | ruff，全绿 |
