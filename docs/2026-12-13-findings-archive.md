@@ -391,8 +391,8 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
 | **`native-cache` 241 MB 构建缓存** | 属于可重建的编译缓存，清理需要重新构建 CGAL/Geogram/OCCT；没有删除命令，避免误删后长时间无法恢复。 |
 | **`rag-deps` 109.6 MB 放在 `.mesh-repair/` 下** | 这是依赖而非运行产物，位置与 `.venv` 语义冲突；移动会影响既有 `[rag].python_executable` 配置，未动。 |
 | **日志与 SQLite 无保留策略** | `logs/archive` 已 654 文件 / 27.1 MB；`nodes`/`analyses`/`agent_events` 随运行增长，没有裁剪或 VACUUM。保留工具只覆盖 `objects/`。 |
+| **模型返回非法输出会中止整次修复** | Thingi10K 实测发现：`39150.stl` 因 `PlannerError: Planner model unavailable: model returned an invalid inspection request` 直接 `failed`，同批其余样本都能正常结束。该错误会重试一次，之后仍抛出并终止运行，提示语还把"输出不合法"写成"模型不可用"。更稳的做法是降级为本地规则计划继续，或至少保留最佳快照返回 `needs_review`。未修，属于行为策略选择。 |
 | **测试覆盖缺口（范围比初判小得多）** | 复核后修正：`_admit_case` 由 `test_case_admission_skips_similar_runs_but_preserves_new_solutions` 直接覆盖；`surface_program` 经 `test_tool_extensions` 的 program 提案走到；`publish()` 由所有 CLI 测试端到端覆盖。真正的薄点只剩：`find_seam_splits` 仅由 CLI 端到端间接覆盖；`_admit_case` 的 legacy 分支（`case_profiles` 缺行时回退读 `analyses`）无用例；`ExecutionAgent` 的传输失败重建路径难以单测，未覆盖。 |
-| **worker 会话跨事件循环复用** | `_start_worker` 里留了"另一个事件循环持有会话则丢弃句柄"的分支，丢弃时无法 `await` 关闭，会泄漏一个子进程。当前调用方（每次 `asyncio.run` 新建 agent）不会触发。 |
 
 ---
 
