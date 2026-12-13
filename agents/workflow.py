@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import heapq
 import json
 from pathlib import Path
+import re
 from time import perf_counter
 from typing import TypedDict
 import uuid
@@ -15,7 +16,9 @@ from langgraph.graph import END, START, StateGraph
 
 from geometry.localize import localize
 from geometry.mesh import Diagnostics, inspect
+from geometry.planar_caps import planar_cap_replacements
 from geometry.tetgen import run_tetgen
+from mcp_servers.extensions import MAX_TOLERANCE, OPERATORS, Recipe, boundary_matches
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, discover_native
 from storage.embedding import BgeM3, diagnosis_text
 from mcp_servers.tools import tool_versions
@@ -24,7 +27,9 @@ from storage.snapshots import Snapshots
 
 from .diagnosis import analyze_causes
 from .executor import ChatExecutor, ExecutionAgent
-from .planner import ChatPlanner, PlannerError
+from .extensions import DEFECTS, MAX_PROPOSALS, StagedExtension, check_improvement, compatible_extension
+from .planner import ChatPlanner, InspectRegions, PlannerError
+from .usage import ACTIVE_USAGE, ModelUsage
 
 
 @dataclass
@@ -54,6 +59,8 @@ class SearchState(TypedDict, total=False):
     dispatched_action: str | None
     dispatch_reason: str
     result_node: Node | None
+    inspection_request: InspectRegions | None
+    observations: list[dict]
 
 
 class PlanningAgent:
@@ -82,7 +89,7 @@ class RepairRun:
     def __init__(self, journal: Journal, snapshots: Snapshots, target, budget, timeout, tetgen, max_depth=8,
                  *, model_planner: ChatPlanner | None = None, native_dir: Path = DEFAULT_NATIVE_DIR,
                  native_wsl: str | None = None, semantic: BgeM3 | None = None,
-                 model_executor: ChatExecutor | None = None):
+                 model_executor: ChatExecutor | None = None, economy: bool = False):
         self.journal = journal
         self.snapshots = snapshots
         self.target = target
@@ -96,6 +103,8 @@ class RepairRun:
         self.model_planner = model_planner
         self.model_executor = model_executor
         self.dual_agents = model_planner is not None and model_executor is not None
+        self.economy = economy
+        self.usage = ModelUsage()
         self.semantic = semantic
         self.model_calls = 0
         self.planner_replies = 0
@@ -104,6 +113,10 @@ class RepairRun:
         self.feedback = []
         self.rejections = {}
         self.attempts = {}
+        self.extension_proposals = 0
+        self.extensions: dict[tuple[str, str], StagedExtension] = {}
+        self.probed_extensions: set[tuple[str, str]] = set()
+        self.extension_evidence: dict[str, dict] = {}
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.versions.update({name: tool.version for name, tool in self.native_tools.items()})
@@ -139,7 +152,7 @@ class RepairRun:
         if key in self.attempts:
             cached = self.attempts[key]
             if cached and cached.id != parent.id:
-                new_trace = [*parent.trace, {"name": action, "version": self.versions[action]}]
+                new_trace = [*parent.trace, cached.trace[-1]]
                 return self.record(parent.id, cached.artifact, action, source, new_trace,
                                    reused_node=cached.id)
             return None
@@ -148,7 +161,13 @@ class RepairRun:
         self.attempts[key] = None
         started = perf_counter()
         try:
-            result = await self.executor.execute(action, parent.artifact)
+            extension = self.extensions.get(key)
+            if extension:
+                result = {"artifact": extension.output, "version": extension.recipe.version}
+            elif action.startswith("ext_"):
+                raise ValueError("Extension is not registered for this snapshot")
+            else:
+                result = await self.executor.execute(action, parent.artifact)
             elapsed_ms = round((perf_counter() - started) * 1000)
             version = result["version"]
             if version != self.versions[action]:
@@ -158,11 +177,15 @@ class RepairRun:
                 self.journal.node(self.id, parent.id, artifact, action, "no_change",
                                   {"source": source, "tool_version": version, "tool_ms": elapsed_ms})
                 return None
-            trace = [*parent.trace, {"name": action, "version": version}]
-            node = self.record(parent.id, artifact, action, source, trace, tool_ms=elapsed_ms)
+            trace_step = {"name": action, "version": version}
+            if extension:
+                trace_step["extension"] = extension.recipe.payload()
+            trace = [*parent.trace, trace_step]
+            details = {"extension_probe_ms": extension.probe_ms} if extension else {}
+            node = self.record(parent.id, artifact, action, source, trace, tool_ms=elapsed_ms, **details)
         except Exception as exc:
             self.journal.node(self.id, parent.id, None, action, "failed",
-                              {"source": source, "tool_version": self.versions[action],
+                              {"source": source, "tool_version": self.versions.get(action),
                                "elapsed_ms": round((perf_counter() - started) * 1000),
                                "error": f"{type(exc).__name__}: {exc}"})
             return None
@@ -235,18 +258,56 @@ class RepairRun:
         self.journal.plan(self.id, parent.id, source, actions, reason)
         return actions, source
 
+    async def try_economy(self, state: SearchState) -> SearchState:
+        root = state['root']
+        d = root.diagnostics
+        if any((d.open_edges, d.nonmanifold_edges, d.duplicate_faces, d.degenerate_faces)):
+            return {}
+        current = root
+        if d.reversed_edges and len(current.trace) < self.max_depth:
+            current = await self.step(root, 'orient', 'economy') or root
+        if (current.tier < self.target and current.diagnostics.self_intersections
+                and not current.diagnostics.reversed_edges and len(self.attempts) < self.budget
+                and len(current.trace) < self.max_depth):
+            local = self.localize_node(current)
+            if local['face_components'] == 1 and self.find_extension_evidence(current).get('planar_base_caps'):
+                proposal = {'steps': [{'op': 'retriangulate_planar_base'}]}
+                name = await self.stage_extension(current, proposal, automatic=True)
+                if name:
+                    current = await self.step(current, name, 'economy') or current
+        self.journal.agent_event(self.id, root.id, 'economy', {
+            'actions': [step['name'] for step in current.trace], 'candidate_node': current.id,
+            'passed': current.tier >= self.target,
+        })
+        if current.tier >= self.target:
+            return {'winner': current}
+        if current.id != root.id:
+            frontier = state['frontier'].copy()
+            heapq.heappush(frontier, (self.planner.priority(current), current.id, current))
+            best = min((root, current), key=self.planner.priority)
+            return {'frontier': frontier, 'best': best}
+        return {}
+
     async def replay_cases(self, state: SearchState) -> SearchState:
         root, best = state["root"], state["best"]
         frontier = state["frontier"].copy()
         analysis = self.analyze_node(root, self.localize_node(root)) if self.semantic or self.dual_agents else None
         cases = self.journal.retrieve(
             root.diagnostics, self.target, self.versions, semantic=self.semantic, analysis=analysis,
+            compatible_extension=compatible_extension if self.dual_agents else None,
         )
         if self.dual_agents:
             allowed = set(self.eligible_actions(root, analysis))
-            hints = [{"run_id": case_id, "similarity": score,
-                      "actions": [step["name"] for step in trace]}
-                     for score, case_id, trace in cases if trace[0]["name"] in allowed]
+            hints = []
+            for score, case_id, trace in cases:
+                if trace[0]["name"] not in allowed and not compatible_extension(trace[0]):
+                    continue
+                hint = {"run_id": case_id, "similarity": score,
+                        "actions": [step["name"] for step in trace]}
+                recipes = {step["name"]: step["extension"] for step in trace if "extension" in step}
+                if recipes:
+                    hint["extension_recipes"] = recipes
+                hints.append(hint)
             self.journal.agent_event(self.id, root.id, "case_hints", {"cases": hints})
             return {"case_hints": hints}
         for _, case_id, actions in cases:
@@ -287,7 +348,7 @@ class RepairRun:
             ):
                 continue
             explored[parent.artifact] = depth
-            return {"frontier": frontier, "explored": explored, "parent": parent}
+            return {"frontier": frontier, "explored": explored, "parent": parent, "observations": []}
         return {"frontier": frontier, "parent": None}
 
     async def locate_defects(self, state: SearchState) -> SearchState:
@@ -302,43 +363,157 @@ class RepairRun:
 
     def remaining_actions(self, parent: Node, analysis: dict) -> list[str]:
         rejected = self.rejections.get(parent.artifact, set())
-        return [name for name in self.eligible_actions(parent, analysis)
+        actions = self.eligible_actions(parent, analysis)
+        actions.extend(name for artifact, name in self.extensions if artifact == parent.artifact)
+        return [name for name in actions
                 if name not in rejected and (parent.artifact, name) not in self.attempts]
+
+    def extension_descriptions(self, artifact: str, actions: list[str]) -> dict:
+        return {name: self.extensions[(artifact, name)].description() for name in actions
+                if (artifact, name) in self.extensions}
+
+    def find_extension_evidence(self, parent: Node) -> dict:
+        if parent.artifact not in self.extension_evidence:
+            evidence = {}
+            diagnostics = parent.diagnostics
+            if diagnostics.open_edges or diagnostics.self_intersections:
+                mesh = self.snapshots.load(parent.artifact)
+            if diagnostics.open_edges:
+                _, count, gap = boundary_matches(mesh, MAX_TOLERANCE)
+                evidence = {"opposite_near_boundary_edges": count, "max_relative_gap": gap if count else None}
+            if diagnostics.self_intersections:
+                patches = [ids for ids, _ in planar_cap_replacements(mesh)]
+                evidence["planar_base_caps"] = len(patches)
+                evidence["planar_base_cap_face_ids"] = [ids[:12] for ids in patches[:4]]
+            self.extension_evidence[parent.artifact] = evidence
+        return self.extension_evidence[parent.artifact]
+
+    async def stage_extension(self, parent: Node, proposal: object, *, automatic: bool = False) -> str | None:
+        details = {"snapshot_node": parent.id, "attempt": self.extension_proposals,
+                   "source": "economy" if automatic else "planner"}
+        started = perf_counter()
+        try:
+            if not automatic:
+                if self.extension_proposals >= MAX_PROPOSALS:
+                    raise ValueError("Extension proposal budget exhausted")
+                self.extension_proposals += 1
+            details["attempt"] = self.extension_proposals
+            recipe = Recipe.parse(proposal)
+            details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
+            key = (parent.artifact, recipe.name)
+            existing_version = self.versions.get(recipe.name)
+            if existing_version is not None and existing_version != recipe.version:
+                raise ValueError("Extension name conflicts with a registered tool")
+            if key in self.probed_extensions:
+                raise ValueError("This recipe has already been proposed for the snapshot")
+            self.probed_extensions.add(key)
+            result = await self.executor.probe_extension(recipe, parent.artifact)
+            if result.get("version") != recipe.version:
+                raise ValueError("Unexpected extension worker version")
+            output = result["artifact"]
+            after, _, _ = await asyncio.to_thread(self.validate, output)
+            details["after"] = after.report()
+            check_improvement(parent.diagnostics, after)
+            probe_ms = round((perf_counter() - started) * 1000)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+            rejected = {**details, "status": "extension_rejected", "reason": reason}
+            self.feedback.append(rejected)
+            self.journal.agent_event(self.id, parent.id, "extension_rejected", rejected)
+            return None
+        self.extensions[key] = StagedExtension(recipe, output, probe_ms, after)
+        self.versions[recipe.name] = recipe.version
+        self.journal.agent_event(self.id, parent.id, "extension_registered", {
+            **details, "input_artifact": parent.artifact, "output_artifact": output,
+            "before": parent.diagnostics.report(), "probe_ms": probe_ms,
+        })
+        return recipe.name
 
     async def plan_with_feedback(self, state: SearchState) -> SearchState:
         parent, analysis = state["parent"], state["analysis"]
-        actions = self.remaining_actions(parent, analysis)
+        candidates = self.remaining_actions(parent, analysis)
+        actions = []
         model = self.model_planner
         reason, diagnosis, source = "No untried applicable tool", "", "controller"
-        if actions and self.model_calls < model.config.max_calls:
-            self.model_calls += 1
+        retry_extension = False
+        observations = state.get('observations', [])
+        regions = analysis['regions']
+        compact = {**analysis, 'regions': [{key: region[key] for key in ('region_id', 'kind', 'face_count')}
+                                           for region in regions[:6]], 'findings': analysis['findings'][:6]}
+        while candidates or self.extension_proposals < MAX_PROPOSALS or retry_extension or observations:
+            if self.model_calls >= model.config.max_calls:
+                reason = "Planner model call budget exhausted"
+                break
             tetgen = self.validate(parent.artifact)[2]
-            try:
-                actions, reason, diagnosis = await asyncio.to_thread(model.make_plan, actions, {
-                    "target_tier": self.target, "snapshot_node": parent.id,
-                    "geometry": parent.diagnostics.report(), "local_analysis": analysis,
-                    "tetgen_status": tetgen["status"] if tetgen else None,
-                    "remaining_tool_calls": self.budget - len(self.attempts),
-                    "current_trace": [step["name"] for step in parent.trace],
-                    "feedback": self.feedback[-8:], "case_hints": state.get("case_hints", []),
-                })
-                source = "model"
-                self.planner_replies += 1
-            except PlannerError as exc:
-                self.journal.agent_event(self.id, parent.id, "planner", {
-                    "source": "model_error", "error": str(exc),
-                })
-                raise PlannerError(f"Planner model unavailable: {exc}") from exc
-        elif actions:
-            reason = "Planner model call budget exhausted"
-            actions = []
+            context = {
+                "target_tier": self.target, "snapshot_node": parent.id,
+                "geometry": parent.diagnostics.report(), "local_analysis": compact,
+                "tetgen_status": tetgen["status"] if tetgen else None,
+                "remaining_tool_calls": self.budget - len(self.attempts),
+                "current_trace": [step["name"] for step in parent.trace],
+                "feedback": self.feedback[-8:], "case_hints": state.get("case_hints", []),
+            }
+            if observations:
+                context['observations'] = observations
+            if regions and len(observations) < 2 and self.model_calls + 1 < model.config.max_calls:
+                context['inspection_available'] = sorted({region['kind'] for region in regions})
+            if self.extension_proposals < MAX_PROPOSALS:
+                try:
+                    evidence = await asyncio.to_thread(self.find_extension_evidence, parent)
+                except Exception as exc:
+                    evidence = {"status": "unavailable", "error": type(exc).__name__}
+                context.update(extension_operators=OPERATORS,
+                               extension_proposals_left=MAX_PROPOSALS - self.extension_proposals,
+                               extension_evidence=evidence)
+            descriptions = self.extension_descriptions(parent.artifact, candidates)
+            if descriptions:
+                context["extension_tools"] = descriptions
+            for attempt in range(2):
+                if self.model_calls + 1 >= model.config.max_calls:
+                    context.pop('inspection_available', None)
+                self.model_calls += 1
+                try:
+                    actions, reason, diagnosis, proposal = await asyncio.to_thread(model.make_plan, candidates, context)
+                    source = "model"
+                    self.planner_replies += 1
+                    break
+                except PlannerError as exc:
+                    retry = attempt == 0 and exc.retryable and self.model_calls < model.config.max_calls
+                    self.journal.agent_event(self.id, parent.id, "planner", {
+                        "source": "model_error", "error": str(exc), "retrying": retry,
+                    })
+                    if not retry:
+                        raise PlannerError(f"Planner model unavailable: {exc}") from exc
+                    context["previous_request_error"] = str(exc)
+                    await asyncio.sleep(0.5)
+            if isinstance(proposal, InspectRegions):
+                return {'inspection_request': proposal, 'pending_actions': []}
+            if proposal is None:
+                break
+            can_propose = self.extension_proposals < MAX_PROPOSALS
+            name = await self.stage_extension(parent, proposal)
+            if name is not None:
+                actions.insert(0, name)
+            if name is not None or actions or not can_propose:
+                break
+            retry_extension = True
         self.journal.plan(self.id, parent.id, source, actions, reason)
         self.journal.agent_event(self.id, parent.id, "planner", {
             "source": source, "diagnosis": diagnosis, "actions": actions, "reason": reason,
             "feedback_count": len(self.feedback),
         })
         return {"pending_actions": actions, "plan_source": source,
-                "plan_diagnosis": diagnosis, "plan_reason": reason}
+                "plan_diagnosis": diagnosis, "plan_reason": reason, "inspection_request": None}
+
+    async def observe_plan(self, state: SearchState) -> SearchState:
+        request = state['inspection_request']
+        regions = state['analysis']['regions']
+        selected = [region for region in regions if (request.kind is None or region['kind'] == request.kind)
+                    and (not request.region_ids or region['region_id'] in request.region_ids)]
+        observation = {'tool': 'inspect_regions', 'kind': request.kind, 'requested_ids': request.region_ids,
+                       'matching_regions': len(selected), 'regions': selected[:4]}
+        self.journal.agent_event(self.id, state['parent'].id, 'planner_observation', observation)
+        return {'observations': [*state.get('observations', []), observation], 'inspection_request': None}
 
     async def dispatch_plan(self, state: SearchState) -> SearchState:
         parent, actions = state["parent"], state["pending_actions"]
@@ -350,12 +525,14 @@ class RepairRun:
             raise PlannerError("Executor model call budget exhausted")
         self.executor_model_calls += 1
         try:
+            extensions = self.extension_descriptions(parent.artifact, actions)
             action, reason = await asyncio.to_thread(model.dispatch, actions, {
                 "snapshot_node": parent.id, "target_tier": self.target,
                 "geometry": parent.diagnostics.report(), "local_analysis": state["analysis"],
                 "plan": {"diagnosis": state["plan_diagnosis"], "reason": state["plan_reason"],
                          "actions": actions},
                 "latest_feedback": self.feedback[-1] if self.feedback else None,
+                **({"extension_tools": extensions} if extensions else {}),
             })
         except PlannerError as exc:
             self.journal.agent_event(self.id, parent.id, "executor_dispatch", {
@@ -398,17 +575,33 @@ class RepairRun:
                     "issue": issue, "reason": reason, "before": parent.diagnostics.report(),
                     "after": result.diagnostics.report() if result is not None else None,
                     "achieved_tier": result.tier if result is not None else parent.tier}
+        if result is not None:
+            feedback["measured_changes"] = {
+                name: feedback["after"][name] - feedback["before"][name] for name in DEFECTS
+            }
+        elif status == "no_change":
+            feedback["measured_changes"] = dict.fromkeys(DEFECTS, 0)
         model = self.model_executor
-        if issue is not None and action is not None and (
+        if not self.economy and issue is not None and action is not None and (
             self.executor_model_calls < model.config.max_calls
         ):
             self.executor_model_calls += 1
             try:
-                feedback["executor_feedback"] = await asyncio.to_thread(model.assess, feedback)
+                advisory = await asyncio.to_thread(model.assess, feedback)
+                feedback["executor_feedback"] = advisory
                 self.executor_replies += 1
             except PlannerError as exc:
                 feedback["feedback_model_error"] = str(exc)
-        self.feedback.append(feedback)
+        after = feedback.get("after") or (feedback["before"] if status == "no_change" else {})
+        advisory = feedback.get("executor_feedback", "")
+        if after.get("open_edges") == 0 and re.search(
+            r"\b(?:boundary (?:is|remains) (?:still )?open|(?:has|with|still) open boundar(?:y|ies))\b",
+            advisory, re.IGNORECASE,
+        ):
+            feedback["executor_feedback_conflict"] = "Reported an open boundary despite zero open edges"
+            self.feedback.append({key: value for key, value in feedback.items() if key != "executor_feedback"})
+        else:
+            self.feedback.append(feedback)
         self.journal.agent_event(self.id, parent.id, "executor_feedback", feedback)
         if result is not None and result.tier >= self.target:
             return {"winner": result}
@@ -419,7 +612,7 @@ class RepairRun:
             heapq.heappush(frontier, (rank, result.id, result))
             if rank < self.planner.priority(best):
                 best = result
-        if self.remaining_actions(parent, state["analysis"]):
+        if self.remaining_actions(parent, state["analysis"]) or self.extension_proposals < MAX_PROPOSALS:
             heapq.heappush(frontier, (self.planner.priority(parent), parent.id, parent))
         return {"frontier": frontier, "best": best}
 
@@ -455,7 +648,13 @@ class RepairRun:
         graph.add_node("locate_defects", self.locate_defects)
         graph.add_node("analyze_defects", self.analyze_defects)
         graph.add_node("plan_snapshot", self.plan_with_feedback if self.dual_agents else self.plan_snapshot)
-        graph.add_edge(START, "replay_cases")
+        if self.economy:
+            graph.add_node('try_economy', self.try_economy)
+            graph.add_edge(START, 'try_economy')
+            graph.add_conditional_edges('try_economy', lambda state: END if 'winner' in state else 'replay_cases',
+                                        [END, 'replay_cases'])
+        else:
+            graph.add_edge(START, "replay_cases")
         graph.add_conditional_edges(
             "replay_cases", lambda state: END if "winner" in state else "select_snapshot",
             [END, "select_snapshot"],
@@ -467,12 +666,15 @@ class RepairRun:
         graph.add_edge("locate_defects", "analyze_defects")
         graph.add_edge("analyze_defects", "plan_snapshot")
         if self.dual_agents:
+            graph.add_node('observe_plan', self.observe_plan)
+            graph.add_edge('observe_plan', 'plan_snapshot')
             graph.add_node("dispatch_plan", self.dispatch_plan)
             graph.add_node("execute_dispatch", self.execute_dispatch)
             graph.add_node("return_feedback", self.return_feedback)
             graph.add_conditional_edges(
-                "plan_snapshot", lambda state: "dispatch_plan" if state["pending_actions"] else "select_snapshot",
-                ["dispatch_plan", "select_snapshot"],
+                "plan_snapshot", lambda state: ('observe_plan' if state.get('inspection_request') else
+                                                'dispatch_plan' if state['pending_actions'] else 'select_snapshot'),
+                ['observe_plan', 'dispatch_plan', 'select_snapshot'],
             )
             graph.add_edge("dispatch_plan", "execute_dispatch")
             graph.add_edge("execute_dispatch", "return_feedback")
@@ -502,16 +704,21 @@ class RepairRun:
         with self.journal.db:
             self.journal.db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?)",
                                     (self.id, source, self.target, "running", None, *(origin or (None, None))))
-        root = self.record(None, artifact, None, "input", [])
-        if root.tier >= self.target:
-            return root, root
-        state = await self.build_graph().ainvoke(
-            {"root": root, "best": root, "explored": {},
-             "frontier": [(self.planner.priority(root), root.id, root)]},
-            config={"recursion_limit": (len(self.versions) + 5) * (self.budget + 1) * self.max_depth + 8},
-        )
-        winner = state.get("winner")
-        return winner, root if winner else state["best"]
+        binding = ACTIVE_USAGE.set(self.usage)
+        try:
+            root = self.record(None, artifact, None, "input", [])
+            if root.tier >= self.target:
+                return root, root
+            state = await self.build_graph().ainvoke(
+                {"root": root, "best": root, "explored": {},
+                 "frontier": [(self.planner.priority(root), root.id, root)]},
+                config={"recursion_limit": (len(self.versions) + 5) * (self.budget + 1) * self.max_depth + 8},
+            )
+            winner = state.get("winner")
+            return winner, root if winner else state["best"]
+        finally:
+            ACTIVE_USAGE.reset(binding)
+            self.journal.save_model_usage(self.id, self.usage.report())
 
     def finish(self, status: str, winner: Node | None = None, root: Node | None = None):
         with self.journal.db:

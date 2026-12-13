@@ -1,0 +1,23 @@
+# Mesh repair and Agent orchestration
+numpy>=1.26
+meshio>=5.3,<6
+shapely>=2,<3
+manifold3d>=3,<4
+mapbox-earcut>=1,<3
+mcp>=1.12,<2
+langgraph>=1,<2
+langchain-openai>=1,<2
+
+# BGE-M3 embedding runtime
+torch>=2.6,<3
+transformers>=4.54,<5
+
+# City and terrain workflows
+PySide6-Essentials==6.8.3
+scipy
+trimesh
+pillow
+triangle
+boto3
+pyproj
+rasterio

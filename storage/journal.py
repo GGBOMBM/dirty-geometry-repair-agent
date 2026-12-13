@@ -56,6 +56,9 @@ class Journal:
                 id INTEGER PRIMARY KEY, run_id TEXT, node_id INTEGER,
                 stage TEXT, report TEXT
             );
+            CREATE TABLE IF NOT EXISTS run_model_usage (
+                run_id TEXT PRIMARY KEY, report TEXT NOT NULL
+            );
         """)
 
     def node(self, run, parent, artifact, action, status, report) -> int:
@@ -66,14 +69,19 @@ class Journal:
             )
         return cursor.lastrowid
 
-    def retrieve(self, root, tier, versions, *, semantic: BgeM3 | None = None, analysis=None) -> list:
+    def retrieve(self, root, tier, versions, *, semantic: BgeM3 | None = None, analysis=None,
+                 compatible_extension=None) -> list:
         vector = fingerprint(root)
         candidates = []
         for run, stored, trace in self.db.execute(
             "SELECT run_id, vector, trace FROM cases WHERE tier>=? AND validator=?", (tier, VALIDATOR)
         ):
             actions = json.loads(trace)
-            if not actions or any(versions.get(a["name"]) != a["version"] for a in actions):
+            if not actions or any(
+                versions.get(action["name"]) != action["version"]
+                and not (compatible_extension and compatible_extension(action))
+                for action in actions
+            ):
                 continue
             previous = np.array(json.loads(stored))
             if not np.array_equal(previous[:6] > 0, vector[:6] > 0):
@@ -180,8 +188,15 @@ class Journal:
         ).fetchone()
         return (row[0], json.loads(row[1])) if row else ("not_run", {})
 
+    def save_model_usage(self, run_id: str, report: dict):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO run_model_usage VALUES (?,?)", (run_id, json.dumps(report)))
+
     def write_run_log(self, path: Path, summary: dict):
         run_id = summary["run_id"]
+        usage = self.db.execute("SELECT report FROM run_model_usage WHERE run_id=?", (run_id,)).fetchone()
+        if usage is not None and 'model_usage' not in summary:
+            summary = {**summary, 'model_usage': json.loads(usage[0])}
         nodes = [
             {"id": node, "parent": parent, "artifact": artifact, "action": action,
              "status": status, "report": json.loads(report)}

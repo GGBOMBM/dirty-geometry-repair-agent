@@ -1,0 +1,34 @@
+"""Serve one validated recipe and its bound immutable input over MCP stdio."""
+
+import argparse
+import json
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+from storage.snapshots import Snapshots
+from .extensions import Recipe
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("snapshots", type=Path)
+    parser.add_argument("input_artifact")
+    parser.add_argument("recipe")
+    args = parser.parse_args()
+    recipe = Recipe.parse(json.loads(args.recipe))
+    snapshots = Snapshots(args.snapshots)
+    server = FastMCP("surface-repair-extension")
+
+    @server.tool(name=recipe.name)
+    def run(artifact: str) -> dict[str, str]:
+        if artifact != args.input_artifact:
+            raise ValueError("Extension is scoped to the approved input snapshot")
+        mesh = snapshots.load(artifact)
+        return {"artifact": snapshots.save(recipe.apply(mesh)), "version": recipe.version}
+
+    server.run()
+
+
+if __name__ == "__main__":
+    main()

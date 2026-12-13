@@ -36,7 +36,9 @@ class PlannerTests(unittest.TestCase):
                     self.send_error(400)
                     return
                 body = json.dumps({"choices": [{"message": {"role": "assistant",
-                                                           "content": json.dumps(responses[index])}}]}).encode()
+                                                           "content": json.dumps(responses[index])}}],
+                                   "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120,
+                                             "prompt_tokens_details": {"cached_tokens": 40}}}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -57,7 +59,9 @@ class PlannerTests(unittest.TestCase):
                         f'[deepseek]\nbase_url="http://127.0.0.1:{server.server_port}/v1"\n'
                         'model="planner-model"\napi_key="test-token"\n'
                         '[repair_agent]\nprovider="deepseek"\nmax_calls=2\n'
-                        '[execution_agent]\nprovider="repair_agent"\nmodel="executor-model"\nmax_calls=3\n',
+                        '[execution_agent]\nprovider="repair_agent"\nmodel="executor-model"\nmax_calls=3\n'
+                        '[execution_agent.pricing]\ninput_usd_per_million=2\noutput_usd_per_million=4\n'
+                        'cached_input_usd_per_million=1\n',
                         encoding="utf-8",
                     )
                     source = base / "input.ply"
@@ -74,6 +78,12 @@ class PlannerTests(unittest.TestCase):
                                       summary["executor_model_calls"], summary["tool_calls"]),
                                      ("dual_llm", 2, 3, 2))
                     self.assertEqual(summary["achieved_tier"], 2)
+                    usage = summary['model_usage']
+                    self.assertEqual((usage['input_tokens'], usage['output_tokens'], usage['cached_input_tokens']),
+                                     (500, 100, 200))
+                    self.assertEqual((usage['by_role']['planner']['calls'], usage['by_role']['executor']['calls']), (2, 3))
+                    self.assertIsNone(usage['cost_usd'])
+                    self.assertAlmostEqual(usage['known_cost_usd'], .00072)
                     self.assertEqual([call["model"] for call in requests],
                                      ["planner-model", "executor-model", "executor-model",
                                       "planner-model", "executor-model"])

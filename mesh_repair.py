@@ -50,6 +50,7 @@ def main(argv=None) -> int:
     parser.add_argument("--store", type=Path, default=Path(".mesh-repair"))
     parser.add_argument("--config", type=Path, help="Planner TOML file. Defaults to config.local.toml if present.")
     parser.add_argument("--budget", type=int, default=24)
+    parser.add_argument("--economy", action="store_true", help="Try bounded geometry rules before calling models.")
     parser.add_argument("--timeout", type=float, default=45)
     parser.add_argument("--tetgen", default="tetgen")
     parser.add_argument("--native-dir", type=Path, default=DEFAULT_NATIVE_DIR)
@@ -76,6 +77,9 @@ def main(argv=None) -> int:
         if executor_config and config is None:
             raise ValueError("[execution_agent] requires a configured [repair_agent]")
         rag_config = RagConfig.from_section(settings.get("rag", {}), config_path)
+        policy = settings.get('repair_policy', {})
+        if not isinstance(policy, dict) or type(policy.get('economy', False)) is not bool:
+            raise ValueError('[repair_policy].economy must be a boolean')
     except (OSError, ValueError) as exc:
         parser.error(f"Invalid planner configuration: {exc}")
     store = args.store.resolve()
@@ -86,7 +90,8 @@ def main(argv=None) -> int:
                            model_planner=ChatPlanner(config) if config else None,
                            model_executor=ChatExecutor(executor_config) if executor_config else None,
                            native_dir=args.native_dir, native_wsl=args.native_wsl,
-                           semantic=BgeM3(rag_config) if rag_config else None)
+                           semantic=BgeM3(rag_config) if rag_config else None,
+                           economy=args.economy or policy.get('economy', False))
         started = perf_counter()
         log_path = store / "runs" / f"{engine.id}.json"
         report = {"run_id": engine.id, "target": args.target,
@@ -133,12 +138,14 @@ def main(argv=None) -> int:
             report.update(status="failed", error=f"{type(exc).__name__}: {exc}")
             exit_code = 1
         report.update(tool_calls=len(engine.attempts), model_calls=engine.model_calls,
+                      extension_proposals=engine.extension_proposals,
                       planner_model_replies=engine.planner_replies,
                       executor_model_calls=engine.executor_model_calls,
                       executor_model_replies=engine.executor_replies,
                       planner_model=config.model if config else None,
                       executor_model=executor_config.model if executor_config else None,
                       agent_mode="dual_llm" if engine.dual_agents else "planner_llm" if config else "rules",
+                      economy=engine.economy, model_usage=engine.usage.report(),
                       elapsed_ms=round((perf_counter() - started) * 1000))
         report["rag"] = engine.semantic.report() if engine.semantic else {"status": "disabled"}
         try:

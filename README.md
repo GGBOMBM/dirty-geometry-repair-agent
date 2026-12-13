@@ -1,10 +1,10 @@
 # 网格修复 Agent
 
-需要 Python 3.11 或更新版本。用独立环境安装 `requirements-repair.txt` 后运行。
+需要 Python 3.11 或更新版本。修复、BGE-M3 和城市网格工作流的 Python 依赖统一在 `requirements.txt`，建议在独立环境中安装。
 
 ```powershell
 uv venv
-uv pip install -r requirements-repair.txt
+uv pip install -r requirements.txt
 .\.venv\Scripts\python -m mesh_repair input.obj --out repaired.ply
 .\.venv\Scripts\python -m mesh_repair input.obj --out repaired.stl --target 3 --tetgen "C:\tools\tetgen.exe"
 ```
@@ -33,10 +33,10 @@ uv pip install -r requirements-repair.txt
 
 只有通过目标档并成功导出的修复轨迹才进入案例库。检索使用本地结构化缺陷向量和余弦相似度，并匹配目标档与工具版本。在新规划前尝试匹配路线，按当前输入重新验收。退出码 `0` 表示通过并已导出，`2` 表示搜索未达到目标，`1` 表示读写或执行错误。
 
-`[rag].enabled = true` 会启用 BGE-M3。安装可选依赖并配置本地权重目录后，Agent 将诊断、边界拓扑和根因摘要编码成 1024 维向量，在现有 SQLite 的 `case_embeddings` 表中持久化。检索先用验收档、工具版本和几何缺陷筛选案例，再按 `semantic_weight` 混合余弦分数。旧案例会在进入候选列表时补算向量。模型目录相对于配置文件，权重只从本地读取。缺少依赖或模型加载失败时会退回几何检索，原因写入运行日志的 `rag` 字段。
+`[rag].enabled = true` 会启用 BGE-M3。配置本地权重目录后，Agent 将诊断、边界拓扑和根因摘要编码成 1024 维向量，在现有 SQLite 的 `case_embeddings` 表中持久化。检索先用验收档、工具版本和几何缺陷筛选案例，再按 `semantic_weight` 混合余弦分数。旧案例会在进入候选列表时补算向量。模型目录相对于配置文件，权重只从本地读取。缺少依赖或模型加载失败时会退回几何检索，原因写入运行日志的 `rag` 字段。
 
 ```powershell
-uv pip install -r requirements-rag.txt --torch-backend cpu
+uv pip install -r requirements.txt --torch-backend cpu
 ```
 
 使用 GPU 时可安装对应 CUDA 的 PyTorch，并将 `[rag].device` 设为 `cuda` 或 `auto`。当前 CUDA 不可用时，在 CPU 上执行。
@@ -48,6 +48,18 @@ uv pip install -r requirements-rag.txt --torch-backend cpu
 在本地的 `config.local.toml` 中添加示例配置里的 `[repair_agent]` 表，也可以用 `--config` 指定文件。填写 `base_url`、`model`、`api_key` 后启用兼容 Chat Completions 的模型。配置模板中的三项均留空，默认使用本地规则。模型接收诊断指标、候选工具和近期执行摘要，用于排序修复动作。模型超时或返回无效计划时回退到本地规则。SQLite 的 `plans` 表记录动作顺序、来源和理由。
 
 同时配置 `[repair_agent]` 和 `[execution_agent]` 会启用双模型模式。两个角色都通过 LangChain 的 `ChatOpenAI` 接入兼容 Chat Completions 的服务。两者可以分别设置 `provider = "deepseek"`，也可以让从 Agent 设置 `provider = "repair_agent"` 复用 Planner 的连接和令牌，并按需覆盖模型。Planner 基于当前快照的诊断证据给出原因和修复计划。从 Agent 审阅并选择一个计划内工具，通过 MCP 执行后，把实际结果和剩余问题反馈给 Planner。未达标时继续规划，直到通过验收、无适用工具或用完预算。历史案例在此模式下只作为建议提供给 Planner。规划或执行授权 API 失败时会停止运行并留下错误日志。运行日志的 `agent_events` 记录诊断、计划、执行决策与反馈，模型调用计数和有效回复计数分别显示。
+
+双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议三次，每个配方最多包含三个预定义几何算子。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。只有至少一项缺陷数减少、其余缺陷数均未增加并通过面片数量检查时，才将工具加入该快照的候选列表。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。试跑失败的原因会反馈给 Planner。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程。扩展仅在当前运行的原输入快照上可用。成功用过的配方随案例保存，版本兼容时可作为历史提示供 Planner 重新提议，并在新快照上重新验证。
+
+对于绕向一致、边界环唯一的重叠水平底面，Planner 可依据 `planar_base_caps` 提议 `retriangulate_planar_base`。该算子保留边界边、顶点坐标及面片总数，候选仍按原验收标准检查。规划时以工具运行前后的几何计数为准。Planner 遇到无效 JSON、模型连接失败或临时 HTTP 错误时，在调用预算内重试一次，并记录异常和重试决定。
+
+### 批量节省调用与费用统计
+
+有大量同类建筑时，可加 `--economy`，也可在批跑配置中设置 `[repair_policy] economy = true`。该模式先试几何证据明确的绕向修正，以及单壳重叠底面的重剖分。候选通过原验收后可直接输出。若可验证的步骤未达到目标，则继续走配置中的 Planner、Executor 和历史案例检索。省钱模式的模型分支用实测缺陷差值反馈，省去专门复述验收结果的模型调用。已有工具预算和验收档位继续生效。
+
+双模型 Planner 采用 LangGraph 的 ReAct 循环。先发送精简诊断；需要明细时可调用只读 `inspect_regions`，取回当前快照至多四个局部区域，再规划。每次快照规划最多两次观察，并计入同一 Planner 模型调用预算。真正的修复动作仍由 Executor 审阅，执行后由几何验收器检查。
+
+运行 JSON 的 `model_usage` 和 SQLite 的 `run_model_usage` 表记录按角色、模型及单次请求统计的输入、缓存命中、输出和推理 token。按实际套餐填写 `[repair_agent.pricing]` 和 `[execution_agent.pricing]`，单位为每百万 token 的美元价格。`cost_usd` 是按配置估算的总额。定价或服务端用量缺失时，该字段为 `null`，`known_cost_usd` 保留有依据的部分。历史日志无法补出当时未记录的 token。对同一批跑库汇总可用 `python -m storage.cost_report --store <批跑目录>`。
 
 规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
 

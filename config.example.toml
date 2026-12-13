@@ -19,3 +19,16 @@ model = "codexMix"
 api_key = ""
 timeout_seconds = 20
 max_calls = 12
+
+[repair_policy]
+# Opt in for batches. Validated winding and planar-base repairs can run without a model call.
+economy = false
+
+# Optional USD prices per 1M tokens. Configure each role from its provider invoice or rate card.
+# [repair_agent.pricing]
+# input_usd_per_million = ...
+# output_usd_per_million = ...
+# cached_input_usd_per_million = ...
+# [execution_agent.pricing]
+# input_usd_per_million = ...
+# output_usd_per_million = ...
