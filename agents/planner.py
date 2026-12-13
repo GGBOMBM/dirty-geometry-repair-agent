@@ -172,7 +172,11 @@ class ChatModel:
             model=config.model, api_key=config.api_key, base_url=config.base_url.rstrip("/"),
             timeout=config.timeout_seconds, max_retries=0, max_tokens=1024,
             use_responses_api=False, default_headers={"User-Agent": "dirty-geometry-repair-agent/1.0"},
-            http_client=httpx.Client(follow_redirects=False, timeout=config.timeout_seconds),
+            # The endpoint is configured explicitly and LangChain replaces this transport
+            # before any request, so the environment adds nothing but risk: a malformed
+            # proxy or no_proxy entry raises InvalidURL while the client is constructed.
+            http_client=httpx.Client(follow_redirects=False, timeout=config.timeout_seconds,
+                                     trust_env=False),
         )
         self.client = client.bind(response_format={"type": "json_object"})
 

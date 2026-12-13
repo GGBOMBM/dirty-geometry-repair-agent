@@ -1,24 +1,34 @@
-[execution_agent]
-base_url = ""
-model = "deepseek-flash"
-api_key = ""
-max_calls = 24
-
-[rag]
-enabled = true
-model_path = './models/bge-m3'
-device = "cuda"
-python_executable = 'D:/coding/python/anaconda/envs/agents/python.exe'
-
-
 [repair_agent]
 # Leave all three fields blank to use the local rule-based planner.
 # base_url is an OpenAI-compatible API root, before /chat/completions.
+# The three fields are all-or-nothing: a partly filled section is a configuration error.
 base_url = ""
-model = "codexMix"
+model = ""
 api_key = ""
 timeout_seconds = 20
 max_calls = 12
+
+# Uncomment to review and dispatch the Planner's plan with a second model.
+# provider = "repair_agent" reuses the [repair_agent] connection and token.
+# provider = "deepseek" reads a [deepseek] table holding base_url, model and api_key.
+# [execution_agent]
+# provider = "repair_agent"
+# model = ""
+# base_url = ""
+# api_key = ""
+# max_calls = 24
+
+
+[rag]
+# true requires local BGE-M3 weights under model_path and Sentence Transformers.
+# Missing weights or dependencies fall back to geometry-only case search.
+enabled = true
+model_path = './models/bge-m3'
+device = "cuda"
+# Blank encodes in this process. Set a path only to reuse an environment that
+# already has Sentence Transformers installed.
+python_executable = ''
+
 
 [repair_policy]
 # Opt in for batches. Validated winding and planar-base repairs can run without a model call.
@@ -32,3 +42,4 @@ economy = false
 # [execution_agent.pricing]
 # input_usd_per_million = ...
 # output_usd_per_million = ...
+# cached_input_usd_per_million = ...
