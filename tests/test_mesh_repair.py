@@ -98,6 +98,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertTrue(Path(report['worker_log']).is_file())
             self.assertEqual(report["achieved_tier"], 2)
             self.assertEqual(report["tool_calls"], 1)
+            self.assertTrue(report["native_tools_missing"])
+            self.assertTrue(any("No native repair worker" in item for item in report["warnings"]))
             np.testing.assert_array_equal(meshio.read(output).points, points)
             log = json.loads(Path(report["run_log"]).read_text(encoding="utf-8"))
             self.assertEqual(log["plans"][0]["actions"][0], "align_t_junction_seams")

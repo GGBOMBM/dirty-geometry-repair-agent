@@ -8,6 +8,7 @@ import json
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import islice
 from pathlib import Path
 from time import perf_counter
@@ -819,8 +820,11 @@ class RepairRun:
 
     async def search(self, artifact: str, source: str, origin=None) -> tuple[Node | None, Node]:
         with self.journal.db:
-            self.journal.db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?)",
-                                    (self.id, source, self.target, "running", None, *(origin or (None, None))))
+            self.journal.db.execute(
+                "INSERT INTO runs (id, source, target, status, winner, source_run, source_node, started_at) "
+                "VALUES (?,?,?,?,?,?,?,?)",
+                (self.id, source, self.target, "running", None, *(origin or (None, None)),
+                 datetime.now(UTC).isoformat(timespec="seconds")))
         binding = ACTIVE_USAGE.set(self.usage)
         try:
             root = self.record(None, artifact, None, "input", [])

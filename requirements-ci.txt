@@ -1,0 +1,24 @@
+# Minimal set for lint and the unit test suite.
+# The city and terrain workflows need torch, sentence-transformers, PySide6,
+# rasterio, boto3, pyproj, pillow and triangle; none of those are imported at
+# test time, so CI installs this file instead of requirements.txt.
+
+numpy>=1.26
+scipy
+meshio>=5.3,<6
+shapely>=2,<3
+libigl>=2.6.3,<3
+tinyobjloader>=2.0.1,<3
+pydantic>=2,<3
+manifold3d>=3,<4
+mapbox-earcut>=1,<3
+mcp>=1.12,<2
+langgraph>=1,<2
+langchain-openai>=1,<2
+langchain-core
+trimesh>=4.12,<5
+networkx>=2.5
+httpx
+openai
+
+ruff

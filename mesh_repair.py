@@ -102,12 +102,20 @@ def main(argv=None) -> int:
         log_path = logs / 'runs' / f'{engine.id}.json'
         worker_log = logs / 'workers' / f'{engine.id}.stderr.log'
         engine.executor.worker_log = worker_log
+        # A missing native backend silently removes four repair tools, so the run
+        # report states it instead of leaving only an empty native_tools list.
+        native_warnings = [] if engine.native_tools else [
+            f"No native repair worker found in {engine.executor.native_dir}; "
+            "repairs fall back to the built-in tools"
+        ]
         report = {"run_id": engine.id, "target": args.target,
                   "source": str(args.input.resolve()) if args.input else f"node:{args.from_node}",
                   "requested_output": str(args.out.resolve()),
                   "journal": str(database), "run_log": str(log_path),
                   "started_at": datetime.now(UTC).isoformat(),
-                  "native_tools": sorted(engine.native_tools)}
+                  "native_tools": sorted(engine.native_tools),
+                  "native_tools_missing": not engine.native_tools,
+                  "warnings": native_warnings}
         try:
             origin, warnings = None, []
             if args.from_node is not None:
@@ -122,7 +130,7 @@ def main(argv=None) -> int:
                 mesh, warnings = read_mesh(args.input)
                 artifact = snapshots.save(mesh)
             winner, root_or_best = asyncio.run(engine.search(artifact, source, origin))
-            report["warnings"] = warnings
+            report["warnings"] = [*native_warnings, *warnings]
             if winner is None:
                 _, tier, tetgen = engine.validate(root_or_best.artifact)
                 engine.finish("needs_review")

@@ -43,7 +43,8 @@ class SemanticRagTests(unittest.TestCase):
                 ('higher_tier', d, 3, trace, a),
             )
             for key, diagnosis, tier, tools, analysis in records:
-                db.execute('INSERT INTO runs VALUES (?,?,?, ?,NULL,NULL,NULL)', (key, key, tier, 'running'))
+                db.execute("INSERT INTO runs (id,source,target,status) VALUES (?,?,?,?)",
+                           (key, key, tier, 'running'))
                 db.commit()
                 status = journal.finish_run(key, 'accepted', None, CaseCandidate(diagnosis, tier, tools, analysis))
                 if key == 'duplicate':

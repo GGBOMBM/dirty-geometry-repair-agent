@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is the declared minimum (asyncio.timeout, tomllib, datetime.UTC).
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # requirements.txt also pulls torch, sentence-transformers, PySide6 and the
+      # city/terrain stack. None of those are imported at test time, so CI installs
+      # the smaller set that is actually exercised.
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-ci.txt
+
+      - name: Lint
+        run: ruff check main.py mesh_repair.py agents geometry mcp_servers storage tests
+
+      # A root-anchored ignore rule that also matches a tracked file would silently
+      # hide it from future edits; keep the ignore list honest.
+      - name: Ignore rules must not hide tracked files
+        run: test -z "$(git ls-files -i -c --exclude-standard)"
+
+      # The CGAL/Geogram/OCCT workers and TetGen are optional external binaries, so
+      # their tests skip on a runner that does not provide them.
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v

@@ -139,6 +139,16 @@ class ExecutionAgent:
 
     async def _start_worker(self):
         loop = asyncio.get_running_loop()
+        if self._task is not None and self._loop is not loop:
+            # An MCP session belongs to the loop that opened it and cannot be awaited
+            # from another one. A finished task is the usual case — the previous loop
+            # cancelled it at shutdown, which already closed the session — so dropping
+            # the handle is safe. A live one is caller error and must not be orphaned.
+            if not self._task.done():
+                raise RuntimeError(
+                    "ExecutionAgent is bound to the event loop that opened its worker; "
+                    "create a new agent per event loop")
+            self._task = self._requests = self._ready = self._loop = None
         if (self._task is not None and self._loop is loop and not self._task.done()
                 and self._start_error is None and self._ready is not None
                 and self._ready.is_set()):
@@ -161,7 +171,10 @@ class ExecutionAgent:
     async def aclose(self):
         task, requests = self._task, self._requests
         self._task = self._requests = self._ready = self._loop = None
-        if task is None:
+        # A finished task already ran its own cleanup, and its loop cancelled it at
+        # shutdown when the caller never closed the agent. Awaiting a cancelled task
+        # here would only re-raise CancelledError from a foreign loop.
+        if task is None or task.done():
             return
         if requests is not None and not task.done():
             # Ask the serving task to leave its loop and close the session itself.

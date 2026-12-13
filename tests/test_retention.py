@@ -6,13 +6,14 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing, redirect_stdout
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
 from geometry.mesh import Mesh
 from storage.journal import Journal
-from storage.retention import apply_prune, main, plan_prune, run_recency
+from storage.retention import apply_prune, discover_stores, main, plan_prune, run_recency
 from storage.snapshots import Snapshots
 
 
@@ -22,7 +23,9 @@ def tetrahedron(offset=0.0, faces=4):
     return Mesh(points, all_faces[:faces])
 
 
-class RetentionTests(unittest.TestCase):
+class StoreFixture(unittest.TestCase):
+    """A snapshot store plus an in-memory audit database holding named runs."""
+
     def setUp(self):
         self._directory = tempfile.TemporaryDirectory()
         self.base = Path(self._directory.name)
@@ -34,9 +37,9 @@ class RetentionTests(unittest.TestCase):
         self.db.close()
         self._directory.cleanup()
 
-    def add_run(self, name, mesh, status="accepted"):
-        self.db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?)",
-                        (name, "src", 2, status, None, None, None))
+    def add_run(self, name, mesh, status="accepted", started_at=None):
+        self.db.execute("INSERT INTO runs (id,source,target,status,started_at) VALUES (?,?,?,?,?)",
+                        (name, "src", 2, status, started_at))
         artifact = self.snapshots.save(mesh)
         self.journal.node(name, None, artifact, None, "input", {})
         return artifact
@@ -44,6 +47,8 @@ class RetentionTests(unittest.TestCase):
     def stored(self):
         return {path.name[:64] for path in (self.base / "objects").glob("*.npz")}
 
+
+class RetentionTests(StoreFixture):
     def test_keeps_the_newest_run_and_drops_older_snapshots(self):
         self.add_run("old", tetrahedron(0.0))
         self.add_run("middle", tetrahedron(1.0))
@@ -137,6 +142,100 @@ class RetentionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_prune(self.db, self.base / "objects", keep_runs=0)
 
+    def test_a_missing_window_is_rejected(self):
+        with self.assertRaises(ValueError):
+            plan_prune(self.db, self.base / "objects")
+
+
+class AgeWindowTests(StoreFixture):
+    """``--keep-days`` protects by wall-clock age and never guesses at an unknown age."""
+
+    NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+    def aged(self, run, days, offset):
+        self.add_run(run, tetrahedron(offset),
+                     started_at=(self.NOW - timedelta(days=days)).isoformat())
+
+    def test_recent_runs_survive_and_old_runs_do_not(self):
+        self.aged("old", 40, 0.0)
+        self.aged("recent", 1, 1.0)
+        report = plan_prune(self.db, self.base / "objects", keep_days=30, now=self.NOW)
+        self.assertEqual(report["runs_kept"], ["recent"])
+        self.assertEqual(report["runs_losing_snapshots"], ["old"])
+        self.assertEqual(report["delete_files"], 1)
+
+    def test_a_run_without_a_timestamp_is_kept(self):
+        self.aged("old", 40, 0.0)
+        self.add_run("undated", tetrahedron(9.0))
+        report = plan_prune(self.db, self.base / "objects", keep_days=30, now=self.NOW)
+        self.assertEqual(report["undated_runs"], 1)
+        self.assertIn("undated", report["runs_kept"])
+        self.assertEqual(report["delete_files"], 1)
+
+    def test_a_naive_timestamp_is_read_as_utc(self):
+        self.add_run("naive", tetrahedron(0.0),
+                     started_at=(self.NOW - timedelta(days=2)).replace(tzinfo=None).isoformat())
+        report = plan_prune(self.db, self.base / "objects", keep_days=30, now=self.NOW)
+        self.assertEqual(report["delete_files"], 0)
+        self.assertEqual(report["runs_kept"], ["naive"])
+
+
+class UnauditedStoreTests(unittest.TestCase):
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.base = Path(self._directory.name)
+        self.objects = self.base / "objects"
+        self.snapshots = Snapshots(self.objects)
+
+    def tearDown(self):
+        self._directory.cleanup()
+
+    def test_a_store_without_an_audit_database_is_refused_by_default(self):
+        artifact = self.snapshots.save(tetrahedron())
+        report = plan_prune(None, self.objects, keep_runs=1)
+        self.assertEqual(report["status"], "no_runs")
+        self.assertEqual(report["delete_files"], 0)
+        self.assertTrue((self.objects / f"{artifact}.npz").is_file())
+
+    def test_an_explicit_opt_in_prunes_an_unaudited_store(self):
+        self.snapshots.save(tetrahedron())
+        report = plan_prune(None, self.objects, keep_days=1, allow_unaudited=True)
+        self.assertEqual(report["status"], "unaudited")
+        self.assertEqual(report["delete_files"], 1)
+        apply_prune(report, self.objects)
+        self.assertEqual(list(self.objects.glob("*.npz")), [])
+
+
+class StoreScanTests(unittest.TestCase):
+    def test_scan_finds_stores_and_prunes_each_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("alpha", "beta"):
+                store = root / name
+                snapshots = Snapshots(store / "objects")
+                with closing(sqlite3.connect(store / "repair.sqlite3")) as db:
+                    journal = Journal(db)
+                    for index, run in enumerate(("old", "newest")):
+                        db.execute("INSERT INTO runs (id,source,target,status) VALUES (?,?,?,?)",
+                                   (run, "src", 2, "accepted"))
+                        journal.node(run, None, snapshots.save(tetrahedron(float(index))), None, "input", {})
+                    db.commit()
+            (root / "not-a-store").mkdir()
+            found = [path.name for path in discover_stores(root)]
+            self.assertEqual(sorted(found), ["alpha", "beta"])
+
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = main(["--scan", str(root), "--keep-runs", "1", "--apply"])
+            self.assertEqual(code, 0)
+            summary = json.loads(buffer.getvalue())
+            self.assertEqual(summary["mode"], "scan")
+            self.assertEqual(summary["stores_found"], 2)
+            self.assertEqual(summary["stores_with_deletions"], 2)
+            self.assertEqual(summary["files_deleted"], 2)
+            for name in ("alpha", "beta"):
+                self.assertEqual(len(list((root / name / "objects").glob("*.npz"))), 1)
+
 
 class RetentionCliTests(unittest.TestCase):
     def test_cli_resolves_the_store_layout_and_applies(self):
@@ -146,8 +245,8 @@ class RetentionCliTests(unittest.TestCase):
             with closing(sqlite3.connect(store / "repair.sqlite3")) as db:
                 journal = Journal(db)
                 for index, name in enumerate(("old", "newest")):
-                    db.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?)",
-                               (name, "src", 2, "accepted", None, None, None))
+                    db.execute("INSERT INTO runs (id,source,target,status) VALUES (?,?,?,?)",
+                               (name, "src", 2, "accepted"))
                     journal.node(name, None, snapshots.save(tetrahedron(float(index))), None, "input", {})
                 db.commit()
             buffer = io.StringIO()

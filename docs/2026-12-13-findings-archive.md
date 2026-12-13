@@ -33,6 +33,11 @@
 | 5.1 | 运维 | 内容寻址快照只增不减 | 批量跑后存储无上限增长 | 已修复（新增工具） |
 | 6.1 | 工具链 | 无 `pyproject.toml` / 无静态检查 | 全靠人工发现错误 | 已修复 |
 | 7.1 | 验证 | 第三档（TetGen）从未真正执行 | 三档验收中有一档未验证 | 已修复（见第 9 节） |
+| 5.2 | 运维 | 快照只能按运行窗口清理，无法按天 | 无法表达"保留 30 天" | 已修复（见第 10 节） |
+| 5.3 | 运维 | 历史 `--store` 目录需逐个手动清；无审计库目录无法清 | 40 MB 历史快照无法批量回收 | 已修复（见第 10 节） |
+| 6.2 | 工具链 | 无 CI，改动只靠手工验证 | 无回归防线 | 已修复（见第 10 节） |
+| 7.2 | 依赖 | `fill_small_holes` 依赖 `networkx` 却未声明 | 轻量安装会静默失去补洞能力 | 已修复（CI 发现，见第 10 节） |
+| 3.6 | 正确性 | worker 会话跨事件循环复用是否泄漏进程 | 曾怀疑泄漏 | 确认为非问题（见第 10 节） |
 
 ---
 
@@ -381,17 +386,12 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
 | 事项 | 为什么没做 |
 |---|---|
 | **mypy 类型检查** | 代码库几乎没有类型标注，直接接入会产生数百条噪音；要做得先补标注，属独立课题，不宜混在性能提交里。 |
-| **GitHub CI** | 仓库有 remote，但 `test_native_backends` 依赖 WSL + CGAL/OCCT 二进制，在 GitHub runner 上会失败。需要先决定"跳过还是自建镜像"，这属于平台取舍，不应替作者拍板。 |
-| **快照时间戳（按天保留）** | `runs` 表没有时间戳，按"保留 N 天"需要 schema 迁移 + 历史回填（回填还得读 `logs/runs/*.json` 的 mtime）。当前用运行窗口 + 字节预算已覆盖主要场景，暂不引入迁移风险。 |
 | **`edges()` 本身提速** | 剩余调用方（工具、平面帽、表面程序）不在快照周期热路径上；改接口的回归风险大于收益。 |
 | **API key 轮换** | 只能由账号侧完成。 |
-| **历史 `--store` 目录逐个清理** | 保留工具一次一个 store；批量模式（扫描父目录 / `--scopes`）尚未实现。 |
-| **"有 objects 无 DB" 的目录（如 `batch-300`）** | 工具按设计拒绝执行（`no_runs`）。这类目录要清理，必须先人工确认对象确实无主，或提供显式的"无审计库"开关——属于需要人为判断的破坏性操作，不适合默认放开。 |
 | **`native-cache` 241 MB 构建缓存** | 属于可重建的编译缓存，清理需要重新构建 CGAL/Geogram/OCCT；没有删除命令，避免误删后长时间无法恢复。 |
 | **`rag-deps` 109.6 MB 放在 `.mesh-repair/` 下** | 这是依赖而非运行产物，位置与 `.venv` 语义冲突；移动会影响既有 `[rag].python_executable` 配置，未动。 |
 | **日志与 SQLite 无保留策略** | `logs/archive` 已 654 文件 / 27.1 MB；`nodes`/`analyses`/`agent_events` 随运行增长，没有裁剪或 VACUUM。保留工具只覆盖 `objects/`。 |
 | **测试覆盖缺口（范围比初判小得多）** | 复核后修正：`_admit_case` 由 `test_case_admission_skips_similar_runs_but_preserves_new_solutions` 直接覆盖；`surface_program` 经 `test_tool_extensions` 的 program 提案走到；`publish()` 由所有 CLI 测试端到端覆盖。真正的薄点只剩：`find_seam_splits` 仅由 CLI 端到端间接覆盖；`_admit_case` 的 legacy 分支（`case_profiles` 缺行时回退读 `analyses`）无用例；`ExecutionAgent` 的传输失败重建路径难以单测，未覆盖。 |
-| **native 后端静默降级** | 无 WSL 或未构建时 `discover_native` 返回空，运行照常继续，只在报告的 `native_tools` 里体现为空数组，没有显式告警。 |
 | **worker 会话跨事件循环复用** | `_start_worker` 里留了"另一个事件循环持有会话则丢弃句柄"的分支，丢弃时无法 `await` 关闭，会泄漏一个子进程。当前调用方（每次 `asyncio.run` 新建 agent）不会触发。 |
 
 ---
@@ -437,6 +437,63 @@ conda create -n tetgen -c conda-forge tetgen -y
 
 **许可提示.** TetGen 为 AGPL-3.0-or-later。仅作为外部验收二进制调用通常无碍，但若项目要分发或商用，需自行确认传染性影响。
 
+## 10. 第二轮：CI、时间窗口、批量清理与一个真实依赖缺陷
+
+### 10.1 CI（关闭 6.2）
+
+原先判断"CI 被原生依赖阻塞"，核实后不成立：`test_native_backends` 在缺二进制时 `skipTest`，`test_tetgen_tier3` 在无 `TETGEN` 时整体跳过，没有任何测试依赖被忽略的 `dirty_mesh`/`models`，也没有 Windows 专属路径。
+
+新增 `.github/workflows/ci.yml`：Python 3.11 与 3.12 矩阵，步骤为 lint → 忽略规则自检 → 全量测试。忽略规则自检用 `test -z "$(git ls-files -i -c --exclude-standard)"`，防止根锚定规则误伤已跟踪文件。
+
+依赖用新增的 `requirements-ci.txt`（不含 torch / Sentence Transformers / PySide6 / rasterio 等），在干净 Python 3.11 环境实测：**71 个测试通过，4 个条件跳过**。
+
+### 10.2 一个真实的依赖缺陷（7.2，由 CI 暴露）
+
+用最小依赖集第一次跑测试时有 5 个失败。根因不在测试，而在依赖声明：
+
+```
+fill_small_holes: No module named 'networkx'
+```
+
+`mcp_servers/tools.py` 的 `fill_small_holes` 调用 `trimesh.repair.fill_holes`，而 trimesh 把 `networkx` 声明为**可选**依赖（`networkx; extra == "easy"`）。仓库从未声明它——主环境之所以能用，是因为 `torch` 依赖 `networkx`，**顺带装上了**。
+
+影响：任何跳过 torch 的安装（README 里"RAG 可选"的路径、精简环境、CI）都会静默失去补洞能力，表现为工具报错后回退到 `needs_review`，而报告里只有一句工具错误。
+
+处理：在 `requirements.txt` 与 `requirements-ci.txt` 中显式声明 `networkx>=2.5` 并注明原因。
+
+### 10.3 按天保留（关闭"快照时间戳"）
+
+- `runs` 表新增 `started_at TEXT`；`Journal.__init__` 在 `PRAGMA table_info` 上检测缺失并 `ALTER TABLE ADD COLUMN`，旧库原地升级，已有行保留。
+- `RepairRun.search` 用命名列写入 UTC ISO 时间戳。
+- `storage.retention` 新增 `--keep-days D`：与 `--keep-runs` 取并集保护。
+- **原则**：启动时间未知的运行（迁移前的旧行）按"年龄未知"处理并**一并保护**——无法证明它旧，就不删。报告里的 `undated_runs` 说明为什么没有可删项，必要时改用 `--keep-runs`。
+
+### 10.4 批量清理历史 store（关闭 5.3）
+
+- `--scan DIR` 递归发现 `DIR` 下所有 `objects/` 目录，逐个规划并汇总报告。
+- `--allow-unaudited` 显式允许清理没有审计库的目录（如 `batch-300` 的 809 个无主快照）。默认仍拒绝，避免把属于另一个库的数据当孤儿删掉。
+
+### 10.5 native 后端不再静默降级
+
+`mesh_repair.py` 的报告新增 `native_tools_missing`，并在 `warnings` 中给出 `No native repair worker found in <dir>; repairs fall back to the built-in tools`。批量跑时能区分"这批不需要原生工具"和"原生工具没装上"。
+
+### 10.6 worker 跨事件循环：确认不是问题（关闭 3.6）
+
+原怀疑：`_start_worker` 在检测到"另一个事件循环持有会话"时丢弃句柄，会泄漏一个子进程。
+
+实测：`asyncio.run` 关闭时会取消 `_serve` 任务，其 `finally` 正常执行 `AsyncExitStack.aclose()`。脚本验证——会话打开期间 2 个 worker 进程，循环关闭后 **0 个**。
+
+因此不做"修复"，改为把约束显式化并加测试：
+
+- 已完成（被取消）的任务直接丢弃，不再 `await`（`await` 一个已取消任务只会重新抛 `CancelledError`）；
+- 会话仍存活却跨循环使用时抛出明确错误，而不是静默留下孤儿进程。
+
+新增测试覆盖"同一 agent 跨两个事件循环复用"与"`aclose` 在已结束任务上无副作用"。
+
+### 10.7 顺带修正
+
+`aclose()` 原先对已完成任务调用 `await asyncio.wait_for(task, ...)`，而 await 一个已取消任务会重抛 `CancelledError`，被误判为"调用方被取消"并向外传播。改为 `if task is None or task.done(): return`。这个缺陷是新测试发现的。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |
@@ -474,8 +531,9 @@ git ls-files -i -c --exclude-standard
 
 | 项目 | 数值 |
 |---|---|
-| 受跟踪文件 | 55（含本文档与第三档测试） |
-| 源码行数（含 main/mesh_repair 与四个包） | 3,477 |
-| 测试文件 | 10 |
-| 测试用例 | 62（58 常规通过；4 条第三档需 `TETGEN`，未设置时跳过） |
+| 受跟踪文件 | 57 |
+| 源码行数（含 main/mesh_repair 与四个包） | 3,597 |
+| 测试文件 | 11 |
+| 测试用例 | 71（4 条第三档需 `TETGEN`，未设置时跳过） |
 | 静态检查 | ruff，全绿 |
+| CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |

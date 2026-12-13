@@ -33,11 +33,20 @@ uv pip install -r requirements.txt
 .\.venv\Scripts\python -m mesh_repair --from-node 12 --out alternative.obj
 ```
 
-快照按内容寻址保存在 `.mesh-repair/objects/`，一次运行的所有中间快照都会留下，批量运行会持续增长。`python -m storage.retention` 按运行窗口清理：`--keep-runs N` 保护最近 N 次运行引用到的全部快照，其余的快照（含中断运行留下的、没有节点引用的孤儿文件）成为删除候选，按所属运行由旧到新排序；`--max-bytes` 可在此基础上继续删到指定字节数，达标即停。默认只输出报告，加 `--apply` 才真正删除。审计库中的行不会改动，被清理运行的历史记录仍然可查，但不能再从这些节点恢复网格。内容寻址让多次运行共用同一份快照，只要仍有被保留的运行引用它就不会删除。审计库里没有任何运行记录时工具拒绝执行，避免把属于另一个库的快照当作孤儿全部删掉。
+快照按内容寻址保存在 `.mesh-repair/objects/`，一次运行的所有中间快照都会留下，批量运行会持续增长。`python -m storage.retention` 按窗口清理：`--keep-runs N` 保护最近 N 次运行引用到的全部快照，`--keep-days D` 保护在 D 天内启动的运行；两者可同时给出，任一窗口保护即不删。记录启动时间之前建立的旧库没有该字段，这些运行按"年龄未知"处理并一并保护。其余快照（含中断运行留下的、没有节点引用的孤儿文件）成为删除候选，按所属运行由旧到新排序；`--max-bytes` 可在此基础上继续删到指定字节数，达标即停。默认只输出报告，加 `--apply` 才真正删除。审计库中的行不会改动，被清理运行的历史记录仍然可查，但不能再从这些节点恢复网格。内容寻址让多次运行共用同一份快照，只要仍有被保留的运行引用它就不会删除。
+
+审计库里没有任何运行记录时工具拒绝执行，避免把属于另一个库的快照当作孤儿全部删掉；确实要清理这种无审计目录（例如早期批跑留下的临时 `--store`），显式加 `--allow-unaudited`。`--scan DIR` 会递归找出 DIR 下所有 `objects/` 目录逐个处理，用于一次性清理历史批跑的多个 store。
 
 ```powershell
+# 单个 store。--database 缺省为 <store>/repair.sqlite3；默认布局的库在 logs/ 下。
 .\.venv\Scripts\python -m storage.retention --store .mesh-repair --keep-runs 20 --max-bytes 5000000000
-.\.venv\Scripts\python -m storage.retention --keep-runs 20 --apply
+.\.venv\Scripts\python -m storage.retention --store .mesh-repair --database logs\repair.sqlite3 --keep-days 30
+
+# 确认报告无误后再删除
+.\.venv\Scripts\python -m storage.retention --store .mesh-repair --keep-runs 20 --apply
+
+# 批量清理历史批跑目录
+.\.venv\Scripts\python -m storage.retention --scan .mesh-repair --keep-runs 5 --apply
 ```
 
 只有通过目标档并成功导出的修复轨迹才有资格入库。若同一 SQLite 案例库中已有验收档位相同或更高、修复步骤和版本相同、根因和拓扑特征相同，且几何指纹余弦相似度至少为 0.995 的案例，本次只保留审计，并在 `case_admission` 中记录代表案例。相似案例不会新增向量。检索按目标档和工具版本筛选，修复结果由当前输入重新验收。退出码 `0` 表示通过并已导出，`2` 表示搜索未达到目标，`1` 表示读写或执行错误。
@@ -116,6 +125,8 @@ cmake --build .mesh-repair/native --parallel 2
 ```powershell
 .\.venv\Scripts\python -m unittest discover -s tests -v
 ```
+
+需要独立可执行文件的用例会自行跳过：原生后端缺少 CGAL/Geogram/OCCT 二进制、第三档缺少 TetGen 时不会失败。CI 用 `requirements-ci.txt` 安装运行测试所需的最小依赖（不含 torch、Sentence Transformers 和城市地形相关包），在 Python 3.11 与 3.12 上跑静态检查与全量测试。
 
 静态检查使用根目录 `pyproject.toml` 中的 Ruff 配置。
 

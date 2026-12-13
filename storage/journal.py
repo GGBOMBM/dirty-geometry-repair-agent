@@ -51,7 +51,8 @@ class Journal:
         db.executescript("""
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, source TEXT, target INTEGER,
-                status TEXT, winner INTEGER, source_run TEXT, source_node INTEGER
+                status TEXT, winner INTEGER, source_run TEXT, source_node INTEGER,
+                started_at TEXT
             );
             CREATE TABLE IF NOT EXISTS nodes (
                 id INTEGER PRIMARY KEY, run_id TEXT, parent INTEGER, artifact TEXT,
@@ -88,6 +89,9 @@ class Journal:
             );
             CREATE INDEX IF NOT EXISTS agent_events_by_run ON agent_events(run_id);
         """)
+        # Databases created before runs carried a timestamp gain the column in place.
+        if "started_at" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
+            db.execute("ALTER TABLE runs ADD COLUMN started_at TEXT")
         db.execute(f"CREATE INDEX IF NOT EXISTS cases_defects ON cases(validator, {', '.join(DEFECT_COLUMNS)}, tier)")
 
     def node(self, run, parent, artifact, action, status, report) -> int:

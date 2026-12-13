@@ -101,6 +101,31 @@ class WorkerSessionTests(unittest.TestCase):
             agent, _ = self._agent(directory)
             asyncio.run(agent.aclose())
 
+    def test_the_agent_moves_to_a_new_event_loop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            agent, artifact = self._agent(directory)
+            # Leave the session open: the loop cancels its task at shutdown, and the
+            # cancelled task is what makes reuse from a second loop safe.
+            asyncio.run(agent.execute("cleanup", artifact))
+            self.assertTrue(agent._task.done())
+            result = asyncio.run(agent.execute("orient", artifact))
+            self.assertIsNotNone(result["artifact"])
+            self.assertIsNotNone(agent._task)
+            asyncio.run(agent.aclose())
+            self.assertIsNone(agent._task)
+
+
+class RunsTimestampTests(unittest.TestCase):
+    def test_an_older_database_gains_the_started_at_column(self):
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, source TEXT, target INTEGER, "
+                       "status TEXT, winner INTEGER, source_run TEXT, source_node INTEGER)")
+            db.execute("INSERT INTO runs VALUES ('legacy','src',2,'accepted',NULL,NULL,NULL)")
+            Journal(db)
+            self.assertIn("started_at", {row[1] for row in db.execute("PRAGMA table_info(runs)")})
+            self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 1)
+            self.assertIsNone(db.execute("SELECT started_at FROM runs").fetchone()[0])
+
 
 class ExtensionBudgetTests(unittest.TestCase):
     def test_exhausted_budget_is_not_reported_as_a_rejection(self):

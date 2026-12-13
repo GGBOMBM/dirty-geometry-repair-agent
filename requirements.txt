@@ -20,6 +20,9 @@ sentence-transformers>=5,<6
 PySide6-Essentials==6.8.3
 scipy
 trimesh>=4.12,<5
+# trimesh.repair.fill_holes needs this optional extra; torch happened to install it,
+# which hid the missing declaration until a dependency-light install lost hole filling.
+networkx>=2.5
 pillow
 triangle
 boto3
