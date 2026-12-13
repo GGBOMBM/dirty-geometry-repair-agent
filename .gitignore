@@ -5,3 +5,7 @@ __pycache__/
 /native/blender_bvh/build/
 /.venv/
 /.mesh-repair/
+/.pytest_cache/
+# Local geometry samples and BGE-M3 weights. Neither belongs in version control.
+/dirty_mesh/
+/models/
