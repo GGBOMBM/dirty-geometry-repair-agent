@@ -315,7 +315,20 @@ RuntimeError: Attempted to exit cancel scope in a different task than it was ent
 
 ### 5.1 内容寻址快照只增不减
 
-**现象.** `Snapshots.save()` 把每个中间快照写成 `<sha256>.npz`，从不删除；`logs/archive` 历史已累计 427 MB。
+**现象.** `Snapshots.save()` 把每个中间快照写成 `<sha256>.npz`，从不删除，也没有任何回收路径。
+
+**实测的存储构成（修正早期错误归因）.** 最初把 427 MB 记作"快照历史"，这是错的。`.mesh-repair/` 合计 427 MB，但其中**没有一张快照**：
+
+| 目录 | 规模 | 性质 |
+|---|---|---|
+| `native-cache/` | 241.0 MB / 14,379 文件 | vendored geogram 源码与 Debian 包，纯构建缓存 |
+| `rag-deps/` | 109.6 MB / 30 文件 | 下载的 Python 依赖包 |
+| `native/` | 31.3 MB / 417 文件 | CMake 构建产物 |
+| 若干实验目录 | 各 0.1–36 MB | 历次运行留下的 `--store` / 日志目录 |
+
+默认 store 的 `.mesh-repair/objects/` **根本不存在**——默认布局从未产生过快照。真正的历史快照散落在各次 `--store` 目录中，例如 `seam-verified-20261213-010832/objects` 有 38 个文件 / 3.3 MB。
+
+**由此产生的实际缺口.** 保留工具一次只处理一个 store：需要逐个目录调用；而像 `batch-300-20261213-2002` 这种"有 `objects/` 但没有 `repair.sqlite3`"的目录，工具会按设计返回 `no_runs` 拒绝执行，目前没有安全清理路径。
 
 **处理.** 新增 `python -m storage.retention`：
 
@@ -371,6 +384,15 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
 | **快照时间戳（按天保留）** | `runs` 表没有时间戳，按"保留 N 天"需要 schema 迁移 + 历史回填（回填还得读 `logs/runs/*.json` 的 mtime）。当前用运行窗口 + 字节预算已覆盖主要场景，暂不引入迁移风险。 |
 | **`edges()` 本身提速** | 剩余调用方（工具、平面帽、表面程序）不在快照周期热路径上；改接口的回归风险大于收益。 |
 | **API key 轮换** | 只能由账号侧完成。 |
+| **历史 `--store` 目录逐个清理** | 保留工具一次一个 store；批量模式（扫描父目录 / `--scopes`）尚未实现。 |
+| **"有 objects 无 DB" 的目录（如 `batch-300`）** | 工具按设计拒绝执行（`no_runs`）。这类目录要清理，必须先人工确认对象确实无主，或提供显式的"无审计库"开关——属于需要人为判断的破坏性操作，不适合默认放开。 |
+| **`native-cache` 241 MB 构建缓存** | 属于可重建的编译缓存，清理需要重新构建 CGAL/Geogram/OCCT；没有删除命令，避免误删后长时间无法恢复。 |
+| **`rag-deps` 109.6 MB 放在 `.mesh-repair/` 下** | 这是依赖而非运行产物，位置与 `.venv` 语义冲突；移动会影响既有 `[rag].python_executable` 配置，未动。 |
+| **日志与 SQLite 无保留策略** | `logs/archive` 已 654 文件 / 27.1 MB；`nodes`/`analyses`/`agent_events` 随运行增长，没有裁剪或 VACUUM。保留工具只覆盖 `objects/`。 |
+| **tier 3 从未真正验证** | 本机没有 tetgen，`run_tetgen` 只被测到 `unavailable` 分支。第三档验收在当前环境完全未走过。 |
+| **测试覆盖缺口** | `mcp_servers/surface_program.py`（175 行类型流校验，最复杂的校验逻辑）、`geometry/seams.find_seam_splits`、`publish()` 的导出后复验、`_admit_case()` 的相似案例去重均无直接用例。 |
+| **native 后端静默降级** | 无 WSL 或未构建时 `discover_native` 返回空，运行照常继续，只在报告的 `native_tools` 里体现为空数组，没有显式告警。 |
+| **worker 会话跨事件循环复用** | `_start_worker` 里留了"另一个事件循环持有会话则丢弃句柄"的分支，丢弃时无法 `await` 关闭，会泄漏一个子进程。当前调用方（每次 `asyncio.run` 新建 agent）不会触发。 |
 
 ---
 
