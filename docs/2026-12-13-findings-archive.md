@@ -38,6 +38,9 @@
 | 6.2 | 工具链 | 无 CI，改动只靠手工验证 | 无回归防线 | 已修复（见第 10 节） |
 | 7.2 | 依赖 | `fill_small_holes` 依赖 `networkx` 却未声明 | 轻量安装会静默失去补洞能力 | 已修复（CI 发现，见第 10 节） |
 | 3.6 | 正确性 | worker 会话跨事件循环复用是否泄漏进程 | 曾怀疑泄漏 | 确认为非问题（见第 10 节） |
+| 11.2 | 正确性 | 档位只判拓扑，重采样/体素化也能"达标" | 新增强工具后会产出刷分修复 | 已修复（表面保真度门槛） |
+| 11.3 | 缺陷 | 补洞的 64 条边上限限制在 Python 与 C++ 两处 | 真实模型的大洞被静默跳过 | 已修复（改为 4096 兜底） |
+| 11.4 | 环境 | 四个原生工具全部依赖 WSL | WSL 不可用时静默降级 | 已修复（Windows 原生 exe） |
 
 ---
 
@@ -388,7 +391,7 @@ select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]
 | **mypy 类型检查** | 代码库几乎没有类型标注，直接接入会产生数百条噪音；要做得先补标注，属独立课题，不宜混在性能提交里。 |
 | **`edges()` 本身提速** | 剩余调用方（工具、平面帽、表面程序）不在快照周期热路径上；改接口的回归风险大于收益。 |
 | **API key 轮换** | 只能由账号侧完成。 |
-| **`native-cache` 241 MB 构建缓存** | 属于可重建的编译缓存，清理需要重新构建 CGAL/Geogram/OCCT；没有删除命令，避免误删后长时间无法恢复。 |
+| **构建缓存约 277 MB**（`native-cache` 241 MB + `native-win` 36 MB） | 属于可重建的编译产物，清理后需重新运行 `build-windows.bat`（或 WSL 构建）；没有删除命令，避免误删后长时间无法恢复。`native/bin` 里同时保留了 Linux 与 Windows 两套二进制，`.exe` 优先，Linux 那套现在只是回退。 |
 | **`rag-deps` 109.6 MB 放在 `.mesh-repair/` 下** | 这是依赖而非运行产物，位置与 `.venv` 语义冲突；移动会影响既有 `[rag].python_executable` 配置，未动。 |
 | **日志与 SQLite 无保留策略** | `logs/archive` 已 654 文件 / 27.1 MB；`nodes`/`analyses`/`agent_events` 随运行增长，没有裁剪或 VACUUM。保留工具只覆盖 `objects/`。 |
 | **模型返回非法输出会中止整次修复** | Thingi10K 实测发现：`39150.stl` 因 `PlannerError: Planner model unavailable: model returned an invalid inspection request` 直接 `failed`，同批其余样本都能正常结束。该错误会重试一次，之后仍抛出并终止运行，提示语还把"输出不合法"写成"模型不可用"。更稳的做法是降级为本地规则计划继续，或至少保留最佳快照返回 `needs_review`。未修，属于行为策略选择。 |
@@ -525,6 +528,87 @@ fill_small_holes: No module named 'networkx'
 
 原因有两条：这批建筑的缺陷画像高度同质（全是绕向/共面重叠），而案例去重要求轨迹、签名与几何指纹近乎相同，20 栋最终只有 4 个代表案例；在 4 个几乎一样的候选里做语义重排，给出的建议与 Planner 本来要选的动作一致。因此**几何检索与语义重排都无法在这套语料上体现增量**，需要缺陷类型多样的样本才可能观察到差异。注意耗时不可直接对比：无 RAG 臂是 8 分片并行（含 CPU 争用），RAG 臂是单 store 顺序执行。
 
+## 11. 第三轮：保真度门槛、补洞上限与 Windows 原生 worker
+
+### 11.1 环境：WSL 服务不可用，原生后端被迫改造
+
+Thingi10K 实验时原生工具还能通过 WSL 调用，半小时后全部失败：
+
+```
+wsl: 检测到 localhost 代理配置，但未镜像到 WSL
+Wsl/Service/E_UNEXPECTED
+```
+
+`wsl --exec` 无论从 PowerShell 还是 Python 调用都返回 `0xFFFFFFFF`，`bash -c` 同样失败。既跑不了原生 worker，也无法在 WSL 里重新编译。**这暴露了原方案的脆弱面**：四个原生工具全部依赖一个与本工程无关的外部服务。后续改为直接编译 Windows 原生 `.exe`（见 11.4）。
+
+### 11.2 保真度门槛：先度量，再定阈值
+
+**动因.** 档位只判定拓扑。任何把表面重采样或体素化的"修复"都能拿到第二档，于是新增越强的几何工具，就越可能得到"100% 达标但模型被糊掉"的结果。在加 `remove_self_intersections` 之前必须先有这条门槛。
+
+**踩坑：最近采样点距离有噪声底.** 第一版用两侧各两万采样点之间的最近邻距离，测得合法修复也有 `1.2e-2` 的"偏差"——那其实是采样密度决定的最近邻间距（`sqrt(面积/点数) ≈ 7e-3`）。改用 `igl.point_mesh_squared_distance`（精确点到三角形距离）后，合法修复降到 **1e-12 ~ 1e-14**。
+
+**判据：取两个方向的较小值.** 单看一个方向必然误伤正常操作：
+
+| 操作 | 输入→修复 max | 修复→输入 max | 性质 |
+|---|---|---|---|
+| 清理重复面 | 3e-16 | 3e-16 | 不动表面 |
+| 定向 | 3e-16 | 3e-16 | 不动表面 |
+| 补洞（补一个面） | **3e-16** | 2.6e-1 | 只增加表面 |
+| 相交壳并集 | **1.7e-1** | 4e-16 | 只删除内部表面 |
+| 实测 5 个 Thingi10K 合法修复 | ~1e-12 | ~1e-12 | — |
+
+补洞让"修复→输入"变大，并集让"输入→修复"变大；只有**整体替换**才让两者同时变大。因此 `agreement = min(输入→修复, 修复→输入)` 才是可用的信号。
+
+**阈值标定（1e-4）.**
+
+| 样本 | agreement | 判定 |
+|---|---|---|
+| 全顶点抖动 2% | 1.5e-2 | 拒绝 |
+| 整体放大 5% | 2.8e-2 | 拒绝 |
+| 顶点量化到 1/20（体素近似） | 5.5e-4 | 拒绝 |
+| 合法修复（重连/定向/补洞/并集） | ≤1e-12 | 放行 |
+
+1e-4 容得下 OCCT 缝合的 `2e-6`、Geogram 的 `1e-7` 吸附，又挡得住 `5.5e-4` 的重采样。
+
+**接入.** `RepairRun.acceptable()` 同时要求档位达标与偏差在限内；每个节点在报告里记录 `fidelity`；`publish()` 对**重新读入的导出文件**再查一次，超限拒绝发布。配置项 `[repair_policy].max_deviation`，设为 `None` 可关闭（此时不再拦截）。
+
+### 11.3 补洞的 64 条边上限在两处，不是一处
+
+只改 Python 侧的 `is_cgal_hole` 后，128 条边的大洞依然"补不上"：`cgal.cpp` 里同样有 `if (size < 3 || size > 64) continue;`，worker 静默跳过并以原样返回——**失败表现为"没有变化"，而不是报错**，很容易被误认为工具无效。
+
+两处同时改为 4096 条边的兜底上限后，128 条边的洞被真正补上：
+
+| | 面数 | 开边 | 自交 | 档位 |
+|---|---|---|---|---|
+| 切掉顶盖 | 16,000 | 128 | 0 | 0 |
+| 补洞后 | 16,126 | 0 | 0 | 2 |
+
+### 11.4 Windows 原生 worker（vcpkg，摆脱 WSL）
+
+vcpkg 提供了 CGAL 6.1、OpenCASCADE 7.9.2、Geogram，以及 Boost 1.89 / Eigen / GMP / MPFR / TBB。`discover_native` 在 Windows 上优先找 `.exe`，因此编出原生二进制即可完全不用 WSL。
+
+CMake 的 Visual Studio 生成器认不出非标准安装路径下的 MSVC（`No CMAKE_CXX_COMPILER could be found`，而 `cl.exe` 实际存在于 `VC\Tools\MSVC\14.44.35207`），改用 `vcvars64` + NMake 解决。
+
+```
+BUILD_OK
+mesh_repair_cgal.exe  mesh_repair_geogram.exe  mesh_repair_occt.exe
+```
+
+发现结果（全部为原生 exe，无 WSL）：
+
+```
+cgal_repair_soup  ...\mesh_repair_cgal.exe
+cgal_fill_holes   ...\mesh_repair_cgal.exe
+geogram_repair    ...\mesh_repair_geogram.exe
+occ_sew_faces     ...\mesh_repair_occt.exe
+```
+
+构建脚本纳入版本库：`mcp_servers/native/build-windows.bat`（可用 `VCPKG_ROOT` 覆盖 vcpkg 位置）。这一步同时消除了此前记录的"无 WSL 时静默降级"隐患。
+
+### 11.5 能力边界没有改变
+
+以上都是**基础设施**改进，没有新增几何算法。Thingi10K 那 20 个模型的结论依然成立：14 个失败样本全部卡在**非共面自交**，而现有工具集里没有任何一个能消解它。`CGAL 6.1` 的 `PMP::experimental::remove_self_intersections` 已确认存在且编译环境就绪，是下一步的核心工作。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |
@@ -550,6 +634,12 @@ uvx ruff check main.py mesh_repair.py agents geometry mcp_servers storage tests
 # 端到端修复（规则模式，不调用模型）
 .\.venv\Scripts\python -m mesh_repair input.obj --out repaired.obj --config config.example.toml
 
+# 重建 Windows 原生 worker（需 VS C++ 工作负载与 vcpkg）
+& .\mcp_servers\native\build-windows.bat
+
+# 确认四个原生工具都解析到原生 exe（而非 WSL）
+.\.venv\Scripts\python -c "from mcp_servers.native_backend import discover_native, DEFAULT_NATIVE_DIR; [print(k, v.command[0]) for k, v in discover_native(DEFAULT_NATIVE_DIR, None, 60).items()]"
+
 # 快照清理：先看计划，确认后再删
 .\.venv\Scripts\python -m storage.retention --store .mesh-repair --keep-runs 20
 .\.venv\Scripts\python -m storage.retention --keep-runs 20 --apply
@@ -562,9 +652,11 @@ git ls-files -i -c --exclude-standard
 
 | 项目 | 数值 |
 |---|---|
-| 受跟踪文件 | 57 |
-| 源码行数（含 main/mesh_repair 与四个包） | 3,597 |
-| 测试文件 | 11 |
-| 测试用例 | 71（4 条第三档需 `TETGEN`，未设置时跳过） |
+| 受跟踪文件 | 60 |
+| 源码行数（含 main/mesh_repair 与四个包） | 3,751 |
+| 测试文件 | 12 |
+| 测试用例 | 86（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
 | 静态检查 | ruff，全绿 |
 | CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |
+| 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），WSL 回退保留 |
+| 表面保真度 | `[repair_policy].max_deviation = 1e-4`（按包围盒最长边归一化） |
