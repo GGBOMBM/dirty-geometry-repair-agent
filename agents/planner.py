@@ -13,8 +13,10 @@ from urllib.parse import urlsplit
 import httpx
 from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError, OpenAIError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from typing import Annotated
 
-from .usage import ACTIVE_USAGE, Pricing
+from .usage import ACTIVE_USAGE, Pricing, RequestUsage
 
 
 TOOL_DESCRIPTIONS = {
@@ -65,6 +67,18 @@ If extension_evidence reports planar_base_caps, propose an extension with
 {"steps":[{"op":"retriangulate_planar_base"}]} for the overlapping base. If winding
 conflicts prevent cap detection, orient first, then examine the new snapshot. Report
 remaining nonplanar or cross-shell intersections separately from cap overlap.
+When horizontal_overlap_patches is nonempty on the current snapshot, propose
+{"steps":[{"op":"retriangulate_horizontal_patch"}]} as an extension before declaring
+a capability gap. This operator repairs verified horizontal patches above the base.
+Crossings with adjacent walls can be caused by a folded horizontal patch. Use the
+current snapshot's evidence and reassess after independent validation.
+If surface_program_patches provides geometric evidence and program_operators is supplied,
+you can create a new tool for a patch of any supported orientation by composing typed instructions.
+Use an extension object whose program field is a list of 4–10 instructions. Each instruction
+has an op and a unique id. Read typed outputs from previous instructions using source, or sources
+for merge_edits. End with replace_faces. Choose the operations, direction and scope from the
+patch evidence. If a dry run fails, diagnose the reported result and revise within the available budget.
+Never fabricate successful geometry.
 Propose only tools listed for the current snapshot. Order the tools for the executor;
 independent validation follows each action and you will receive the next result.
 Never repeat rejected or already attempted tools on the same unchanged snapshot.
@@ -164,9 +178,10 @@ class ChatModel:
 
     def complete(self, prompt: str, context: dict) -> dict:
         usage = ACTIVE_USAGE.get()
-        message = None
+        capture = RequestUsage(usage, self.usage_role, self.config) if usage is not None else None
         try:
-            message = self.client.invoke([("system", prompt), ("human", json.dumps(context))])
+            message = self.client.invoke([("system", prompt), ("human", json.dumps(context))],
+                                         config={"callbacks": [capture]} if capture else None)
         except APIStatusError as exc:
             body = exc.body if isinstance(exc.body, dict) else {}
             error = body.get("error", body)
@@ -180,8 +195,8 @@ class ChatModel:
         except (OpenAIError, ValueError) as exc:
             raise PlannerError("model client could not process the response") from exc
         finally:
-            if usage is not None:
-                usage.record(self.usage_role, self.config, message)
+            if capture and not capture.recorded:
+                capture.capture()
         try:
             content = message.content
             if not isinstance(content, str):
@@ -200,6 +215,28 @@ class ChatModel:
         return value.replace(self.config.api_key, "[redacted]")[:1000]
 
 
+class PlanReply(BaseModel):
+    model_config = ConfigDict(strict=True)
+    actions: list[str]
+    reason: str
+    diagnosis: str = ''
+    extension: object = None
+
+
+RegionId = Annotated[str, StringConstraints(pattern=r'^R[1-9]\d{0,5}$')]
+
+
+class InspectRegions(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    kind: str | None = None
+    region_ids: list[RegionId] = Field(default_factory=list, max_length=4)
+
+
+class InspectionReply(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    inspect: InspectRegions
+
+
 class ChatPlanner(ChatModel):
     def _plan(self, candidates: list[str], context: dict, *, dual: bool):
         descriptions = {**TOOL_DESCRIPTIONS, **context.get("extension_tools", {})}
@@ -207,27 +244,26 @@ class ChatPlanner(ChatModel):
             **context, "candidate_tools": {name: descriptions[name] for name in candidates},
         })
         if dual and 'inspect' in plan:
-            request = plan['inspect']
-            if (set(plan) != {'inspect'} or not context.get('inspection_available') or not isinstance(request, dict)
-                    or request.keys() - {'kind', 'region_ids'} or len(request) > 1):
-                raise PlannerError('model returned an invalid inspection request')
-            ids, kind = request.get('region_ids', []), request.get('kind')
-            if (not isinstance(ids, list) or len(ids) > 4
-                    or any(not isinstance(item, str) or not re.fullmatch(r'R[1-9]\d{0,5}', item) for item in ids)
-                    or ('kind' in request and kind not in context['inspection_available'])):
-                raise PlannerError('model returned an invalid inspection request')
-            return [], '', '', InspectRegions(kind, tuple(ids))
+            try:
+                request = InspectionReply.model_validate(plan).inspect
+                available = context.get('inspection_available', [])
+                if (not available or len(request.model_fields_set) > 1
+                        or ('kind' in request.model_fields_set and request.kind not in available)):
+                    raise ValueError('Inspection outside this snapshot scope')
+            except ValueError as exc:
+                raise PlannerError('model returned an invalid inspection request') from exc
+            return [], '', '', request
         try:
-            actions, reason = plan["actions"], plan["reason"]
-            diagnosis = plan["diagnosis"] if dual else ""
-            if (not isinstance(actions, list) or (not dual and not actions) or len(actions) > len(candidates)
-                    or any(not isinstance(name, str) or name not in candidates for name in actions)
-                    or len(set(actions)) != len(actions) or not isinstance(reason, str)
-                    or not isinstance(diagnosis, str) or (dual and not diagnosis.strip())):
+            if not dual:
+                plan = {key: plan[key] for key in ('actions', 'reason') if key in plan}
+            reply = PlanReply.model_validate(plan)
+            actions = reply.actions
+            if (not actions and not dual or any(name not in candidates for name in actions)
+                    or len(set(actions)) != len(actions) or (dual and not reply.diagnosis.strip())):
                 raise ValueError("Invalid plan")
-        except (KeyError, IndexError, ValueError, TypeError) as exc:
+        except ValueError as exc:
             raise PlannerError("model returned an invalid plan") from exc
-        return actions, self.clean_text(reason), self.clean_text(diagnosis), plan.get("extension") if dual else None
+        return actions, self.clean_text(reply.reason), self.clean_text(reply.diagnosis), reply.extension
 
     def rank(self, candidates: list[str], context: dict) -> tuple[list[str], str]:
         actions, reason, _, _ = self._plan(candidates, context, dual=False)
@@ -235,9 +271,3 @@ class ChatPlanner(ChatModel):
 
     def make_plan(self, candidates: list[str], context: dict) -> tuple[list[str], str, str, object]:
         return self._plan(candidates, context, dual=True)
-
-
-@dataclass(frozen=True)
-class InspectRegions:
-    kind: str | None
-    region_ids: tuple[str, ...]

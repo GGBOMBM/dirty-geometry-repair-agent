@@ -4,12 +4,15 @@ from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
 import json
+from typing import Annotated, Literal
 
 import numpy as np
+from pydantic import BaseModel, ConfigDict, Field
 from scipy.spatial import cKDTree
 
 from geometry.mesh import Mesh, edges
-from geometry.planar_caps import retriangulate_planar_base
+from geometry.planar_caps import retriangulate_horizontal_patch, retriangulate_planar_base
+from .surface_program import SurfaceProgram
 from .tools import TOOLS, tool_versions
 
 
@@ -27,6 +30,11 @@ OPERATORS = {
     "retriangulate_planar_base": (
         "Replace overlapping triangles of a horizontal lowest-plane cap with a simple, verified rim. "
         "Requires consistent winding at the cap and preserves rim edges, vertex coordinates and triangle count."
+    ),
+    "retriangulate_horizontal_patch": (
+        "Replace overlapping triangles of a verified horizontal patch above the base. "
+        "Preserves the consistently oriented rim, coordinates and face count. Use when the current snapshot "
+        "reports horizontal_overlap_patches; it can also eliminate wall crossings caused by the overlap."
     ),
 }
 
@@ -74,6 +82,24 @@ def weld_boundary_vertices(mesh: Mesh, tolerance: float) -> Mesh:
     return Mesh(mesh.points, remap[mesh.faces])
 
 
+class WeldStep(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    op: Literal['weld_boundary_vertices']
+    tolerance: Annotated[float, Field(ge=MIN_TOLERANCE, le=MAX_TOLERANCE, allow_inf_nan=False)]
+
+
+class MeshStep(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    op: Literal['align_t_junction_seams', 'cleanup', 'orient', 'retriangulate_planar_base',
+                'retriangulate_horizontal_patch']
+
+
+class RecipeInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    steps: Annotated[list[Annotated[WeldStep | MeshStep, Field(discriminator='op')]],
+                     Field(min_length=1, max_length=MAX_STEPS)]
+
+
 @dataclass(frozen=True)
 class Recipe:
     steps: tuple[tuple[str, float | None], ...]
@@ -81,29 +107,17 @@ class Recipe:
     version: str
 
     @classmethod
-    def parse(cls, proposal: object) -> "Recipe":
-        if not isinstance(proposal, dict) or proposal.keys() != {"steps"}:
-            raise ValueError("Extension must contain only a steps list")
-        steps = proposal["steps"]
-        if not isinstance(steps, list) or not 1 <= len(steps) <= MAX_STEPS:
-            raise ValueError(f"Extension requires 1 to {MAX_STEPS} steps")
-        parsed = []
-        used = set()
-        for step in steps:
-            op = step.get("op") if isinstance(step, dict) else None
-            if not isinstance(op, str) or op not in OPERATORS or op in used:
-                raise ValueError("Each step must use a distinct supported operator")
-            tolerance = None
-            if op == "weld_boundary_vertices":
-                tolerance = step.get("tolerance")
-                if (step.keys() != {"op", "tolerance"} or type(tolerance) not in (float, int)
-                        or not MIN_TOLERANCE <= tolerance <= MAX_TOLERANCE):
-                    raise ValueError("Boundary weld tolerance is missing or outside the allowed range")
-                tolerance = float(tolerance)
-            elif step.keys() != {"op"}:
-                raise ValueError("Unexpected parameters for recipe operator")
-            parsed.append((op, tolerance))
-            used.add(op)
+    def parse(cls, proposal: object) -> "Recipe | SurfaceProgram":
+        if isinstance(proposal, dict) and 'program' in proposal:
+            return SurfaceProgram.parse(proposal)
+        try:
+            steps = RecipeInput.model_validate(proposal).steps
+        except ValueError as exc:
+            # Validation errors may contain the raw, untrusted proposal.
+            raise ValueError('Extension requires 1–3 supported operators with valid parameters') from exc
+        parsed = [(step.op, step.tolerance if isinstance(step, WeldStep) else None) for step in steps]
+        if len({op for op, _ in parsed}) != len(parsed):
+            raise ValueError('Each step must use a distinct supported operator')
         if len(parsed) == 1 and parsed[0][0] in TOOLS:
             raise ValueError("A single built-in operator must be selected by its existing tool name")
         versions = tool_versions()
@@ -111,6 +125,7 @@ class Recipe:
         versions["retriangulate_planar_base"] = (
             f"base-v1:numpy:{version('numpy')}:earcut:{version('mapbox-earcut')}:shapely:{version('shapely')}"
         )
+        versions['retriangulate_horizontal_patch'] = 'horizontal-v1:' + versions['retriangulate_planar_base']
         dependencies = [versions[op] for op, _ in parsed]
         digest = sha256(json.dumps(["recipe-v1", parsed, dependencies]).encode()).hexdigest()
         return cls(tuple(parsed), f"ext_{digest[:20]}", f"recipe-v1:{digest}")
@@ -125,6 +140,8 @@ class Recipe:
                 mesh = weld_boundary_vertices(mesh, tolerance)
             elif op == "retriangulate_planar_base":
                 mesh = retriangulate_planar_base(mesh)
+            elif op == 'retriangulate_horizontal_patch':
+                mesh = retriangulate_horizontal_patch(mesh)
             else:
                 operation, _ = TOOLS[op]
                 mesh = operation(mesh)

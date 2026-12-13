@@ -19,6 +19,7 @@ from agents.workflow import RepairRun
 from geometry.mesh import read_mesh
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
 from storage.embedding import BgeM3, RagConfig
+from storage import DEFAULT_LOG_DIR
 from storage.journal import Journal
 from storage.snapshots import Snapshots
 
@@ -47,7 +48,9 @@ def main(argv=None) -> int:
     parser.add_argument("input", type=Path, nargs="?")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--target", type=int, choices=(2, 3), default=2)
-    parser.add_argument("--store", type=Path, default=Path(".mesh-repair"))
+    parser.add_argument("--store", type=Path, help="Use a dedicated directory for SQLite and snapshots.")
+    parser.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR,
+                        help="Directory for run JSON and the default SQLite database.")
     parser.add_argument("--config", type=Path, help="Planner TOML file. Defaults to config.local.toml if present.")
     parser.add_argument("--budget", type=int, default=24)
     parser.add_argument("--economy", action="store_true", help="Try bounded geometry rules before calling models.")
@@ -82,9 +85,12 @@ def main(argv=None) -> int:
             raise ValueError('[repair_policy].economy must be a boolean')
     except (OSError, ValueError) as exc:
         parser.error(f"Invalid planner configuration: {exc}")
-    store = args.store.resolve()
+    store = (args.store or Path('.mesh-repair')).resolve()
+    logs = args.log_dir.resolve()
+    logs.mkdir(parents=True, exist_ok=True)
+    database = (store if args.store is not None else logs) / 'repair.sqlite3'
     snapshots = Snapshots(store / "objects")
-    with closing(sqlite3.connect(store / "repair.sqlite3")) as db:
+    with closing(sqlite3.connect(database, timeout=30)) as db:
         journal = Journal(db)
         engine = RepairRun(journal, snapshots, args.target, args.budget, args.timeout, args.tetgen,
                            model_planner=ChatPlanner(config) if config else None,
@@ -93,11 +99,13 @@ def main(argv=None) -> int:
                            semantic=BgeM3(rag_config) if rag_config else None,
                            economy=args.economy or policy.get('economy', False))
         started = perf_counter()
-        log_path = store / "runs" / f"{engine.id}.json"
+        log_path = logs / 'runs' / f'{engine.id}.json'
+        worker_log = logs / 'workers' / f'{engine.id}.stderr.log'
+        engine.executor.worker_log = worker_log
         report = {"run_id": engine.id, "target": args.target,
                   "source": str(args.input.resolve()) if args.input else f"node:{args.from_node}",
                   "requested_output": str(args.out.resolve()),
-                  "journal": str(store / "repair.sqlite3"), "run_log": str(log_path),
+                  "journal": str(database), "run_log": str(log_path),
                   "started_at": datetime.now(timezone.utc).isoformat(),
                   "native_tools": sorted(engine.native_tools)}
         try:
@@ -143,9 +151,11 @@ def main(argv=None) -> int:
                       executor_model_calls=engine.executor_model_calls,
                       executor_model_replies=engine.executor_replies,
                       planner_model=config.model if config else None,
-                      executor_model=executor_config.model if executor_config else None,
+                      executor_model=engine.model_executor.config.model if engine.model_executor else None,
                       agent_mode="dual_llm" if engine.dual_agents else "planner_llm" if config else "rules",
-                      economy=engine.economy, model_usage=engine.usage.report(),
+                      economy=engine.economy, economy_fallback=engine.economy_fallback,
+                      case_admission=engine.case_admission,
+                      model_usage=engine.usage.report(), worker_log=str(worker_log) if worker_log.is_file() else None,
                       elapsed_ms=round((perf_counter() - started) * 1000))
         report["rag"] = engine.semantic.report() if engine.semantic else {"status": "disabled"}
         try:

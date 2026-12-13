@@ -11,6 +11,7 @@ from pathlib import Path
 
 import meshio
 import numpy as np
+import tinyobjloader
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
@@ -35,60 +36,48 @@ class Surface:
 def read_obj(path: Path, building_object: bytes | None = None) -> Surface:
     mesh = Surface()
     attributes = {b"v": mesh.vertices, b"vt": mesh.texcoords, b"vn": mesh.normals}
+    scope, materials = [], []
     current_object = current_material = b""
     with path.open("rb") as source:
-        for number, line in enumerate(source, 1):
-            parts = line.partition(b"#")[0].strip().split(maxsplit=1)
-            if len(parts) != 2:
-                continue
-            field_name, payload = parts
-            if field_name in attributes:
-                attributes[field_name].append(payload)
-            elif field_name == b"o":
-                current_object = payload
-            elif field_name == b"usemtl":
-                current_material = payload
-            elif field_name == b"mtllib":
-                mesh.libraries.extend(payload.split())
-            elif field_name == b"f":
-                mesh.face_count += 1
-                if building_object is not None and current_object != building_object:
-                    continue
-                if b"/" not in payload:
-                    indices = [int(token) for token in payload.split()]
-                    if 0 in indices:
-                        raise ValueError(f"Zero vertex index on line {number}")
-                    face = tuple((index - 1 if index > 0 else len(mesh.vertices) + index,)
-                                 for index in indices)
-                else:
-                    references = []
-                    counts = (len(mesh.vertices), len(mesh.texcoords), len(mesh.normals))
-                    for word in payload.split():
-                        reference = []
-                        for slot, token in enumerate(word.split(b"/")):
-                            if not token:
-                                reference.append(-1)
-                                continue
-                            index = int(token)
-                            if not index or slot >= 3:
-                                raise ValueError(f"Invalid OBJ index on line {number}")
-                            resolved = index - 1 if index > 0 else counts[slot] + index
-                            if resolved < 0:
-                                raise ValueError(f"Out-of-range relative OBJ index on line {number}")
-                            reference.append(resolved)
-                        references.append(tuple(reference))
-                    face = tuple(references)
-                if len(face) < 3 or any(not 0 <= ref[0] < len(mesh.vertices) for ref in face):
-                    raise ValueError(f"Invalid face on line {number}")
-                for ref in face:
-                    if len(ref) > 1 and any(index >= len(pool) for index, pool in
-                                            zip(ref[1:], (mesh.texcoords, mesh.normals))):
-                        raise ValueError(f"Out-of-range texture or normal index on line {number}")
-                mesh.faces.append(face)
-                if current_material or mesh.materials:
-                    if not mesh.materials:
-                        mesh.materials.extend([b""] * (len(mesh.faces) - 1))
-                    mesh.materials.append(current_material)
+        data = source.read()
+    for line in data.splitlines():
+        parts = line.partition(b"#")[0].strip().split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        keyword, value = parts
+        if keyword in attributes:
+            attributes[keyword].append(value)
+        elif keyword == b"o":
+            current_object = value
+        elif keyword == b"usemtl":
+            current_material = value
+        elif keyword == b"mtllib":
+            mesh.libraries.extend(value.split())
+        elif keyword == b"f":
+            scope.append(current_object)
+            materials.append(current_material)
+    # Keep OBJ's original vertex, UV and normal index spaces and polygon arity.
+    scene = tinyobjloader.loads(data, triangulate=False, precision=64, vertex_colors=False)
+    ordinal = 0
+    for shape in scene.shapes:
+        indexed = shape.mesh
+        offset = 0
+        for size in indexed.num_face_vertices.tolist():
+            if ordinal >= len(scope) or size < 3:
+                raise ValueError("TinyObjLoader did not preserve the source face stream")
+            if building_object is None or scope[ordinal] == building_object:
+                face = indexed.indices[offset:offset + size]
+                if (np.any(face[:, 0] < 0) or np.any(face[:, 0] >= len(mesh.vertices))
+                        or np.any(face[:, 1] >= len(mesh.normals)) or np.any(face[:, 2] >= len(mesh.texcoords))):
+                    raise ValueError("Invalid OBJ face index")
+                mesh.faces.append(tuple((v, uv, normal) if normal >= 0 else (v, uv) if uv >= 0 else (v,)
+                                        for v, normal, uv in face.tolist()))
+                mesh.materials.append(materials[ordinal])
+            ordinal += 1
+            offset += size
+    if ordinal != len(scope):
+        raise ValueError("TinyObjLoader did not preserve the source face count")
+    mesh.face_count = ordinal
     return mesh
 
 

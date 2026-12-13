@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from itertools import combinations
 from pathlib import Path
 
 import mapbox_earcut
 import meshio
 import numpy as np
-from shapely.geometry import LineString, Point, Polygon
+from igl.predicates import find_self_intersections
+from shapely.geometry import Polygon
 
 
 @dataclass(frozen=True)
@@ -90,65 +90,30 @@ def degenerate_mask(points: np.ndarray, faces: np.ndarray) -> np.ndarray:
 EPS = 1e-10
 
 
-def _plane_cut(triangle, distances):
-    hits = [point for point, distance in zip(triangle, distances) if abs(distance) <= EPS]
-    for a, b in combinations(range(3), 2):
-        da, db = distances[a], distances[b]
-        if (da < -EPS and db > EPS) or (db < -EPS and da > EPS):
-            hits.append(triangle[a] + (triangle[b] - triangle[a]) * (da / (da - db)))
-    return np.asarray(hits)
-
-
-def _intersects(a, b, na, nb, shared):
-    da = (a - b[0]) @ nb
-    db = (b - a[0]) @ na
-    if any(np.all(d > EPS) or np.all(d < -EPS) for d in (da, db)):
-        return False
-    if np.max(np.abs(da)) <= EPS and np.max(np.abs(db)) <= EPS:
-        axis = int(np.argmax(np.abs(na)))
-        hit = Polygon(np.delete(a, axis, axis=1)).intersection(Polygon(np.delete(b, axis, axis=1)))
-        if hit.is_empty or not len(shared):
-            return not hit.is_empty
-        common = np.delete(shared, axis, axis=1)
-        expected = Point(common[0]) if len(common) == 1 else LineString(common)
-        return not expected.buffer(EPS).covers(hit)
-    line = np.cross(na, nb)
-    length = np.linalg.norm(line)
-    if not length:
-        return False
-    direction = line / length
-    cut_a, cut_b = _plane_cut(a, da), _plane_cut(b, db)
-    if not len(cut_a) or not len(cut_b):
-        return False
-    ia, ib = cut_a @ direction, cut_b @ direction
-    lo, hi = max(ia.min(), ib.min()), min(ia.max(), ib.max())
-    if lo > hi + EPS:
-        return False
-    if not len(shared):
-        return True
-    allowed = shared @ direction
-    return lo < allowed.min() - EPS or hi > allowed.max() + EPS
-
-
 def intersections(points, faces, *, sample=None) -> int:
-    triangles = points[faces]
-    lower, upper = triangles.min(axis=1), triangles.max(axis=1)
-    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
-    normals /= np.linalg.norm(normals, axis=1)[:, None]
-    axis = int(np.argmax(np.ptp(points, axis=0)))
-    active, count = [], 0
-    for j in np.argsort(lower[:, axis], kind="stable"):
-        active = [i for i in active if upper[i, axis] + EPS >= lower[j, axis]]
-        for i in active:
-            if np.any(upper[i] + EPS < lower[j]) or np.any(upper[j] + EPS < lower[i]):
-                continue
-            shared = points[np.intersect1d(faces[i], faces[j], assume_unique=True)]
-            if len(shared) == 3 or _intersects(triangles[i], triangles[j], normals[i], normals[j], shared):
-                count += 1
-                if sample is not None and len(sample) < 128:
-                    sample.append((int(i), int(j)))
-        active.append(j)
-    return count
+    if len(faces) < 2:
+        return 0
+    _, pairs, coplanar = find_self_intersections(np.ascontiguousarray(points, dtype=np.float64),
+                                                np.ascontiguousarray(faces, dtype=np.int64))
+    if len(pairs):
+        left, right = faces[pairs].transpose(1, 0, 2)
+        common = left[:, :, None] == right[:, None, :]
+        left_shared, right_shared = common.any(axis=2), common.any(axis=1)
+        shared_edge = left_shared.sum(axis=1) == 2
+        # Tier 1 allows multiple incident faces and treats their shared edge as contact.
+        test = shared_edge & coplanar.ravel().astype(bool)
+        endpoints = points[left[test][left_shared[test]]].reshape(-1, 2, 3)
+        axis = endpoints[:, 1] - endpoints[:, 0]
+        a = points[left[test][~left_shared[test]]] - endpoints[:, 0]
+        b = points[right[test][~right_shared[test]]] - endpoints[:, 0]
+        keep = ~shared_edge
+        keep[test] = np.einsum('ij,ij->i', np.cross(axis, a), np.cross(axis, b)) > 0
+        pairs = pairs[keep]
+    if sample is not None and len(pairs):
+        ordered = np.sort(pairs, axis=1)
+        order = np.lexsort((ordered[:, 1], ordered[:, 0]))[:128]
+        sample.extend(map(tuple, ordered[order].tolist()))
+    return len(pairs)
 
 
 @dataclass(frozen=True)

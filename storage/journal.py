@@ -1,6 +1,7 @@
 """SQLite repair history and similarity search over validated repair cases."""
 
 import json
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import sqlite3
@@ -12,7 +13,27 @@ from geometry.mesh import Diagnostics
 from .embedding import BgeM3, DIMENSION, diagnosis_text
 
 
-VALIDATOR = "surface-v1"
+VALIDATOR = "surface-v2-libigl"
+DEFECT_COLUMNS = tuple(f"(json_extract(vector, '$[{index}]') > 0)" for index in range(6))
+CASE_SIMILARITY = 0.995
+
+
+@dataclass(frozen=True)
+class CaseCandidate:
+    root: Diagnostics
+    tier: int
+    trace: list[dict]
+    analysis: dict
+
+
+def case_profile(analysis: dict) -> str:
+    findings = sorted({(item['cause'], item['confidence']) for item in analysis.get('findings', [])})
+    boundaries = sorted({(region['closed_loop'], region['consistent_winding'],
+                          bool(region['coincident_boundary_edges']))
+                         for region in analysis.get('regions', []) if region['kind'] == 'boundary'})
+    return json.dumps([findings, boundaries, analysis.get('face_components', 0) > 1,
+                       bool(analysis.get('same_component_pairs')), bool(analysis.get('cross_component_pairs')),
+                       bool(analysis.get('seam_split_count'))], separators=(',', ':'))
 
 
 def fingerprint(d: Diagnostics) -> np.ndarray:
@@ -39,6 +60,9 @@ class Journal:
             CREATE TABLE IF NOT EXISTS cases (
                 run_id TEXT PRIMARY KEY, tier INTEGER, vector TEXT, trace TEXT, validator TEXT
             );
+            CREATE TABLE IF NOT EXISTS case_profiles (
+                run_id TEXT PRIMARY KEY, signature TEXT NOT NULL, trajectory TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS plans (
                 id INTEGER PRIMARY KEY, run_id TEXT, node_id INTEGER,
                 planner TEXT, actions TEXT, reason TEXT
@@ -52,6 +76,9 @@ class Journal:
                 PRIMARY KEY (run_id, model_id)
             );
             CREATE INDEX IF NOT EXISTS nodes_by_run_parent ON nodes(run_id, parent);
+            CREATE INDEX IF NOT EXISTS nodes_by_run ON nodes(run_id);
+            CREATE INDEX IF NOT EXISTS plans_by_run ON plans(run_id);
+            CREATE INDEX IF NOT EXISTS analyses_by_run ON analyses(run_id);
             CREATE TABLE IF NOT EXISTS agent_events (
                 id INTEGER PRIMARY KEY, run_id TEXT, node_id INTEGER,
                 stage TEXT, report TEXT
@@ -59,7 +86,9 @@ class Journal:
             CREATE TABLE IF NOT EXISTS run_model_usage (
                 run_id TEXT PRIMARY KEY, report TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS agent_events_by_run ON agent_events(run_id);
         """)
+        db.execute(f"CREATE INDEX IF NOT EXISTS cases_defects ON cases(validator, {', '.join(DEFECT_COLUMNS)}, tier)")
 
     def node(self, run, parent, artifact, action, status, report) -> int:
         with self.db:
@@ -69,12 +98,55 @@ class Journal:
             )
         return cursor.lastrowid
 
+    def finish_run(self, run: str, status: str, winner: int | None, candidate: CaseCandidate | None = None):
+        with self.db:
+            # Acquire the writer lock before looking for a representative so workers cannot admit the same case.
+            self.db.execute('UPDATE runs SET status=?, winner=? WHERE id=?', (status, winner, run))
+            if status != 'accepted' or candidate is None:
+                return None
+            decision = self._admit_case(run, candidate)
+            self._insert_event(run, winner, 'case_admission', decision)
+            return decision
+
+    def _admit_case(self, run: str, candidate: CaseCandidate) -> dict:
+        vector = fingerprint(candidate.root)
+        signature = case_profile(candidate.analysis)
+        trajectory = json.dumps(candidate.trace, sort_keys=True, separators=(',', ':'))
+        defect_filter = ' AND '.join(f'{column} = ?' for column in DEFECT_COLUMNS)
+        rows = self.db.execute(
+            'SELECT c.run_id,c.vector,c.trace,p.signature, '
+            'CASE WHEN p.run_id IS NULL THEN (SELECT a.report FROM nodes n JOIN analyses a ON a.node_id=n.id '
+            'WHERE n.run_id=c.run_id AND n.parent IS NULL ORDER BY n.id LIMIT 1) END '
+            'FROM cases c LEFT JOIN case_profiles p ON p.run_id=c.run_id '
+            f'WHERE c.validator=? AND c.tier>=? AND {defect_filter} '
+            'AND (p.run_id IS NULL OR (p.signature=? AND p.trajectory=?))',
+            (VALIDATOR, candidate.tier, *(int(value > 0) for value in vector[:6]), signature, trajectory),
+        )
+        best = None
+        for other, stored, trace, profile, legacy_analysis in rows:
+            score = float(np.clip(np.asarray(json.loads(stored)) @ vector, -1, 1))
+            if score < CASE_SIMILARITY:
+                continue
+            if profile is None and (legacy_analysis is None or case_profile(json.loads(legacy_analysis)) != signature
+                                    or json.loads(trace) != candidate.trace):
+                continue
+            if best is None or (-score, other) < best:
+                best = (-score, other)
+        if best is not None:
+            return {'status': 'similar_case_skipped', 'representative_run_id': best[1], 'similarity': -best[0]}
+        self.db.execute('INSERT INTO cases VALUES (?,?,?,?,?)',
+                        (run, candidate.tier, json.dumps(vector.tolist()), json.dumps(candidate.trace), VALIDATOR))
+        self.db.execute('INSERT INTO case_profiles VALUES (?,?,?)', (run, signature, trajectory))
+        return {'status': 'new_case_saved'}
+
     def retrieve(self, root, tier, versions, *, semantic: BgeM3 | None = None, analysis=None,
                  compatible_extension=None) -> list:
         vector = fingerprint(root)
         candidates = []
+        defect_filter = ' AND '.join(f'{column} = ?' for column in DEFECT_COLUMNS)
         for run, stored, trace in self.db.execute(
-            "SELECT run_id, vector, trace FROM cases WHERE tier>=? AND validator=?", (tier, VALIDATOR)
+            f"SELECT run_id, vector, trace FROM cases WHERE tier>=? AND validator=? AND {defect_filter}",
+            (tier, VALIDATOR, *(int(value > 0) for value in vector[:6])),
         ):
             actions = json.loads(trace)
             if not actions or any(
@@ -84,8 +156,6 @@ class Journal:
             ):
                 continue
             previous = np.array(json.loads(stored))
-            if not np.array_equal(previous[:6] > 0, vector[:6] > 0):
-                continue
             similarity = float(previous @ vector)
             if similarity >= 0.85:
                 candidates.append((similarity, run, actions))
@@ -97,40 +167,39 @@ class Journal:
             return candidates[:3]
         shortlist = candidates[:32]
         vectors = {}
-        missing = []
-        for _, run, _ in shortlist:
-            row = self.db.execute(
-                "SELECT embedding FROM case_embeddings WHERE run_id=? AND model_id=?",
-                (run, semantic.model_id),
-            ).fetchone()
-            if row is not None and len(row[0]) == DIMENSION * 4:
-                vector = np.frombuffer(row[0], dtype="<f4")
-                if np.isfinite(vector).all():
-                    vectors[run] = vector
-                    continue
-            evidence = self.db.execute(
-                "SELECT n.report,a.report FROM nodes n LEFT JOIN analyses a ON a.node_id=n.id "
-                "WHERE n.run_id=? AND n.parent IS NULL ORDER BY n.id LIMIT 1", (run,)
-            ).fetchone()
-            if evidence:
-                text = diagnosis_text(json.loads(evidence[0]).get("geometry", {}),
-                                      json.loads(evidence[1]) if evidence[1] else None)
-                missing.append((run, text))
+        ids = [run for _, run, _ in shortlist]
+        for run, embedding in self.db.execute(
+            'SELECT run_id,embedding FROM case_embeddings WHERE model_id=? AND run_id IN (SELECT value FROM json_each(?))',
+            (semantic.model_id, json.dumps(ids)),
+        ):
+            if len(embedding) == DIMENSION * 4:
+                stored_vector = np.frombuffer(embedding, dtype='<f4')
+                if np.isfinite(stored_vector).all():
+                    vectors[run] = stored_vector
+        missing_ids = [run for run in ids if run not in vectors]
+        missing = [(run, diagnosis_text(json.loads(report).get('geometry', {}),
+                                        json.loads(analysis) if analysis else None))
+                   for run, report, analysis in self.db.execute(
+                       'SELECT n.run_id,n.report,a.report FROM nodes n LEFT JOIN analyses a ON a.node_id=n.id '
+                       'WHERE n.id IN (SELECT (SELECT min(id) FROM nodes WHERE run_id=j.value AND parent IS NULL) '
+                       'FROM json_each(?) j)', (json.dumps(missing_ids),))]
         if missing:
             new_vectors = semantic.encode([text for _, text in missing])
             if new_vectors is None:
                 return candidates[:3]
-            for (run, text), vector in zip(missing, new_vectors, strict=True):
-                self.save_embedding(run, semantic, text, vector)
+            records = [(run, text, vector) for (run, text), vector in zip(missing, new_vectors, strict=True)]
+            self.save_embeddings(semantic, records)
+            for run, _, vector in records:
                 vectors[run] = vector
         weight = semantic.config.semantic_weight
+        semantic_scores = dict(zip(vectors, np.clip(np.stack(list(vectors.values())) @ query[0], -1, 1))) if vectors else {}
         ranked = []
         scores = {}
         for geometry_score, run, actions in shortlist:
             score = geometry_score
             dense_score = None
-            if run in vectors:
-                dense_score = float(np.clip(query[0] @ vectors[run], -1, 1))
+            if run in semantic_scores:
+                dense_score = float(semantic_scores[run])
                 score = (1 - weight) * geometry_score + weight * dense_score
                 semantic.reranked += 1
             ranked.append((score, run, actions))
@@ -141,13 +210,17 @@ class Journal:
         return best
 
     def save_embedding(self, run, semantic: BgeM3, text: str, vector: np.ndarray):
+        self.save_embeddings(semantic, [(run, text, vector)])
+
+    def save_embeddings(self, semantic: BgeM3, records: list[tuple[str, str, np.ndarray]]):
         with self.db:
-            self.db.execute(
-                "INSERT INTO case_embeddings VALUES (?,?,?,?) "
+            cursor = self.db.executemany(
+                "INSERT INTO case_embeddings SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM cases WHERE run_id=?) "
                 "ON CONFLICT(run_id,model_id) DO UPDATE SET summary=excluded.summary,embedding=excluded.embedding",
-                (run, semantic.model_id, text, vector.astype("<f4", copy=False).tobytes()),
+                ((run, semantic.model_id, text, vector.astype('<f4', copy=False).tobytes(), run)
+                 for run, text, vector in records),
             )
-        semantic.indexed += 1
+        semantic.indexed += cursor.rowcount
 
     def recent_steps(self, run: str) -> list[dict]:
         rows = self.db.execute(
@@ -160,26 +233,33 @@ class Journal:
             for parent, action, status, report in rows
         ]
 
-    def plan(self, run, node, source, actions, reason):
+    def plan(self, run, node, source, actions, reason, *, planner_event=None):
         with self.db:
             self.db.execute(
                 "INSERT INTO plans (run_id,node_id,planner,actions,reason) VALUES (?,?,?,?,?)",
                 (run, node, source, json.dumps(actions), reason),
             )
+            if planner_event is not None:
+                self._insert_event(run, node, 'planner', planner_event)
 
     def analysis(self, run, node, report):
         with self.db:
             self.db.execute(
-                "INSERT OR REPLACE INTO analyses (node_id,run_id,report) VALUES (?,?,?)",
+                "INSERT INTO analyses (node_id,run_id,report) VALUES (?,?,?) "
+                "ON CONFLICT(node_id) DO UPDATE SET report=excluded.report "
+                "WHERE analyses.report <> excluded.report",
                 (node, run, json.dumps(report)),
             )
 
     def agent_event(self, run, node, stage, report):
         with self.db:
-            self.db.execute(
-                "INSERT INTO agent_events (run_id,node_id,stage,report) VALUES (?,?,?,?)",
-                (run, node, stage, json.dumps(report)),
-            )
+            self._insert_event(run, node, stage, report)
+
+    def _insert_event(self, run, node, stage, report):
+        self.db.execute(
+            "INSERT INTO agent_events (run_id,node_id,stage,report) VALUES (?,?,?,?)",
+            (run, node, stage, json.dumps(report)),
+        )
 
     def action_outcome(self, run, parent, action):
         row = self.db.execute(
@@ -194,9 +274,10 @@ class Journal:
 
     def write_run_log(self, path: Path, summary: dict):
         run_id = summary["run_id"]
-        usage = self.db.execute("SELECT report FROM run_model_usage WHERE run_id=?", (run_id,)).fetchone()
-        if usage is not None and 'model_usage' not in summary:
-            summary = {**summary, 'model_usage': json.loads(usage[0])}
+        if 'model_usage' not in summary:
+            usage = self.db.execute("SELECT report FROM run_model_usage WHERE run_id=?", (run_id,)).fetchone()
+            if usage is not None:
+                summary = {**summary, 'model_usage': json.loads(usage[0])}
         nodes = [
             {"id": node, "parent": parent, "artifact": artifact, "action": action,
              "status": status, "report": json.loads(report)}

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import hashlib
+from importlib.metadata import version
 import json
 import math
 from pathlib import Path
@@ -91,7 +92,7 @@ class BgeM3:
 
     def _load(self):
         import torch
-        from transformers import AutoModel, AutoTokenizer
+        from sentence_transformers import SentenceTransformer
 
         path = self.config.model_path
         weights = next((path / name for name in ("model.safetensors", "pytorch_model.bin")
@@ -101,34 +102,21 @@ class BgeM3:
         device = "cuda" if self.config.device != "cpu" and torch.cuda.is_available() else "cpu"
         if device == "cpu":
             torch.set_num_threads(min(torch.get_num_threads(), 8))
-        # Config and weight file identity keep differently versioned embeddings separate.
         stamp = weights.stat()
-        signature = hashlib.sha256((path / "config.json").read_bytes())
-        signature.update((path / "tokenizer.json").read_bytes())
-        signature.update(f"{weights.name}:{stamp.st_size}:{stamp.st_mtime_ns}".encode())
-        self.model_id = f"bge-m3:{SUMMARY_VERSION}:{signature.hexdigest()}"
-        self._torch = torch
-        self._tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, trust_remote_code=False)
-        model = AutoModel.from_pretrained(path, add_pooling_layer=False, local_files_only=True,
-                                         trust_remote_code=False, weights_only=True)
-        if getattr(model.config, "hidden_size", None) != DIMENSION:
+        signature = hashlib.sha256(f"{weights.name}:{stamp.st_size}:{stamp.st_mtime_ns}".encode())
+        for name in ('config.json', 'tokenizer.json', 'modules.json', '1_Pooling/config.json'):
+            signature.update((path / name).read_bytes())
+        model = SentenceTransformer(str(path), device=device, local_files_only=True, trust_remote_code=False)
+        if model.get_sentence_embedding_dimension() != DIMENSION:
             raise ValueError("BGE-M3 must produce 1024-dimensional embeddings")
-        self._model = model.to(device).eval()
-        self.device = device
+        model.max_seq_length = 512
+        self._model, self.device = model, device
+        self.model_id = f"bge-m3:{SUMMARY_VERSION}:st-{version('sentence-transformers')}:{signature.hexdigest()}"
 
     def _encode_local(self, texts: list[str]) -> np.ndarray:
         if self._model is None:
             self._load()
-        batches = []
-        for offset in range(0, len(texts), 8):
-            inputs = self._tokenizer(texts[offset:offset + 8], padding=True, truncation=True,
-                                     max_length=512, return_tensors="pt")
-            inputs = {name: value.to(self.device) for name, value in inputs.items()}
-            with self._torch.inference_mode():
-                cls = self._model(**inputs).last_hidden_state[:, 0].float()
-                dense = self._torch.nn.functional.normalize(cls, dim=1).cpu().numpy()
-            batches.append(dense)
-        return np.concatenate(batches)
+        return self._model.encode(texts, batch_size=8, show_progress_bar=False, normalize_embeddings=True)
 
     def _encode_in_worker(self, texts: list[str]) -> np.ndarray:
         result = subprocess.run(

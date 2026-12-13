@@ -1,6 +1,6 @@
 # 网格修复 Agent
 
-需要 Python 3.11 或更新版本。修复、BGE-M3 和城市网格工作流的 Python 依赖统一在 `requirements.txt`，建议在独立环境中安装。
+需要 Python 3.11 或更新版本。修复、BGE-M3 和城市网格工作流的 Python 依赖统一在 `requirements.txt`，建议在独立环境中安装。自交检测使用 libigl 的 AABB 实现和精确谓词，绕向修正及小孔三角化使用 Trimesh，连通分量使用 SciPy。
 
 ```powershell
 uv venv
@@ -13,6 +13,8 @@ uv pip install -r requirements.txt
 
 默认目标为第二档。第一档要求水密、无自交、无反向边和无开边。水密按边界闭合判断。只有一个邻面的边是开边，两个邻面沿共享边方向相同时计为反向边。第二档另外要求无连接三个及以上面的边。两档都拒绝空网格、退化面和重复面。第三档在第二档基础上要求指定的 TetGen 二进制以 `-p` 返回成功并生成非空四面体网格。最终输出始终是面网格，且导出后重新读取验收。
 
+精确自交谓词可能改变临界接触的相交对数。验收版本为 `surface-v2-libigl`，历史审计保留原版本与计数，旧验收版本的案例需要以当前验收器复验后才能进入当前案例库。
+
 主 Agent 根据诊断选择动作，从 Agent 通过 MCP 调用隔离的本地工具进程。当前工具覆盖清理、定向、小孔填补、移除挂片、Manifold 合并和相交封闭分量并集。并集将相交的外向封闭分量视为同一个实体。自交检测使用浮点几何与按包围盒归一化的容差。复杂的单壳自交、大孔和需要保留属性的修复仍需要后续工具。
 
 命令行入口 `main.py` 和 `mesh_repair.py` 位于仓库根目录，其他源码按职责归档。
@@ -23,17 +25,17 @@ uv pip install -r requirements.txt
 - `storage/` 放置网格快照、SQLite 运行日志和成功案例检索。
 - `tests/` 放置验收、回溯、MCP 和模型规划的回归测试。
 
-`--store` 指定快照与 SQLite 日志位置，默认是 `.mesh-repair`。日志保存节点、父节点、动作、工具版本和验收诊断。一次失败后可继续搜索其他分支。也可从任意有快照的历史节点启动关联任务。
+工程根目录的 `logs/` 统一管理日志，默认 SQLite 审计和案例库为 `logs/repair.sqlite3`，网格快照仍在 `.mesh-repair/objects/`。`--log-dir` 可更改日志目录，`--store` 可为特定批次指定独立的 SQLite 库和快照目录。从历史专用库的节点恢复时，仍用 `--store` 指定原来的目录。
 
-每次 CLI 修复结束后，`runs/<run_id>.json` 保存该次运行摘要、快照节点、工具耗时、规划和局部分析。日志也记录未达标、执行失败或手动中止的运行，终端报告会给出 `run_log` 路径。修复过程中，每一步仍写入 SQLite。
+每次 CLI 修复结束后，`logs/runs/<run_id>.json` 保存运行摘要、快照节点、工具耗时、规划和局部分析，包括未达标、失败和中止的运行。终端报告提供 `run_log` 和 `journal` 路径。历史批跑的日志和 SQLite 备份集中在 `logs/archive/`。修复过程中，快照节点仍逐步提交到 SQLite。
 
 ```powershell
 .\.venv\Scripts\python -m mesh_repair --from-node 12 --out alternative.obj
 ```
 
-只有通过目标档并成功导出的修复轨迹才进入案例库。检索使用本地结构化缺陷向量和余弦相似度，并匹配目标档与工具版本。在新规划前尝试匹配路线，按当前输入重新验收。退出码 `0` 表示通过并已导出，`2` 表示搜索未达到目标，`1` 表示读写或执行错误。
+只有通过目标档并成功导出的修复轨迹才有资格入库。若同一 SQLite 案例库中已有验收档位相同或更高、修复步骤和版本相同、根因和拓扑特征相同，且几何指纹余弦相似度至少为 0.995 的案例，本次只保留审计，并在 `case_admission` 中记录代表案例。相似案例不会新增向量。检索按目标档和工具版本筛选，修复结果由当前输入重新验收。退出码 `0` 表示通过并已导出，`2` 表示搜索未达到目标，`1` 表示读写或执行错误。
 
-`[rag].enabled = true` 会启用 BGE-M3。配置本地权重目录后，Agent 将诊断、边界拓扑和根因摘要编码成 1024 维向量，在现有 SQLite 的 `case_embeddings` 表中持久化。检索先用验收档、工具版本和几何缺陷筛选案例，再按 `semantic_weight` 混合余弦分数。旧案例会在进入候选列表时补算向量。模型目录相对于配置文件，权重只从本地读取。缺少依赖或模型加载失败时会退回几何检索，原因写入运行日志的 `rag` 字段。
+`[rag].enabled = true` 会启用 BGE-M3。Agent 通过 Sentence Transformers 将诊断和根因摘要编码成 1024 维向量，并保存到 SQLite 的 `case_embeddings` 表。检索按验收版本、档位、工具版本和几何缺陷筛选，再批量读取向量并用 `semantic_weight` 混合余弦分数。兼容案例缺少当前版向量时会补算。模型目录相对于配置文件，权重只从本地读取。使用 `[rag].python_executable` 时，该解释器也需要安装 Sentence Transformers。缺少依赖或模型加载失败时会退回几何检索，原因写入运行日志的 `rag` 字段。
 
 ```powershell
 uv pip install -r requirements.txt --torch-backend cpu
@@ -53,13 +55,19 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 对于绕向一致、边界环唯一的重叠水平底面，Planner 可依据 `planar_base_caps` 提议 `retriangulate_planar_base`。该算子保留边界边、顶点坐标及面片总数，候选仍按原验收标准检查。规划时以工具运行前后的几何计数为准。Planner 遇到无效 JSON、模型连接失败或临时 HTTP 错误时，在调用预算内重试一次，并记录异常和重试决定。
 
+对于底面以上的重叠水平补片，ReAct Planner 会收到 `horizontal_overlap_patches` 中的面索引、高度和面片数量，可自行生成带 `retriangulate_horizontal_patch` 的工具配方。该算子有同样的几何保留约束，需要通过独立试跑才能进入候选工具列表。若当前快照已有匹配证据且 Planner 返回空计划，在预算允许时会收到一次重新评估提示。省钱模式仍只自动修复底面。
+
+当现有平面工具没有匹配、当前快照仍有自交时，Planner 可依据 `surface_program_patches` 生成 `extension.program`。程序由 4–10 条有类型的几何指令组成，可以选择受影响的共面补片、提取定向边界、重新三角化、合并互不重叠的补片修改，再写回相应面。补片可处于水平、竖直或倾斜平面。程序只处理匹配条件的快照，沿用扩展的隔离试跑、缺陷计数门槛和 Executor 授权。成功程序随案例入库，后续快照上需重新验证。
+
+程序试跑会区分未选到补片、无法提取边界、重剖分未通过局部验证及多分支编辑冲突。Planner 可根据具体失败原因修改程序并在同一快照上重试，重试共用模型与扩展提议预算。
+
 ### 批量节省调用与费用统计
 
-有大量同类建筑时，可加 `--economy`，也可在批跑配置中设置 `[repair_policy] economy = true`。该模式先试几何证据明确的绕向修正，以及单壳重叠底面的重剖分。候选通过原验收后可直接输出。若可验证的步骤未达到目标，则继续走配置中的 Planner、Executor 和历史案例检索。省钱模式的模型分支用实测缺陷差值反馈，省去专门复述验收结果的模型调用。已有工具预算和验收档位继续生效。
+有大量同类建筑时，可加 `--economy`，也可在批跑配置中设置 `[repair_policy] economy = true`。该模式先试几何证据明确的绕向修正，以及单壳重叠底面的重剖分。候选通过原验收后可直接输出。若未达到目标，唯一的后续修复路线是 ReAct。Planner 会收到本地尝试记录和几何检测结果，历史案例作为提示，Executor 继续审阅工具调用。仅配置 `[repair_agent]` 时，Executor 复用 Planner 的模型连接。没有配置 Planner 或已用完修复工具预算时，保留最佳快照并返回 `needs_review`，原因记录在 `economy_fallback`。省钱模式的模型分支用实测缺陷差值反馈，省去专门复述验收结果的模型调用。
 
-双模型 Planner 采用 LangGraph 的 ReAct 循环。先发送精简诊断；需要明细时可调用只读 `inspect_regions`，取回当前快照至多四个局部区域，再规划。每次快照规划最多两次观察，并计入同一 Planner 模型调用预算。真正的修复动作仍由 Executor 审阅，执行后由几何验收器检查。
+双模型 Planner 采用 LangGraph 的 ReAct 循环。先发送精简诊断。需要明细时，LangGraph `ToolNode` 执行只读 `inspect_regions`，一次取回当前快照至多四个局部区域，再由 Planner 规划。每次快照规划最多两次观察，并计入同一 Planner 模型调用预算。修复动作由 Executor 审阅，执行后由几何验收器检查。
 
-运行 JSON 的 `model_usage` 和 SQLite 的 `run_model_usage` 表记录按角色、模型及单次请求统计的输入、缓存命中、输出和推理 token。按实际套餐填写 `[repair_agent.pricing]` 和 `[execution_agent.pricing]`，单位为每百万 token 的美元价格。`cost_usd` 是按配置估算的总额。定价或服务端用量缺失时，该字段为 `null`，`known_cost_usd` 保留有依据的部分。历史日志无法补出当时未记录的 token。对同一批跑库汇总可用 `python -m storage.cost_report --store <批跑目录>`。
+运行 JSON 的 `model_usage` 和 SQLite 的 `run_model_usage` 表记录按角色、模型及单次请求统计的输入、缓存命中、输出和推理 token。按实际套餐填写 `[repair_agent.pricing]` 和 `[execution_agent.pricing]`，单位为每百万 token 的美元价格。`cost_usd` 是按配置估算的总额。定价或服务端用量缺失时，该字段为 `null`，`known_cost_usd` 保留有依据的部分。历史日志无法补出当时未记录的 token。使用 `python -m storage.cost_report` 逐行汇总默认库，或用 `--store <批跑目录>` 汇总指定库。
 
 规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
 

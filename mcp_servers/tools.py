@@ -1,13 +1,15 @@
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import defaultdict
 from importlib.metadata import version
 
 import numpy as np
+from trimesh import Trimesh, repair
 
 from geometry.localize import boundary_regions, is_small_hole
 from geometry.mesh import Mesh, degenerate_mask, edges
 from geometry.seams import find_seam_splits, surface_incidence
+from geometry.topology import face_components
 
 
 def cleanup(mesh: Mesh) -> Mesh:
@@ -17,37 +19,18 @@ def cleanup(mesh: Mesh) -> Mesh:
     points = mesh.points[first[order]]
     faces = inverse_order[remap][mesh.faces]
     faces = faces[~degenerate_mask(Mesh(points, faces).normalized(), faces)]
-    _, keep = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
-    faces = faces[np.sort(keep)]
-    used, indices = np.unique(faces, return_inverse=True)
-    return Mesh(points[used], indices.reshape(-1, 3))
+    surface = Trimesh(vertices=points, faces=faces, process=False)
+    surface.update_faces(surface.unique_faces())
+    surface.remove_unreferenced_vertices()
+    return Mesh(np.asarray(surface.vertices), np.asarray(surface.faces))
 
 
 def orient(mesh: Mesh) -> Mesh:
-    adjacent = [[] for _ in mesh.faces]
-    for items in edges(mesh.faces).values():
-        if len(items) == 2:
-            (a, left), (b, right) = items
-            adjacent[a].append((b, left == right))
-            adjacent[b].append((a, left == right))
-    flips = {}
-    for start in range(len(mesh.faces)):
-        if start in flips:
-            continue
-        flips[start] = False
-        queue = deque([start])
-        while queue:
-            face = queue.popleft()
-            for neighbor, opposite in adjacent[face]:
-                desired = flips[face] ^ opposite
-                if neighbor not in flips:
-                    flips[neighbor] = desired
-                    queue.append(neighbor)
-                elif flips[neighbor] != desired:
-                    raise ValueError("Surface has contradictory orientation constraints")
-    faces = mesh.faces.copy()
-    mask = np.array([flips[index] for index in range(len(faces))], dtype=bool)
-    faces[mask] = faces[mask, ::-1]
+    surface = Trimesh(vertices=mesh.points, faces=mesh.faces.copy(), process=False)
+    repair.fix_winding(surface)
+    faces = np.asarray(surface.faces)
+    if any(len(items) == 2 and items[0][1] == items[1][1] for items in edges(faces).values()):
+        raise ValueError("Surface has contradictory orientation constraints")
     return Mesh(mesh.points, faces)
 
 
@@ -91,26 +74,15 @@ def fill_small_holes(mesh: Mesh) -> Mesh:
     incidence = edges(mesh.faces[valid])
     eligible = {vertices for vertices, _, evidence in boundary_regions(incidence, mesh.points)
                 if is_small_hole(evidence)}
-    outgoing, incoming = defaultdict(list), defaultdict(list)
-    for (a, b), items in incidence.items():
-        if len(items) == 1:
-            start, end = (b, a) if items[0][1] else (a, b)
-            outgoing[start].append(end)
-            incoming[end].append(start)
-    patches, visited = [], set()
-    for start in outgoing:
-        loop, vertex = [], start
-        while vertex not in visited and len(outgoing.get(vertex, ())) == len(incoming.get(vertex, ())) == 1:
-            visited.add(vertex)
-            loop.append(vertex)
-            vertex = outgoing[vertex][0]
-        if vertex == start and frozenset(loop) in eligible:
-            patches.append(loop[:3])
-            if len(loop) == 4:
-                patches.append([loop[0], loop[2], loop[3]])
-    if not patches:
+    if not eligible:
         return mesh
-    return Mesh(mesh.points, np.vstack((mesh.faces, patches)))
+    surface = Trimesh(vertices=mesh.points, faces=mesh.faces[valid].copy(), process=False)
+    original_count = len(surface.faces)
+    repair.fill_holes(surface)
+    owner = {vertex: ring for ring in eligible for vertex in ring}
+    patches = [face for face in surface.faces[original_count:]
+               if (ring := owner.get(int(face[0]))) and all(int(v) in ring for v in face)]
+    return Mesh(mesh.points, np.vstack((mesh.faces, patches))) if patches else mesh
 
 
 def remove_flaps(mesh: Mesh) -> Mesh:
@@ -144,25 +116,11 @@ def manifold_merge(mesh: Mesh) -> Mesh:
 def manifold_union_components(mesh: Mesh) -> Mesh:
     import manifold3d as m
 
-    neighbors = [[] for _ in mesh.faces]
-    for items in edges(mesh.faces).values():
-        if len(items) != 2 or items[0][1] == items[1][1]:
-            raise ValueError("Union requires closed, consistently oriented components")
-        a, b = items[0][0], items[1][0]
-        neighbors[a].append(b)
-        neighbors[b].append(a)
-    remaining = set(range(len(mesh.faces)))
+    incidence = edges(mesh.faces)
+    if any(len(items) != 2 or items[0][1] == items[1][1] for items in incidence.values()):
+        raise ValueError("Union requires closed, consistently oriented components")
     solids = []
-    for start in range(len(mesh.faces)):
-        if start not in remaining:
-            continue
-        remaining.remove(start)
-        component = [start]
-        for face in component:
-            for neighbor in neighbors[face]:
-                if neighbor in remaining:
-                    remaining.remove(neighbor)
-                    component.append(neighbor)
+    for component in face_components(incidence, range(len(mesh.faces))):
         faces = mesh.faces[component]
         used, remap = np.unique(faces, return_inverse=True)
         points = mesh.points[used]
@@ -185,10 +143,10 @@ def manifold_union_components(mesh: Mesh) -> Mesh:
 
 
 TOOLS = {
-    "cleanup": (cleanup, "numpy"),
-    "orient": (orient, "numpy"),
+    "cleanup": (cleanup, "trimesh"),
+    "orient": (orient, "trimesh"),
     "remove_flaps": (remove_flaps, "numpy"),
-    "fill_small_holes": (fill_small_holes, "numpy"),
+    "fill_small_holes": (fill_small_holes, "trimesh"),
     "align_t_junction_seams": (align_t_junction_seams, "numpy"),
     "manifold_merge": (manifold_merge, "manifold3d"),
     "manifold_union_components": (manifold_union_components, "manifold3d"),

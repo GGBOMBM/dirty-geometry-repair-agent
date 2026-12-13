@@ -8,6 +8,7 @@ from mcp.server.fastmcp import FastMCP
 
 from storage.snapshots import Snapshots
 from .extensions import Recipe
+from .surface_program import SurfaceProgramRejected
 
 
 def main():
@@ -25,7 +26,11 @@ def main():
         if artifact != args.input_artifact:
             raise ValueError("Extension is scoped to the approved input snapshot")
         mesh = snapshots.load(artifact)
-        return {"artifact": snapshots.save(recipe.apply(mesh)), "version": recipe.version}
+        try:
+            output = recipe.apply(mesh)
+        except SurfaceProgramRejected as exc:
+            return {'artifact': artifact, 'version': recipe.version, 'failure': exc.code}
+        return {"artifact": snapshots.save(output), "version": recipe.version}
 
     server.run()
 

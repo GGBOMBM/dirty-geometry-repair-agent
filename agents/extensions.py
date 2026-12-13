@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from geometry.mesh import Diagnostics
 from mcp_servers.extensions import Recipe
+from mcp_servers.surface_program import SurfaceProgram
 
 
 MAX_PROPOSALS = 3
@@ -13,7 +14,7 @@ DEFECTS = ("open_edges", "reversed_edges", "nonmanifold_edges", "self_intersecti
 
 @dataclass(frozen=True)
 class StagedExtension:
-    recipe: Recipe
+    recipe: Recipe | SurfaceProgram
     output: str
     probe_ms: int
     after: Diagnostics

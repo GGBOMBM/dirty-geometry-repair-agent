@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 import math
 
+from langchain_core.callbacks import BaseCallbackHandler
+
 
 @dataclass(frozen=True)
 class Pricing:
@@ -27,6 +29,27 @@ class Pricing:
 
 
 ACTIVE_USAGE = ContextVar('mesh_repair_usage', default=None)
+
+
+class RequestUsage(BaseCallbackHandler):
+    """Attach one provider request to the graph's run-local ledger."""
+
+    def __init__(self, ledger, role, config):
+        self.ledger = ledger
+        self.role = role
+        self.config = config
+        self.recorded = False
+
+    def capture(self, message=None):
+        self.ledger.record(self.role, self.config, message)
+        self.recorded = True
+
+    def on_llm_end(self, response, **kwargs):
+        generation = next((item for batch in response.generations for item in batch), None)
+        self.capture(getattr(generation, 'message', None))
+
+    def on_llm_error(self, error, **kwargs):
+        self.capture()
 
 
 def token_count(value):

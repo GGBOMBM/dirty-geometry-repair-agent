@@ -11,6 +11,7 @@ import unittest
 
 import meshio
 
+from storage.cost_report import summarize_cost
 from test_mesh_repair import FACES, POINTS
 
 
@@ -69,6 +70,7 @@ class PlannerTests(unittest.TestCase):
                     run = subprocess.run(
                         [sys.executable, "-m", "mesh_repair", str(source), "--config", str(config),
                          "--out", str(base / "output.ply"), "--store", str(base / "audit"),
+                         "--log-dir", str(base / "logs"),
                          "--native-dir", str(base / "no-native")],
                         capture_output=True, text=True, timeout=60,
                     )
@@ -84,6 +86,11 @@ class PlannerTests(unittest.TestCase):
                     self.assertEqual((usage['by_role']['planner']['calls'], usage['by_role']['executor']['calls']), (2, 3))
                     self.assertIsNone(usage['cost_usd'])
                     self.assertAlmostEqual(usage['known_cost_usd'], .00072)
+                    with closing(sqlite3.connect(summary['journal'])) as db:
+                        costs = summarize_cost(db)
+                    self.assertEqual((costs['runs_with_accounting'], costs['total_tokens']), (1, 600))
+                    self.assertIsNone(costs['cost_usd'])
+                    self.assertAlmostEqual(float(costs['known_cost_usd']), .00072)
                     self.assertEqual([call["model"] for call in requests],
                                      ["planner-model", "executor-model", "executor-model",
                                       "planner-model", "executor-model"])
@@ -94,7 +101,7 @@ class PlannerTests(unittest.TestCase):
                     log = json.loads(Path(summary["run_log"]).read_text(encoding="utf-8"))
                     self.assertEqual([event["stage"] for event in log["agent_events"]],
                                      ["case_hints", "planner", "executor_dispatch", "executor_feedback",
-                                      "planner", "executor_dispatch", "executor_feedback"])
+                                      "planner", "executor_dispatch", "executor_feedback", "case_admission"])
             finally:
                 server.shutdown()
                 thread.join()
@@ -138,7 +145,8 @@ class PlannerTests(unittest.TestCase):
                         run = subprocess.run(
                             [sys.executable, "-m", "mesh_repair", str(input_mesh),
                              "--out", str(base / f"{mode}.ply"), "--config", str(config),
-                             "--store", str(store)], capture_output=True, text=True, timeout=60,
+                             "--store", str(store), "--log-dir", str(base / "logs")],
+                            capture_output=True, text=True, timeout=60,
                         )
                         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                         result = json.loads(run.stdout)

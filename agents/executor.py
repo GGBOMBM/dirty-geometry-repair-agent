@@ -1,6 +1,7 @@
 """Execution agent for isolated MCP repair tools."""
 
 import asyncio
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import sys
@@ -10,6 +11,7 @@ from mcp.client.stdio import stdio_client
 
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
 from mcp_servers.extensions import Recipe
+from mcp_servers.surface_program import SurfaceProgram
 from storage.snapshots import Snapshots
 from .planner import ChatModel, PlannerError, TOOL_DESCRIPTIONS
 
@@ -61,36 +63,36 @@ class ExecutionAgent:
         self.native_timeout = max(.1, timeout - 2)
         self.native_dir = native_dir.resolve()
         self.native_wsl = native_wsl
+        self.worker_log: Path | None = None
 
     async def execute(self, action: str, artifact: str) -> dict:
-        parameters = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "mcp_servers.worker", str(self.snapshots.root.resolve()),
-                  "--native-dir", str(self.native_dir), "--native-timeout", str(self.native_timeout),
-                  *(["--native-wsl", self.native_wsl] if self.native_wsl else [])],
-            cwd=Path(__file__).resolve().parents[1],
+        return await self._call_tool(
+            'mcp_servers.worker', action, artifact,
+            ['--native-dir', str(self.native_dir), '--native-timeout', str(self.native_timeout),
+             *(['--native-wsl', self.native_wsl] if self.native_wsl else [])],
         )
-        async with asyncio.timeout(self.timeout):
-            async with stdio_client(parameters) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    response = await session.call_tool(action, {"artifact": artifact})
-        if response.isError or not response.structuredContent:
-            raise RuntimeError(str(response.content))
-        return response.structuredContent
 
-    async def probe_extension(self, recipe: Recipe, artifact: str) -> dict:
+    async def probe_extension(self, recipe: Recipe | SurfaceProgram, artifact: str) -> dict:
+        return await self._call_tool('mcp_servers.extension_worker', recipe.name, artifact,
+                                     [artifact, json.dumps(recipe.payload())],
+                                     error='Extension MCP worker did not return a mesh snapshot')
+
+    async def _call_tool(self, module: str, action: str, artifact: str, options: list[str],
+                         *, error: str | None = None) -> dict:
         parameters = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "mcp_servers.extension_worker", str(self.snapshots.root.resolve()),
-                  artifact, json.dumps(recipe.payload())],
+            args=['-m', module, str(self.snapshots.root.resolve()), *options],
             cwd=Path(__file__).resolve().parents[1],
         )
-        async with asyncio.timeout(self.timeout):
-            async with stdio_client(parameters) as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    response = await session.call_tool(recipe.name, {"artifact": artifact})
+        log = self.worker_log
+        if log is not None:
+            log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open('a', encoding='utf-8') if log is not None else nullcontext(sys.stderr) as stderr:
+            async with asyncio.timeout(self.timeout):
+                async with stdio_client(parameters, errlog=stderr) as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        response = await session.call_tool(action, {"artifact": artifact})
         if response.isError or not response.structuredContent:
-            raise RuntimeError("Extension MCP worker did not return a mesh snapshot")
+            raise RuntimeError(error or str(response.content))
         return response.structuredContent

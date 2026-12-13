@@ -1,5 +1,7 @@
 /sources
 /config.local.toml
+/data/cache/dem/
 __pycache__/
+/native/blender_bvh/build/
 /.venv/
 /.mesh-repair/

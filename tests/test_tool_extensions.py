@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import closing
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -12,7 +13,7 @@ from agents.executor import ChatExecutor, ExecutionAgent
 from agents.planner import ChatPlanner, PlannerConfig, PlannerError
 from agents.workflow import RepairRun
 from geometry.mesh import Mesh, inspect
-from geometry.planar_caps import planar_cap_replacements
+from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
 from mcp_servers.extensions import Recipe, boundary_matches
 from storage.journal import Journal
 from storage.snapshots import Snapshots
@@ -35,6 +36,91 @@ def overlapping_base() -> Mesh:
 
 
 class ToolExtensionTests(unittest.TestCase):
+    def test_planner_synthesizes_an_oblique_patch_program(self):
+        original = overlapping_base()
+        points = original.points.copy()
+        points[:, 2] += 0.5 * points[:, 0]
+        mesh = Mesh(points, original.faces)
+        self.assertGreater(inspect(mesh).self_intersections, 0)
+        self.assertEqual(list(planar_cap_replacements(mesh)), [])
+        self.assertEqual(list(horizontal_patch_replacements(mesh)), [])
+        proposal = {'program': [
+            {'id': 'patches', 'op': 'select_coplanar', 'direction': 'oblique', 'max_patches': 2},
+            {'id': 'rims', 'op': 'extract_rims', 'source': 'patches'},
+            {'id': 'patch', 'op': 'triangulate', 'source': 'rims'},
+            {'id': 'result', 'op': 'replace_faces', 'source': 'patch'},
+        ]}
+        recipe = Recipe.parse(proposal)
+        config = PlannerConfig('http://localhost:1/v1', 'test-model', 'test-key', max_calls=3)
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+        first_program = {'program': [{**proposal['program'][0], 'direction': 'horizontal'}, *proposal['program'][1:]]}
+
+        def plan(_prompt, context):
+            self.assertIn('select_coplanar', context['program_operators'])
+            self.assertEqual(context['extension_evidence']['surface_program_patches'][0]['orientation'], 'oblique')
+            feedback = context['feedback']
+            if feedback:
+                self.assertEqual(feedback[-1]['failure_code'], 'no_selected_patches')
+            return {'actions': [], 'reason': 'Compose a patch-selection and retriangulation program',
+                    'diagnosis': 'An oblique patch overlaps itself', 'extension': proposal if feedback else first_program}
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(':memory:')) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / 'snapshots')
+            run = RepairRun(Journal(db), snapshots, 2, 3, 30, None, native_dir=base / 'no-native',
+                            model_planner=planner, model_executor=executor, economy=True)
+            with patch.object(planner, 'complete', side_effect=plan), patch.object(
+                executor, 'complete', return_value={'action': recipe.name, 'reason': 'Verified program'}
+            ):
+                winner, root = asyncio.run(run.search(snapshots.save(mesh), 'oblique overlap'))
+            self.assertEqual(winner.tier, 2)
+            self.assertEqual(winner.trace[-1]['extension'], recipe.payload())
+            self.assertEqual(run.extension_proposals, 2)
+            exported = snapshots.load(winner.artifact)
+            np.testing.assert_array_equal(exported.points, mesh.points)
+            np.testing.assert_array_equal(exported.faces[4:], mesh.faces[4:])
+            run.finish('accepted', winner, root)
+            log = json.loads(db.execute('SELECT trace FROM cases').fetchone()[0])
+            self.assertEqual(Recipe.parse(log[-1]['extension']).version, recipe.version)
+
+    def test_planner_reconsiders_verified_upper_patch_and_creates_tool(self):
+        base_mesh = overlapping_base()
+        points = base_mesh.points.copy()
+        points[:, 2] = 1 - points[:, 2]
+        mesh = Mesh(points, base_mesh.faces[:, ::-1].copy())
+        self.assertGreater(inspect(mesh).self_intersections, 0)
+        self.assertEqual(list(planar_cap_replacements(mesh)), [])
+        self.assertEqual([ids for ids, _ in horizontal_patch_replacements(mesh)], [[0, 1, 2, 3]])
+        proposal = {'steps': [{'op': 'retriangulate_horizontal_patch'}]}
+        recipe = Recipe.parse(proposal)
+        config = PlannerConfig('http://localhost:1/v1', 'test-model', 'test-key', max_calls=2)
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+        contexts = []
+
+        def plan(_prompt, context):
+            contexts.append(context)
+            expected = mesh.normalized()[mesh.faces[0, 0], 2]
+            self.assertAlmostEqual(context['extension_evidence']['horizontal_overlap_patches'][0]['normalized_height'], expected)
+            reply = {'actions': [], 'reason': 'Assess the remaining defect', 'diagnosis': 'Overlapping roof'}
+            if len(contexts) == 2:
+                self.assertEqual(context['feedback'][-1]['status'], 'untried_supported_extension')
+                reply['extension'] = proposal
+            return reply
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(':memory:')) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / 'snapshots')
+            run = RepairRun(Journal(db), snapshots, 2, 3, 30, None, native_dir=base / 'no-native',
+                            model_planner=planner, model_executor=executor, economy=True)
+            with patch.object(planner, 'complete', side_effect=plan), patch.object(
+                executor, 'complete', return_value={'action': recipe.name, 'reason': 'Verified patch'}
+            ):
+                winner, _ = asyncio.run(run.search(snapshots.save(mesh), 'overlapping roof'))
+            self.assertEqual(winner.tier, 2)
+            self.assertEqual(winner.trace[-1]['extension'], proposal)
+            self.assertEqual(run.extension_proposals, 1)
+            np.testing.assert_array_equal(snapshots.load(winner.artifact).points, mesh.points)
+
     def test_planar_cap_is_local_and_a_malformed_plan_can_retry(self):
         mesh = overlapping_base()
         self.assertGreater(inspect(mesh).self_intersections, 0)
@@ -90,6 +176,70 @@ class ToolExtensionTests(unittest.TestCase):
             self.assertEqual(winner.tier, 2)
             self.assertEqual((run.model_calls, run.executor_model_calls), (0, 0))
             self.assertEqual(run.usage.report()['cost_usd'], 0)
+
+    def test_economy_miss_uses_react_with_a_shared_model_config(self):
+        config = PlannerConfig('http://localhost:1/v1', 'test-model', 'test-key')
+        planner = ChatPlanner(config)
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(':memory:')) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / 'snapshots')
+            run = RepairRun(Journal(db), snapshots, 2, 3, 30, None, native_dir=base / 'no-native',
+                            model_planner=planner, economy=True)
+
+            def plan(_prompt, context):
+                self.assertEqual(context['economy_result']['route'], 'react')
+                self.assertEqual(context['economy_result']['after']['open_edges'], 3)
+                if not context.get('observations'):
+                    return {'inspect': {'kind': 'boundary'}}
+                self.assertEqual(context['observations'][0]['regions'][0]['kind'], 'boundary')
+                return {'diagnosis': 'Open triangular boundary', 'actions': ['fill_small_holes'],
+                        'reason': 'The inspection confirms a fillable loop'}
+
+            with patch.object(planner, 'complete', side_effect=plan), patch.object(
+                run.model_executor, 'complete', return_value={'action': 'fill_small_holes', 'reason': 'Verified loop'}
+            ), patch.object(planner, 'rank', side_effect=AssertionError('Legacy planner called')):
+                original = snapshots.save(Mesh(POINTS, FACES[:-1]))
+                winner, _ = asyncio.run(run.search(original, 'open tetrahedron'))
+            self.assertIs(run.model_executor.config, config)
+            self.assertEqual(winner.tier, 2)
+            self.assertEqual((run.model_calls, run.executor_model_calls), (2, 1))
+            self.assertEqual([stage for stage, in db.execute('SELECT stage FROM agent_events ORDER BY id')],
+                             ['economy', 'economy_fallback', 'case_hints', 'planner_observation',
+                              'planner', 'executor_dispatch', 'executor_feedback'])
+
+    def test_economy_miss_without_planner_preserves_the_input(self):
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(':memory:')) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / 'snapshots')
+            journal = Journal(db)
+            run = RepairRun(journal, snapshots, 2, 3, 30, None, native_dir=base / 'no-native', economy=True)
+            with patch.object(journal, 'retrieve', side_effect=AssertionError('Case replay called')):
+                original = snapshots.save(Mesh(POINTS, FACES[:-1]))
+                winner, best = asyncio.run(run.search(original, 'open tetrahedron'))
+            self.assertIsNone(winner)
+            self.assertEqual(best.artifact, original)
+            self.assertEqual(run.economy_fallback['route'], 'planner_unconfigured')
+            self.assertFalse(run.attempts)
+
+    def test_economy_spent_tool_budget_preserves_partial_repair(self):
+        config = PlannerConfig('http://localhost:1/v1', 'test-model', 'test-key')
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+        base_mesh = overlapping_base()
+        faces = base_mesh.faces.copy()
+        faces[4] = faces[4, ::-1]
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(':memory:')) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / 'snapshots')
+            run = RepairRun(Journal(db), snapshots, 2, 1, 30, None, native_dir=base / 'no-native',
+                            model_planner=planner, model_executor=executor, economy=True)
+            original = snapshots.save(Mesh(base_mesh.points, faces))
+            with patch.object(planner, 'complete', side_effect=AssertionError('Planner called')):
+                winner, best = asyncio.run(run.search(original, 'cap and winding conflicts'))
+            self.assertIsNone(winner)
+            self.assertNotEqual(best.artifact, original)
+            self.assertEqual(best.diagnostics.reversed_edges, 0)
+            self.assertEqual(run.economy_fallback['route'], 'tool_budget_exhausted')
+            self.assertEqual(run.economy_fallback['steps'][0]['action'], 'orient')
 
     def test_recipe_rejects_builtin_alias_and_untrusted_parameters(self):
         proposals = (

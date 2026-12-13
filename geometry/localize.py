@@ -6,6 +6,7 @@ import numpy as np
 
 from .mesh import Mesh, degenerate_mask
 from .seams import find_seam_splits, surface_incidence
+from .topology import components, face_components
 
 
 def _region(points, mesh, kind, face_ids, **evidence):
@@ -28,15 +29,8 @@ def boundary_regions(incidence, points):
             graph[a].add(b)
             graph[b].add(a)
             coincident[tuple(sorted((vertex_keys[a], vertex_keys[b])))] += 1
-    unseen = set(graph)
-    while unseen:
-        start = min(unseen)
-        unseen.remove(start)
-        vertices = [start]
-        for vertex in vertices:
-            for neighbor in sorted(graph[vertex] & unseen):
-                unseen.remove(neighbor)
-                vertices.append(neighbor)
+    links = ((a, b) for a, adjacent in graph.items() for b in adjacent if a < b)
+    for vertices in components(sorted(graph), links):
         border = [(a, b) for a in vertices for b in graph[a] if a < b]
         neighbors = [incidence[edge][0] for edge in border]
         outgoing = defaultdict(int)
@@ -65,30 +59,6 @@ def is_cgal_hole(evidence: dict) -> bool:
             and evidence["coincident_boundary_edges"] == 0)
 
 
-def _face_components(incidence):
-    neighbors = defaultdict(list)
-    for adjacent in incidence.values():
-        seed = adjacent[0][0]
-        neighbors[seed]
-        for face, _ in adjacent[1:]:
-            neighbors[seed].append(face)
-            neighbors[face].append(seed)
-    membership = {}
-    count = 0
-    for start in neighbors:
-        if start in membership:
-            continue
-        stack = [start]
-        membership[start] = count
-        for face in stack:
-            for neighbor in neighbors[face]:
-                if neighbor not in membership:
-                    membership[neighbor] = count
-                    stack.append(neighbor)
-        count += 1
-    return membership, count
-
-
 def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
     if not len(mesh.faces):
         return {"regions": [], "total_regions": 0, "fillable_boundary_count": 0,
@@ -99,7 +69,8 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
     points = mesh.normalized()
     degenerate = degenerate_mask(points, mesh.faces)
     incidence = surface_incidence(mesh.faces, points, degenerate=degenerate)
-    component, component_count = _face_components(incidence)
+    groups = face_components(incidence)
+    component = {face: index for index, group in enumerate(groups) for face in group}
     cross = 0
     seams = find_seam_splits(points, incidence)
     seam_starts = defaultdict(int)
@@ -152,6 +123,6 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
         "boundary_count": boundary_count, "cgal_fillable_boundary_count": cgal_fillable,
         "seam_split_count": len(seams),
         "sampled_intersections": len(intersection_pairs), "total_intersections": total_intersections,
-        "face_components": component_count, "cross_component_pairs": cross,
+        "face_components": len(groups), "cross_component_pairs": cross,
         "same_component_pairs": len(intersection_pairs) - cross,
     }

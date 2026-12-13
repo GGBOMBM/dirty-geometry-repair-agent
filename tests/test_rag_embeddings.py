@@ -8,7 +8,7 @@ import numpy as np
 
 from geometry.mesh import Diagnostics
 from storage.embedding import DIMENSION, RagConfig
-from storage.journal import Journal, VALIDATOR, fingerprint
+from storage.journal import CaseCandidate, Journal, VALIDATOR, fingerprint
 
 
 class FakeSemantic:
@@ -27,6 +27,36 @@ class FakeSemantic:
 
 
 class SemanticRagTests(unittest.TestCase):
+    def test_case_admission_skips_similar_runs_but_preserves_new_solutions(self):
+        d = Diagnostics(40, 60, 0, 0, 6, 0, 0, 0)
+        similar = Diagnostics(42, 62, 0, 0, 6, 0, 0, 0)
+        a = {'findings': [{'cause': 'missing_faces', 'confidence': 'hypothesis'}]}
+        b = {'findings': [{'cause': 'boundary_edge_segmentation_mismatch', 'confidence': 'supported'}]}
+        trace = [{'name': 'fill_small_holes', 'version': '1'}]
+        other_trace = [{'name': 'cgal_fill_holes', 'version': '1'}]
+        semantic = FakeSemantic()
+        with closing(sqlite3.connect(':memory:')) as db:
+            journal = Journal(db)
+            records = (
+                ('first', d, 2, trace, a), ('duplicate', similar, 2, trace, a),
+                ('different_cause', d, 2, trace, b), ('different_route', d, 2, other_trace, a),
+                ('higher_tier', d, 3, trace, a),
+            )
+            for key, diagnosis, tier, tools, analysis in records:
+                db.execute('INSERT INTO runs VALUES (?,?,?, ?,NULL,NULL,NULL)', (key, key, tier, 'running'))
+                db.commit()
+                status = journal.finish_run(key, 'accepted', None, CaseCandidate(diagnosis, tier, tools, analysis))
+                if key == 'duplicate':
+                    self.assertEqual(status['status'], 'similar_case_skipped')
+                    self.assertEqual(status['representative_run_id'], 'first')
+                else:
+                    self.assertEqual(status['status'], 'new_case_saved')
+            journal.save_embedding('duplicate', semantic, 'must not be indexed', np.zeros(DIMENSION))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM case_embeddings').fetchone()[0], 0)
+            self.assertEqual(semantic.indexed, 0)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM cases').fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM runs WHERE status='accepted'").fetchone()[0], 5)
+
     def test_backfills_and_ranks_compatible_cases(self):
         d = Diagnostics(40, 60, 0, 0, 6, 0, 0, 0)
         seam = {"findings": [{"cause": "boundary_edge_segmentation_mismatch", "confidence": "supported"}]}

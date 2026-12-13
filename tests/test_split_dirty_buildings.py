@@ -6,6 +6,17 @@ from split_dirty_buildings import face_groups, read_obj, split_source, terrain_s
 
 
 class SplitBuildingsTests(unittest.TestCase):
+    def test_uv_seam_does_not_split_original_vertex_connectivity(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'uv-seam.obj'
+            source.write_text('v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n'
+                              'vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nvt 0.5 0.5\n'
+                              'f 1/1 2/2 3/3\nf 1/5 3/3 4/4\n', encoding='ascii')
+            mesh = read_obj(source)
+            self.assertEqual(face_groups(mesh), [[0, 1]])
+            self.assertEqual(len(mesh.vertices), 4)
+            self.assertEqual((mesh.faces[0][0], mesh.faces[1][0]), ((0, 0), (0, 4)))
+
     def test_connected_components_use_original_vertex_indices_and_keep_polygons(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

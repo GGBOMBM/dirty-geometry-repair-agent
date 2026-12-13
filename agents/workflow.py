@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import heapq
-import json
+from itertools import islice
 from pathlib import Path
 import re
 from time import perf_counter
@@ -16,19 +16,22 @@ from langgraph.graph import END, START, StateGraph
 
 from geometry.localize import localize
 from geometry.mesh import Diagnostics, inspect
-from geometry.planar_caps import planar_cap_replacements
+from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
+from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
 from mcp_servers.extensions import MAX_TOLERANCE, OPERATORS, Recipe, boundary_matches
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, discover_native
 from storage.embedding import BgeM3, diagnosis_text
 from mcp_servers.tools import tool_versions
-from storage.journal import VALIDATOR, Journal, fingerprint
+from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS
+from storage.journal import CaseCandidate, VALIDATOR, Journal
 from storage.snapshots import Snapshots
 
 from .diagnosis import analyze_causes
 from .executor import ChatExecutor, ExecutionAgent
 from .extensions import DEFECTS, MAX_PROPOSALS, StagedExtension, check_improvement, compatible_extension
 from .planner import ChatPlanner, InspectRegions, PlannerError
+from .observations import inspect_snapshot
 from .usage import ACTIVE_USAGE, ModelUsage
 
 
@@ -61,6 +64,7 @@ class SearchState(TypedDict, total=False):
     result_node: Node | None
     inspection_request: InspectRegions | None
     observations: list[dict]
+    economy_route: str
 
 
 class PlanningAgent:
@@ -101,9 +105,12 @@ class RepairRun:
         self.executor = ExecutionAgent(snapshots, timeout, native_dir, native_wsl)
         self.planner = PlanningAgent()
         self.model_planner = model_planner
-        self.model_executor = model_executor
-        self.dual_agents = model_planner is not None and model_executor is not None
         self.economy = economy
+        self.executor_uses_planner = economy and model_planner is not None and model_executor is None
+        self.model_executor = ChatExecutor(model_planner.config) if self.executor_uses_planner else model_executor
+        self.dual_agents = model_planner is not None and self.model_executor is not None
+        self.economy_fallback: dict | None = None
+        self.case_admission: dict | None = None
         self.usage = ModelUsage()
         self.semantic = semantic
         self.model_calls = 0
@@ -117,6 +124,8 @@ class RepairRun:
         self.extensions: dict[tuple[str, str], StagedExtension] = {}
         self.probed_extensions: set[tuple[str, str]] = set()
         self.extension_evidence: dict[str, dict] = {}
+        self.horizontal_plan_reviews: set[str] = set()
+        self.program_plan_reviews: set[str] = set()
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.versions.update({name: tool.version for name, tool in self.native_tools.items()})
@@ -218,7 +227,8 @@ class RepairRun:
         native = []
         if d.tier < 2:
             if d.open_edges and not (d.nonmanifold_edges or d.reversed_edges or d.degenerate_faces):
-                if not seams and analysis["boundary_count"] == analysis["cgal_fillable_boundary_count"]:
+                if (not seams and analysis["boundary_count"] == analysis["cgal_fillable_boundary_count"]
+                        and analysis["fillable_boundary_count"] < analysis["boundary_count"]):
                     native.append("cgal_fill_holes")
                 native.append("occ_sew_faces")
             native.extend(("cgal_repair_soup", "geogram_repair"))
@@ -262,6 +272,10 @@ class RepairRun:
         root = state['root']
         d = root.diagnostics
         if any((d.open_edges, d.nonmanifold_edges, d.duplicate_faces, d.degenerate_faces)):
+            self.journal.agent_event(self.id, root.id, 'economy', {
+                'actions': [], 'candidate_node': root.id, 'passed': False,
+                'reason': 'input_outside_economy_preconditions',
+            })
             return {}
         current = root
         if d.reversed_edges and len(current.trace) < self.max_depth:
@@ -270,7 +284,15 @@ class RepairRun:
                 and not current.diagnostics.reversed_edges and len(self.attempts) < self.budget
                 and len(current.trace) < self.max_depth):
             local = self.localize_node(current)
-            if local['face_components'] == 1 and self.find_extension_evidence(current).get('planar_base_caps'):
+            evidence = {}
+            if local['face_components'] == 1:
+                try:
+                    evidence = await asyncio.to_thread(self.find_extension_evidence, current)
+                except Exception as exc:
+                    self.journal.agent_event(self.id, current.id, 'economy_probe_failed', {
+                        'error_type': type(exc).__name__,
+                    })
+            if evidence.get('planar_base_caps'):
                 proposal = {'steps': [{'op': 'retriangulate_planar_base'}]}
                 name = await self.stage_extension(current, proposal, automatic=True)
                 if name:
@@ -287,6 +309,24 @@ class RepairRun:
             best = min((root, current), key=self.planner.priority)
             return {'frontier': frontier, 'best': best}
         return {}
+
+    async def enter_react(self, state: SearchState) -> SearchState:
+        root, best = state['root'], state['best']
+        route = 'react'
+        if not self.dual_agents:
+            route = 'planner_unconfigured'
+        elif len(self.attempts) >= self.budget:
+            route = 'tool_budget_exhausted'
+        self.economy_fallback = {
+            'route': route, 'snapshot_node': best.id,
+            'status': 'economy_did_not_pass', 'target_tier': self.target,
+            'before': root.diagnostics.report(), 'after': best.diagnostics.report(),
+            'steps': self.journal.recent_steps(self.id),
+            'remaining_tool_calls': self.budget - len(self.attempts),
+            'executor_uses_planner': self.executor_uses_planner,
+        }
+        self.journal.agent_event(self.id, best.id, 'economy_fallback', self.economy_fallback)
+        return {'economy_route': route}
 
     async def replay_cases(self, state: SearchState) -> SearchState:
         root, best = state["root"], state["best"]
@@ -372,10 +412,10 @@ class RepairRun:
         return {name: self.extensions[(artifact, name)].description() for name in actions
                 if (artifact, name) in self.extensions}
 
-    def find_extension_evidence(self, parent: Node) -> dict:
+    def find_extension_evidence(self, parent: Node, include_horizontal: bool = False) -> dict:
+        diagnostics = parent.diagnostics
         if parent.artifact not in self.extension_evidence:
             evidence = {}
-            diagnostics = parent.diagnostics
             if diagnostics.open_edges or diagnostics.self_intersections:
                 mesh = self.snapshots.load(parent.artifact)
             if diagnostics.open_edges:
@@ -386,7 +426,21 @@ class RepairRun:
                 evidence["planar_base_caps"] = len(patches)
                 evidence["planar_base_cap_face_ids"] = [ids[:12] for ids in patches[:4]]
             self.extension_evidence[parent.artifact] = evidence
-        return self.extension_evidence[parent.artifact]
+        evidence = self.extension_evidence[parent.artifact]
+        if include_horizontal and parent.diagnostics.self_intersections and 'horizontal_overlap_patches' not in evidence:
+            mesh = self.snapshots.load(parent.artifact)
+            points = mesh.normalized()
+            patches = (horizontal_patch_replacements(mesh) if not parent.diagnostics.reversed_edges else ())
+            evidence['horizontal_overlap_patches'] = [
+                {'face_ids': ids[:16], 'face_count': len(ids), 'normalized_height': float(points[mesh.faces[ids[0], 0], 2])}
+                for ids, _ in islice(patches, 4)
+            ]
+            if (not diagnostics.open_edges and not diagnostics.reversed_edges and not diagnostics.nonmanifold_edges
+                    and not evidence.get('planar_base_caps') and not evidence['horizontal_overlap_patches']
+                    and diagnostics.faces <= 100_000):
+                evidence['surface_program_patches'] = patch_evidence(mesh, self.intersection_pairs[parent.artifact])
+        return evidence if include_horizontal else {key: value for key, value in evidence.items()
+                                                    if key not in ('horizontal_overlap_patches', 'surface_program_patches')}
 
     async def stage_extension(self, parent: Node, proposal: object, *, automatic: bool = False) -> str | None:
         details = {"snapshot_node": parent.id, "attempt": self.extension_proposals,
@@ -410,6 +464,12 @@ class RepairRun:
             result = await self.executor.probe_extension(recipe, parent.artifact)
             if result.get("version") != recipe.version:
                 raise ValueError("Unexpected extension worker version")
+            if 'failure' in result:
+                failure = result['failure']
+                if not isinstance(failure, str) or failure not in PROGRAM_FAILURES:
+                    raise ValueError('Unexpected surface program failure status')
+                details['failure_code'] = failure
+                raise ValueError(PROGRAM_FAILURES[failure])
             output = result["artifact"]
             after, _, _ = await asyncio.to_thread(self.validate, output)
             details["after"] = after.report()
@@ -453,18 +513,23 @@ class RepairRun:
                 "current_trace": [step["name"] for step in parent.trace],
                 "feedback": self.feedback[-8:], "case_hints": state.get("case_hints", []),
             }
+            if self.economy_fallback is not None:
+                context['economy_result'] = self.economy_fallback
             if observations:
                 context['observations'] = observations
             if regions and len(observations) < 2 and self.model_calls + 1 < model.config.max_calls:
                 context['inspection_available'] = sorted({region['kind'] for region in regions})
+            evidence = {}
             if self.extension_proposals < MAX_PROPOSALS:
                 try:
-                    evidence = await asyncio.to_thread(self.find_extension_evidence, parent)
+                    evidence = await asyncio.to_thread(self.find_extension_evidence, parent, True)
                 except Exception as exc:
                     evidence = {"status": "unavailable", "error": type(exc).__name__}
                 context.update(extension_operators=OPERATORS,
                                extension_proposals_left=MAX_PROPOSALS - self.extension_proposals,
                                extension_evidence=evidence)
+                if evidence.get('surface_program_patches'):
+                    context['program_operators'] = PROGRAM_OPERATORS
             descriptions = self.extension_descriptions(parent.artifact, candidates)
             if descriptions:
                 context["extension_tools"] = descriptions
@@ -489,6 +554,26 @@ class RepairRun:
             if isinstance(proposal, InspectRegions):
                 return {'inspection_request': proposal, 'pending_actions': []}
             if proposal is None:
+                if (not actions and evidence.get('surface_program_patches') and not retry_extension
+                        and parent.artifact not in self.program_plan_reviews
+                        and self.model_calls < model.config.max_calls):
+                    self.program_plan_reviews.add(parent.artifact)
+                    review = {'snapshot_node': parent.id, 'status': 'untried_surface_program',
+                              'reason': 'Compose a program from the verified patch evidence and program_operators.'}
+                    self.feedback.append(review)
+                    self.journal.agent_event(self.id, parent.id, 'planner_review', review)
+                    continue
+                if (not actions and evidence.get('horizontal_overlap_patches')
+                        and parent.artifact not in self.horizontal_plan_reviews
+                        and self.model_calls < model.config.max_calls):
+                    recipe = Recipe.parse({'steps': [{'op': 'retriangulate_horizontal_patch'}]})
+                    if (parent.artifact, recipe.name) not in self.probed_extensions:
+                        self.horizontal_plan_reviews.add(parent.artifact)
+                        self.feedback.append({'snapshot_node': parent.id, 'status': 'untried_supported_extension',
+                                              'operator': 'retriangulate_horizontal_patch',
+                                              'reason': 'Review the verified horizontal patch before ending the plan.'})
+                        self.journal.agent_event(self.id, parent.id, 'planner_review', self.feedback[-1])
+                        continue
                 break
             can_propose = self.extension_proposals < MAX_PROPOSALS
             name = await self.stage_extension(parent, proposal)
@@ -497,8 +582,7 @@ class RepairRun:
             if name is not None or actions or not can_propose:
                 break
             retry_extension = True
-        self.journal.plan(self.id, parent.id, source, actions, reason)
-        self.journal.agent_event(self.id, parent.id, "planner", {
+        self.journal.plan(self.id, parent.id, source, actions, reason, planner_event={
             "source": source, "diagnosis": diagnosis, "actions": actions, "reason": reason,
             "feedback_count": len(self.feedback),
         })
@@ -506,12 +590,7 @@ class RepairRun:
                 "plan_diagnosis": diagnosis, "plan_reason": reason, "inspection_request": None}
 
     async def observe_plan(self, state: SearchState) -> SearchState:
-        request = state['inspection_request']
-        regions = state['analysis']['regions']
-        selected = [region for region in regions if (request.kind is None or region['kind'] == request.kind)
-                    and (not request.region_ids or region['region_id'] in request.region_ids)]
-        observation = {'tool': 'inspect_regions', 'kind': request.kind, 'requested_ids': request.region_ids,
-                       'matching_regions': len(selected), 'regions': selected[:4]}
+        observation = await inspect_snapshot(state['inspection_request'], state['analysis'])
         self.journal.agent_event(self.id, state['parent'].id, 'planner_observation', observation)
         return {'observations': [*state.get('observations', []), observation], 'inspection_request': None}
 
@@ -643,18 +722,25 @@ class RepairRun:
 
     def build_graph(self):
         graph = StateGraph(SearchState)
+        if self.economy:
+            graph.add_node('try_economy', self.try_economy)
+            graph.add_node('enter_react', self.enter_react)
+            graph.add_edge(START, 'try_economy')
+            graph.add_conditional_edges('try_economy', lambda state: END if 'winner' in state else 'enter_react',
+                                        [END, 'enter_react'])
+            if not self.dual_agents:
+                graph.add_edge('enter_react', END)
+                return graph.compile()
+            graph.add_conditional_edges('enter_react',
+                                        lambda state: 'replay_cases' if state['economy_route'] == 'react' else END,
+                                        ['replay_cases', END])
+        else:
+            graph.add_edge(START, "replay_cases")
         graph.add_node("replay_cases", self.replay_cases)
         graph.add_node("select_snapshot", self.select_snapshot)
         graph.add_node("locate_defects", self.locate_defects)
         graph.add_node("analyze_defects", self.analyze_defects)
         graph.add_node("plan_snapshot", self.plan_with_feedback if self.dual_agents else self.plan_snapshot)
-        if self.economy:
-            graph.add_node('try_economy', self.try_economy)
-            graph.add_edge(START, 'try_economy')
-            graph.add_conditional_edges('try_economy', lambda state: END if 'winner' in state else 'replay_cases',
-                                        [END, 'replay_cases'])
-        else:
-            graph.add_edge(START, "replay_cases")
         graph.add_conditional_edges(
             "replay_cases", lambda state: END if "winner" in state else "select_snapshot",
             [END, "select_snapshot"],
@@ -721,16 +807,13 @@ class RepairRun:
             self.journal.save_model_usage(self.id, self.usage.report())
 
     def finish(self, status: str, winner: Node | None = None, root: Node | None = None):
-        with self.journal.db:
-            self.journal.db.execute("UPDATE runs SET status=?, winner=? WHERE id=?",
-                                    (status, winner.id if winner else None, self.id))
-            if status == "accepted" and winner.trace:
-                self.journal.db.execute("INSERT INTO cases VALUES (?,?,?,?,?)",
-                                        (self.id, winner.tier, json.dumps(fingerprint(root.diagnostics).tolist()),
-                                         json.dumps(winner.trace), VALIDATOR))
-        if status == "accepted" and winner.trace and self.semantic:
+        candidate = None
+        if status == 'accepted' and winner is not None and winner.trace:
             analysis = self.analyze_node(root, self.localize_node(root))
-            text = diagnosis_text(root.diagnostics.report(), analysis)
+            candidate = CaseCandidate(root.diagnostics, winner.tier, winner.trace, analysis)
+        self.case_admission = self.journal.finish_run(self.id, status, winner.id if winner else None, candidate)
+        if self.semantic and self.case_admission and self.case_admission['status'] == 'new_case_saved':
+            text = diagnosis_text(candidate.root.report(), candidate.analysis)
             vector = self.semantic.encode([text])
             if vector is not None:
                 self.journal.save_embedding(self.id, self.semantic, text, vector[0])

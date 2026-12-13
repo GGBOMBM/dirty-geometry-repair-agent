@@ -88,11 +88,15 @@ class WorkflowTests(unittest.TestCase):
             meshio.write(original, meshio.Mesh(points, [("triangle", faces)]))
             run = subprocess.run(
                 [sys.executable, "-m", "mesh_repair", str(original), "--out", str(output),
-                 "--store", str(base / "audit"), "--config", str(config),
+                 "--store", str(base / "audit"), "--log-dir", str(base / "logs"), "--config", str(config),
                  "--native-dir", str(base / "no-native")], capture_output=True, text=True, timeout=80,
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             report = json.loads(run.stdout)
+            self.assertEqual(Path(report['run_log']).parent, base / 'logs' / 'runs')
+            self.assertEqual(Path(report['journal']), base / 'audit' / 'repair.sqlite3')
+            self.assertEqual(Path(report['worker_log']).parent, base / 'logs' / 'workers')
+            self.assertTrue(Path(report['worker_log']).is_file())
             self.assertEqual(report["achieved_tier"], 2)
             self.assertEqual(report["tool_calls"], 1)
             np.testing.assert_array_equal(meshio.read(output).points, points)
@@ -109,7 +113,7 @@ class WorkflowTests(unittest.TestCase):
             config.touch()
             meshio.write(input_mesh, meshio.Mesh(POINTS, [("triangle", FACES[:-1])]))
             command = [sys.executable, "-m", "mesh_repair", str(input_mesh),
-                       "--store", str(base / "audit"), "--config", str(config),
+                       "--store", str(base / "audit"), "--log-dir", str(base / "logs"), "--config", str(config),
                        "--native-dir", str(base / "no-native")]
             for name in ("first", "second"):
                 output = base / f"{name}.ply"
@@ -119,8 +123,12 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(output.is_file())
                 self.assertIn('"achieved_tier": 2', run.stdout)
             self.assertNotIn('"replayed_case": null', run.stdout)
+            second = json.loads(run.stdout)
+            self.assertEqual(second['case_admission']['status'], 'similar_case_skipped')
+            self.assertEqual(second['case_admission']['representative_run_id'], second['replayed_case'])
             with closing(sqlite3.connect(base / "audit" / "repair.sqlite3")) as db:
-                self.assertEqual(db.execute("SELECT count(*) FROM cases").fetchone()[0], 2)
+                self.assertEqual(db.execute("SELECT count(*) FROM cases").fetchone()[0], 1)
+                self.assertEqual(db.execute("SELECT count(*) FROM runs WHERE status='accepted'").fetchone()[0], 2)
 
     def test_failed_child_returns_to_ancestor(self):
         with tempfile.TemporaryDirectory() as directory:
