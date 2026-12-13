@@ -22,7 +22,7 @@ uv pip install -r requirements.txt
 - `agents/` 放置 LangGraph 工作流、模型规划和 MCP 执行 Agent。
 - `geometry/` 放置网格表示、meshio 导入、几何验收和 TetGen 校验。
 - `mcp_servers/` 放置 MCP 服务和清理、补孔、Manifold 等修复工具。
-- `storage/` 放置网格快照、SQLite 运行日志和成功案例检索。
+- `storage/` 放置网格快照、SQLite 运行日志、成功案例检索和快照清理。
 - `tests/` 放置验收、回溯、MCP 和模型规划的回归测试。
 
 工程根目录的 `logs/` 统一管理日志，默认 SQLite 审计和案例库为 `logs/repair.sqlite3`，网格快照仍在 `.mesh-repair/objects/`。`--log-dir` 可更改日志目录，`--store` 可为特定批次指定独立的 SQLite 库和快照目录。从历史专用库的节点恢复时，仍用 `--store` 指定原来的目录。
@@ -31,6 +31,13 @@ uv pip install -r requirements.txt
 
 ```powershell
 .\.venv\Scripts\python -m mesh_repair --from-node 12 --out alternative.obj
+```
+
+快照按内容寻址保存在 `.mesh-repair/objects/`，一次运行的所有中间快照都会留下，批量运行会持续增长。`python -m storage.retention` 按运行窗口清理：`--keep-runs N` 保护最近 N 次运行引用到的全部快照，其余的快照（含中断运行留下的、没有节点引用的孤儿文件）成为删除候选，按所属运行由旧到新排序；`--max-bytes` 可在此基础上继续删到指定字节数，达标即停。默认只输出报告，加 `--apply` 才真正删除。审计库中的行不会改动，被清理运行的历史记录仍然可查，但不能再从这些节点恢复网格。内容寻址让多次运行共用同一份快照，只要仍有被保留的运行引用它就不会删除。审计库里没有任何运行记录时工具拒绝执行，避免把属于另一个库的快照当作孤儿全部删掉。
+
+```powershell
+.\.venv\Scripts\python -m storage.retention --store .mesh-repair --keep-runs 20 --max-bytes 5000000000
+.\.venv\Scripts\python -m storage.retention --keep-runs 20 --apply
 ```
 
 只有通过目标档并成功导出的修复轨迹才有资格入库。若同一 SQLite 案例库中已有验收档位相同或更高、修复步骤和版本相同、根因和拓扑特征相同，且几何指纹余弦相似度至少为 0.995 的案例，本次只保留审计，并在 `case_admission` 中记录代表案例。相似案例不会新增向量。检索按目标档和工具版本筛选，修复结果由当前输入重新验收。退出码 `0` 表示通过并已导出，`2` 表示搜索未达到目标，`1` 表示读写或执行错误。
