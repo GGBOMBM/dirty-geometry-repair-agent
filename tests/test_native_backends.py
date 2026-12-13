@@ -64,3 +64,55 @@ class NativeBackendTests(unittest.TestCase):
         points = POINTS[FACES].copy()
         points += np.arange(4)[:, None, None] * 1e-8
         self.check_repair("occ_sew_faces", Mesh(points.reshape(-1, 3), np.arange(12).reshape(-1, 3)))
+
+    def test_cgal_duplicates_nonmanifold_edges(self):
+        """Three faces glued along one edge must become separate manifold sheets."""
+        points = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0], [0., -1, 0], [0., 0, 1]])
+        mesh = Mesh(points, np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4]]))
+        self.assertGreater(inspect(mesh).nonmanifold_edges, 0)
+        backends = discover_native(DEFAULT_NATIVE_DIR, None, 60)
+        if "cgal_duplicate_nonmanifold" not in backends:
+            self.skipTest("CGAL executable has not been built")
+        with tempfile.TemporaryDirectory() as directory:
+            snapshots = Snapshots(Path(directory))
+            agent = ExecutionAgent(snapshots, 60)
+            result = asyncio.run(agent.execute("cgal_duplicate_nonmanifold", snapshots.save(mesh)))
+            fixed = snapshots.load(result["artifact"])
+        self.assertEqual(inspect(fixed).nonmanifold_edges, 0)
+
+    def test_cgal_self_intersection_action_never_worsens(self):
+        """Guards the plumbing and the no-worse property, not a full repair.
+
+        How much CGAL clears depends on the geometry: on Thingi10K it took one folded
+        shell from 63 self-intersections to 0 but left 29 of 124 on another, and it
+        leaves a tangled cube untouched. A full-repair assertion here would encode a
+        behaviour the library does not guarantee.
+        """
+        vertices = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0],
+                             [0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], float)
+        faces = np.array([[0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+                          [1, 2, 6], [1, 6, 5], [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+        tangled = vertices.copy()
+        tangled[0] = [1.5, 0.5, 0.5]
+        mesh = Mesh(tangled, faces)
+        before = inspect(mesh).self_intersections
+        self.assertGreater(before, 0)
+        backends = discover_native(DEFAULT_NATIVE_DIR, None, 120)
+        if "cgal_remove_self_intersections" not in backends:
+            self.skipTest("CGAL executable has not been built")
+        with tempfile.TemporaryDirectory() as directory:
+            snapshots = Snapshots(Path(directory))
+            agent = ExecutionAgent(snapshots, 120)
+            result = asyncio.run(agent.execute("cgal_remove_self_intersections", snapshots.save(mesh)))
+            fixed = snapshots.load(result["artifact"])
+        self.assertLessEqual(inspect(fixed).self_intersections, before)
+        self.assertGreater(inspect(fixed).faces, 0)
+
+
+class NativeRegistryTests(unittest.TestCase):
+    def test_every_native_action_has_a_planner_description(self):
+        """A worker the planner cannot describe is invisible, so keep the two in step."""
+        from agents.planner import TOOL_DESCRIPTIONS
+        from mcp_servers.native_backend import NATIVE_ACTIONS
+        for action in NATIVE_ACTIONS:
+            self.assertIn(action, TOOL_DESCRIPTIONS, action)

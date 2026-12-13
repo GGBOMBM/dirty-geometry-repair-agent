@@ -40,6 +40,13 @@ from .usage import ACTIVE_USAGE, ModelUsage
 FEEDBACK_BUDGET_BYTES = 24_000
 CASE_HINT_BUDGET_BYTES = 8_000
 
+# Resolving a real overlap moves the surface where two sheets crossed, so an honest
+# self-intersection repair needs a looser bound than a tool that only reconnects what
+# was already there. Measured on print models: 2.5e-6 when the overlap is shallow,
+# 4.2e-2 when it is deep.
+RESHAPING_ACTIONS = frozenset({"cgal_remove_self_intersections"})
+RESHAPING_TOLERANCE = 5e-2
+
 
 def bounded_entries(entries: list[dict], limit: int, max_items: int | None = None) -> list[dict]:
     """Keep the newest entries that fit a serialized byte budget.
@@ -187,7 +194,22 @@ class RepairRun:
 
     def acceptable(self, node: Node) -> bool:
         """A snapshot counts only when it is both valid and still the same object."""
-        return node.tier >= self.target and self.within_fidelity(node.artifact)
+        if node.tier < self.target:
+            return False
+        limit = self.fidelity_limit(node)
+        if limit is None:
+            return True
+        report = self.fidelity(node.artifact)
+        return report.get("status") != "measured" or report["agreement_max"] <= limit
+
+    def fidelity_limit(self, node: Node) -> float | None:
+        """The deviation this snapshot may have, given the action that produced it."""
+        if self.max_deviation is None:
+            return None
+        last = node.trace[-1]["name"] if node.trace else None
+        if last in RESHAPING_ACTIONS:
+            return max(self.max_deviation, RESHAPING_TOLERANCE)
+        return self.max_deviation
 
     def validate(self, artifact: str) -> tuple[Diagnostics, int, dict | None]:
         if artifact not in self.diagnostics:
@@ -286,12 +308,18 @@ class RepairRun:
             actions = [name for name in actions if name != "manifold_union_components"]
         native = []
         if d.tier < 2:
+            # Resolve non-manifold edges before anything that needs a manifold surface:
+            # self-intersection removal only applies to a closed, edge-manifold shell.
+            if d.nonmanifold_edges:
+                native.append("cgal_duplicate_nonmanifold")
             if d.open_edges and not (d.nonmanifold_edges or d.reversed_edges or d.degenerate_faces):
                 if (not seams and analysis["boundary_count"] == analysis["cgal_fillable_boundary_count"]
                         and analysis["fillable_boundary_count"] < analysis["boundary_count"]):
                     native.append("cgal_fill_holes")
                 native.append("occ_sew_faces")
             native.extend(("cgal_repair_soup", "geogram_repair"))
+            if d.self_intersections and not (d.open_edges or d.nonmanifold_edges or d.reversed_edges):
+                native.append("cgal_remove_self_intersections")
         # Try targeted native tools before the general Manifold fallback.
         index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
         actions[index:index] = [name for name in native if name in self.native_tools]

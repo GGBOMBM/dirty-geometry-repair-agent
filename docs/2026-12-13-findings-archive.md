@@ -41,6 +41,7 @@
 | 11.2 | 正确性 | 档位只判拓扑，重采样/体素化也能"达标" | 新增强工具后会产出刷分修复 | 已修复（表面保真度门槛） |
 | 11.3 | 缺陷 | 补洞的 64 条边上限限制在 Python 与 C++ 两处 | 真实模型的大洞被静默跳过 | 已修复（改为 4096 兜底） |
 | 11.4 | 环境 | 四个原生工具全部依赖 WSL | WSL 不可用时静默降级 | 已修复（Windows 原生 exe） |
+| 12.1 | 能力 | 没有工具能消解非共面自交或拆分非流形边 | 14/14 硬样本卡死 | 已补（两个 CGAL 原生 action，见 12.1） |
 
 ---
 
@@ -609,6 +610,58 @@ occ_sew_faces     ...\mesh_repair_occt.exe
 
 以上都是**基础设施**改进，没有新增几何算法。Thingi10K 那 20 个模型的结论依然成立：14 个失败样本全部卡在**非共面自交**，而现有工具集里没有任何一个能消解它。`CGAL 6.1` 的 `PMP::experimental::remove_self_intersections` 已确认存在且编译环境就绪，是下一步的核心工作。
 
+## 12. 第四轮：自交与非流形的原生工具（计划步骤 3、4）
+
+### 12.1 新增两个 CGAL 操作
+
+Thingi10K 的实测结论是 14/14 失败样本都卡在非共面自交，因此在 `cgal.cpp` 里加入两个 action：
+
+| action | CGAL API | 作用 |
+|---|---|---|
+| `cgal_duplicate_nonmanifold` | `PMP::duplicate_non_manifold_edges_in_polygon_soup` + `PMP::duplicate_non_manifold_vertices` | 拆分被 3 个以上面共享的边与顶点，得到多张流形片 |
+| `cgal_remove_self_intersections` | `PMP::experimental::remove_self_intersections` | 沿自交曲线切开并重建，唯一能消解非共面自交的工具 |
+
+两者都先用 `repair_polygon_soup` + `orient_polygon_soup` 把面片汤整理成合法网格。soup 校验失败时的报错现在会带上 `faces / duplicates / degenerate / non_manifold_edges` 计数——否则只能看到"CGAL requires a consistently oriented polygon mesh"，无法判断是哪种脏。
+
+### 12.2 两个"沉默失败"的坑
+
+**坑一：DLL 缺失被当成工具失败.** 新的 corefinement 路径引入了 MPFR 依赖，而 `mpfr-6.dll` 没被复制到 `native/bin`。表现是所有新 action 都以退出码 `3221225781`（`0xC0000135`，DLL 未找到）失败。构建脚本原先用 `copy ... >nul` 且不检查返回码，因此**复制失败也是静默的**——连上一次的正常构建产物都没更新到 `native/bin`，我因此一度以为是代码没生效。现在脚本对每次复制检查 `errorlevel`，并在失败时以 `COPY_EXE_FAILED` / `COPY_DLL_FAILED` 退出。
+
+**坑二：跨分量自交不该用去自交工具.** 两个相交的封闭壳是**两个连通分量**，CGAL 的 `remove_self_intersections` 默认只处理单个分量，对交叉双壳完全无效（实测 3 个自交原样保留）。这类输入的正确工具是布尔并集（`manifold_union_components`）。同理，把一个立方体顶点拽穿对面所形成的"缠结"网格，该函数也原样返回。
+
+### 12.3 实测效果（20 个 Thingi10K 脏模型）
+
+链式流程：非流形 → 复制拆分；有开边 → 补洞；有反向边 → 定向；仍有自交 → 去自交。
+
+| 模型 | 初始 | 结果 | 说明 |
+|---|---|---|---|
+| `138039` | N432 / 重复 576 | **档2** | 复制拆分后流形化 |
+| `76897` | 自交 63 | **档2**（一轮） | 新能力；偏差 2.5e-6 |
+| `90439` | 自交 124 | 自交 7（6 轮） | 未清零，CGAL 收敛不彻底 |
+| `102309` | 反向 24 / 自交 927 | 自交 746 | 同上 |
+| `68250` | 非流形 12 / 自交 139 | 非流形 0 / 自交 305 | 拆分后重叠暴露成更多自交 |
+
+结论：**新工具确实打开了此前完全没有的两条路**（非流形拆分、非共面自交），但 CGAL 的 experimental 去自交**不保证清零**，深度重叠的模型需要多轮迭代且可能收敛到残差。
+
+### 12.4 Planner 端到端确实用上了新工具
+
+用双 Agent 模式跑 3 个硬样本：
+
+```
+76897: cleanup → cgal_remove_self_intersections → accepted (tier 2)
+138039: cleanup → accepted (tier 2)
+68250: cgal_duplicate_nonmanifold → occ_sew_faces → orient → ... → needs_review
+       （非流形 12→0，但把重叠拆成 305 个自交后撞上 12 次模型调用上限）
+```
+
+### 12.5 保真度门槛与新工具的冲突
+
+去自交**必然**改动表面（那正是它的工作），实测偏差在 `2.5e-6`（浅重叠）到 `4.2e-2`（深重叠）之间。若沿用统一的 `1e-4`，合法的去自交会被自家门槛拦下。因此引入按动作区分的上限：`RESHAPING_ACTIONS` 内的动作（当前只有 `cgal_remove_self_intersections`）放宽到 `5e-2`，其余仍为 `1e-4`。这不是放宽整体标准——整体重采样（`2.8e-2`）与体素近似（`5.5e-4`）在非改写类动作下仍会被拒。
+
+### 12.6 测试边界
+
+单元测试无法构造一个"CGAL 一定会修好"的自交夹具：交叉双壳属于并集场景，缠结立方体原样返回。因此自交工具的用例只断言**管线可用且不劣化**（`self_intersections` 不增加、输出非空），效果证据来自上面的语料实测。非流形工具则可以确定断言（3 面共享一条边 → 非流形边归零）。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |
@@ -655,8 +708,8 @@ git ls-files -i -c --exclude-standard
 | 受跟踪文件 | 60 |
 | 源码行数（含 main/mesh_repair 与四个包） | 3,751 |
 | 测试文件 | 12 |
-| 测试用例 | 86（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
+| 测试用例 | 89（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
 | 静态检查 | ruff，全绿 |
 | CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |
-| 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），WSL 回退保留 |
+| 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），6 个工具，WSL 回退保留 |
 | 表面保真度 | `[repair_policy].max_deviation = 1e-4`（按包围盒最长边归一化） |

@@ -17,6 +17,8 @@ DEFAULT_NATIVE_DIR = Path(__file__).resolve().parents[1] / ".mesh-repair" / "nat
 NATIVE_ACTIONS = {
     "cgal_repair_soup": "cgal",
     "cgal_fill_holes": "cgal",
+    "cgal_duplicate_nonmanifold": "cgal",
+    "cgal_remove_self_intersections": "cgal",
     "geogram_repair": "geogram",
     "occ_sew_faces": "occt",
 }

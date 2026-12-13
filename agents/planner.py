@@ -26,7 +26,18 @@ TOOL_DESCRIPTIONS = {
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
     "manifold_merge": "Try to convert the surface to a Manifold solid and return its surface.",
     "cgal_repair_soup": "CGAL polygon-soup cleanup, orientation and exact border stitching.",
-    "cgal_fill_holes": "CGAL triangulation of separate oriented boundary loops of at most 64 edges.",
+    "cgal_fill_holes": "CGAL triangulation of separate, consistently wound boundary loops without coincident seams.",
+    "cgal_duplicate_nonmanifold": (
+        "Duplicate the edges and vertices shared by more than two faces so each sheet owns "
+        "its own copy. Turns a non-manifold surface into separate manifold sheets and keeps "
+        "the original vertex coordinates."
+    ),
+    "cgal_remove_self_intersections": (
+        "Split the surface along its self-intersection curves and rebuild the affected "
+        "patches. Requires a closed, edge-manifold, consistently oriented surface. This is "
+        "the only available tool that removes non-coplanar self-intersections; it can change "
+        "the genus unless CGAL preserves it."
+    ),
     "geogram_repair": "Geogram topology repair, duplicate facets removal and close-vertex merging.",
     "occ_sew_faces": "OCCT sewing of triangular BRep faces across close coincident seams.",
     "manifold_union_components": (

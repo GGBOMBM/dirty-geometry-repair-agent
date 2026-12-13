@@ -106,6 +106,8 @@ uv pip install -r requirements.txt --torch-backend cpu
 |---|---|
 | `cgal_repair_soup` | 清理面片汤、统一朝向和缝合重合边界。 |
 | `cgal_fill_holes` | 对方向一致且没有重合接缝的独立闭环补面。`PMP::triangulate_hole` 本身不限环长，代码只保留 4096 条边的兜底上限——此前 64 条边的限制是本项目自己加的，会把真实模型的洞全部跳过。 |
+| `cgal_duplicate_nonmanifold` | 复制被两个以上面共享的边与顶点，让每片面各自的拓扑独立，从而把非流形曲面拆成多张流形片。保留原始顶点坐标，拆分处会出现边界边。 |
+| `cgal_remove_self_intersections` | 沿自交曲线切开曲面并重建受影响的面片，是唯一能消解非共面自交的工具。要求闭合、边流形且朝向一致；CGAL 将其标为 experimental，可能改变亏格，且不保证完全清零。 |
 | `geogram_repair` | 近重合点焊接、移除重复面和修复局部拓扑。合并容差为包围盒最大跨度的 `1e-7`。 |
 | `occ_sew_faces` | 将三角面构造成平面 BRep 面并缝合近重合边。缝合容差为包围盒最大跨度的 `2e-6`。 |
 

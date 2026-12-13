@@ -30,5 +30,9 @@ cmake --build "%BUILD%" --parallel 4
 if errorlevel 1 (echo BUILD_FAILED & exit /b 1)
 
 echo BUILD_OK - copying into .mesh-repair\native\bin
+if not exist "%ROOT%\.mesh-repair\native\bin" mkdir "%ROOT%\.mesh-repair\native\bin"
 copy /y "%BUILD%\bin\*.exe" "%ROOT%\.mesh-repair\native\bin\" >nul
+if errorlevel 1 (echo COPY_EXE_FAILED & exit /b 1)
 copy /y "%BUILD%\bin\*.dll" "%ROOT%\.mesh-repair\native\bin\" >nul
+if errorlevel 1 (echo COPY_DLL_FAILED & exit /b 1)
+echo COPIED_TO_NATIVE_BIN
