@@ -51,7 +51,7 @@ uv pip install -r requirements.txt
 
 只有通过目标档并成功导出的修复轨迹才有资格入库。若同一 SQLite 案例库中已有验收档位相同或更高、修复步骤和版本相同、根因和拓扑特征相同，且几何指纹余弦相似度至少为 0.995 的案例，本次只保留审计，并在 `case_admission` 中记录代表案例。相似案例不会新增向量。检索按目标档和工具版本筛选，修复结果由当前输入重新验收。退出码 `0` 表示通过并已导出，`2` 表示搜索未达到目标，`1` 表示读写或执行错误。
 
-`[rag].enabled = true` 会启用 BGE-M3。Agent 通过 Sentence Transformers 将诊断和根因摘要编码成 1024 维向量，并保存到 SQLite 的 `case_embeddings` 表。检索按验收版本、档位、工具版本和几何缺陷筛选，再批量读取向量并用 `semantic_weight` 混合余弦分数。兼容案例缺少当前版向量时会补算。模型目录相对于配置文件，权重只从本地读取。使用 `[rag].python_executable` 时，该解释器也需要安装 Sentence Transformers。缺少依赖或模型加载失败时会退回几何检索，原因写入运行日志的 `rag` 字段。
+`[rag].enabled = true` 会启用 BGE-M3。Agent 通过 Sentence Transformers 将诊断和根因摘要编码成 1024 维向量，并保存到 SQLite 的 `case_embeddings` 表。检索按验收版本、档位、工具版本和几何缺陷筛选，再批量读取向量并用 `semantic_weight` 混合余弦分数。兼容案例缺少当前版向量时会补算。模型目录相对于配置文件解析，权重只从本地读取；把配置复制到别处而模型仍留在原仓库时，相对路径会失效。使用 `[rag].python_executable` 时，该解释器也需要安装 Sentence Transformers。缺少依赖或模型加载失败时会退回几何检索，原因写入运行日志的 `rag` 字段；报告的 `rag_weights_missing` 与 `warnings` 会在运行前就指出权重缺失，不必等到第一次编码。
 
 ```powershell
 uv pip install -r requirements.txt --torch-backend cpu

@@ -106,6 +106,30 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(log["analyses"][0]["report"]["seam_split_count"], 1)
             self.assertIn("tool_ms", log["nodes"][1]["report"])
 
+    def test_missing_rag_weights_are_reported_before_the_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            config = base / "config.toml"
+            # Relative model paths resolve against the config file, so this cannot be found.
+            config.write_text('[rag]\nenabled = true\nmodel_path = "absent-model"\n', encoding="utf-8")
+            source, output = base / "input.ply", base / "output.ply"
+            meshio.write(source, meshio.Mesh(POINTS, [("triangle", FACES[:-1])]))
+            run = subprocess.run(
+                [sys.executable, "-m", "mesh_repair", str(source), "--out", str(output),
+                 "--store", str(base / "audit"), "--log-dir", str(base / "logs"),
+                 "--config", str(config), "--native-dir", str(base / "no-native")],
+                capture_output=True, text=True, timeout=80,
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            report = json.loads(run.stdout)
+            self.assertTrue(report["rag_weights_missing"])
+            self.assertTrue(any("BGE-M3" in item for item in report["warnings"]))
+            # The run still completes, degrading to geometry-only retrieval, and the
+            # report says so both up front and with the encoding error.
+            self.assertEqual(report["status"], "accepted")
+            self.assertEqual(report["rag"]["status"], "fallback")
+            self.assertIn("absent-model", report["rag"]["error"])
+
     def test_real_mcp_and_case_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

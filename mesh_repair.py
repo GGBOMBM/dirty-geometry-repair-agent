@@ -19,7 +19,7 @@ from agents.workflow import RepairRun
 from geometry.mesh import read_mesh
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
 from storage import DEFAULT_LOG_DIR
-from storage.embedding import BgeM3, RagConfig
+from storage.embedding import BgeM3, RagConfig, weights_missing
 from storage.journal import Journal
 from storage.snapshots import Snapshots
 
@@ -108,6 +108,10 @@ def main(argv=None) -> int:
             f"No native repair worker found in {engine.executor.native_dir}; "
             "repairs fall back to the built-in tools"
         ]
+        # Retrieval falls back to geometry-only when the checkpoint is absent, which
+        # used to be visible only on the first encode attempt. State it up front.
+        rag_warning = weights_missing(rag_config.model_path) if rag_config else None
+        startup_warnings = [*native_warnings, *([rag_warning] if rag_warning else [])]
         report = {"run_id": engine.id, "target": args.target,
                   "source": str(args.input.resolve()) if args.input else f"node:{args.from_node}",
                   "requested_output": str(args.out.resolve()),
@@ -115,7 +119,9 @@ def main(argv=None) -> int:
                   "started_at": datetime.now(UTC).isoformat(),
                   "native_tools": sorted(engine.native_tools),
                   "native_tools_missing": not engine.native_tools,
-                  "warnings": native_warnings}
+                  "rag_model_path": str(rag_config.model_path) if rag_config else None,
+                  "rag_weights_missing": rag_warning is not None,
+                  "warnings": startup_warnings}
         try:
             origin, warnings = None, []
             if args.from_node is not None:
@@ -130,7 +136,7 @@ def main(argv=None) -> int:
                 mesh, warnings = read_mesh(args.input)
                 artifact = snapshots.save(mesh)
             winner, root_or_best = asyncio.run(engine.search(artifact, source, origin))
-            report["warnings"] = [*native_warnings, *warnings]
+            report["warnings"] = [*startup_warnings, *warnings]
             if winner is None:
                 _, tier, tetgen = engine.validate(root_or_best.artifact)
                 engine.finish("needs_review")

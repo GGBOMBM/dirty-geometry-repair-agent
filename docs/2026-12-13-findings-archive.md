@@ -494,6 +494,24 @@ fill_small_holes: No module named 'networkx'
 
 `aclose()` 原先对已完成任务调用 `await asyncio.wait_for(task, ...)`，而 await 一个已取消任务会重抛 `CancelledError`，被误判为"调用方被取消"并向外传播。改为 `if task is None or task.done(): return`。这个缺陷是新测试发现的。
 
+### 10.8 RAG 静默退化（13 日实验暴露）
+
+批跑 300 栋时报告里一直是 `rag: fallback`，原因是**模型目录相对配置文件解析**：把 `config.local.toml` 复制到批跑目录后，`./models/bge-m3` 指向了不存在的路径，RAG 静默退回几何检索。
+
+两条改进：
+
+1. **运行前就报出权重缺失**：新增 `storage.embedding.weights_missing(path)`，`mesh_repair` 在开始搜索前调用它，写入报告的 `rag_weights_missing` 与 `warnings`。此前只能等第一次编码失败后才在 `rag.error` 里看到。
+2. **实测了两种编码模式的代价**，决定保留 worker 模式：
+
+   | 模式 | 首次 | 后续 | 说明 |
+   |---|---|---|---|
+   | 进程内（无 `python_executable`） | 16.9 s | 复用已加载模型 | `.venv` 只有 CPU 版 torch |
+   | worker（配置的 anaconda 环境） | 10.4 s | 9.2 s（每次重载） | 该环境是 CUDA 版 torch |
+
+   worker 模式每次编码都要重启并加载 2.4 GB 权重，但与进程内模式的首次加载相当，且能用 GPU，因此配置本身是合理的，需要修的是路径。
+
+修复后单栋验证：`rag.status=active`、`device=cuda`、`encoded=1/indexed=1`，`case_embeddings` 有 1 行。8 栋连续跑：全部 `active`，第 2 栋起 `rerank=1–2`，说明语义重排确实参与了检索；每个 run 约 1 次编码（~10 s）。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |

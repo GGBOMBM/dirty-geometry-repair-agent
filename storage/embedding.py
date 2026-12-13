@@ -76,6 +76,19 @@ def diagnosis_text(metrics: dict, analysis: dict | None) -> str:
     return ". ".join(parts)
 
 
+def weights_missing(path: Path) -> str | None:
+    """Why the local BGE-M3 checkpoint cannot be loaded, or ``None`` when it is there.
+
+    A missing path silently degrades retrieval to geometry only, so callers report
+    this before the run instead of surfacing it on the first encode attempt.
+    """
+    if not path.is_dir():
+        return f"BGE-M3 model directory not found: {path}"
+    if not any((path / name).is_file() for name in ("model.safetensors", "pytorch_model.bin")):
+        return f"BGE-M3 weights not found in {path}"
+    return None
+
+
 class BgeM3:
     def __init__(self, config: RagConfig):
         self.config = config

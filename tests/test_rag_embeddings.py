@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -7,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from geometry.mesh import Diagnostics
-from storage.embedding import DIMENSION, RagConfig
+from storage.embedding import DIMENSION, RagConfig, weights_missing
 from storage.journal import VALIDATOR, CaseCandidate, Journal, fingerprint
 
 
@@ -24,6 +25,24 @@ class FakeSemantic:
         for index, text in enumerate(texts):
             vectors[index, 0 if "segmentation mismatch" in text else 1] = 1
         return vectors
+
+
+class WeightsPreflightTests(unittest.TestCase):
+    """A missing checkpoint silently degrades retrieval, so it is detected up front."""
+
+    def test_a_missing_directory_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIn("not found", weights_missing(Path(directory) / "absent"))
+
+    def test_a_directory_without_weights_is_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "config.json").write_text("{}", encoding="utf-8")
+            self.assertIn("weights not found", weights_missing(Path(directory)))
+
+    def test_present_weights_are_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "pytorch_model.bin").write_bytes(b"x")
+            self.assertIsNone(weights_missing(Path(directory)))
 
 
 class SemanticRagTests(unittest.TestCase):
