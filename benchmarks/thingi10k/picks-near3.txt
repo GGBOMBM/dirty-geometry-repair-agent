@@ -1,0 +1,5 @@
+# The three closest of the nine unsolved meshes (42291, 138056, 94737).
+# Used to test whether a larger model-call budget closes the gap.
+42291
+138056
+94737

@@ -34,6 +34,25 @@
 - 8/9 以“Planner 模型预算耗尽”结束；动态续批只拿到 1 次（第二次需要再次进步）。
 - 3 例源码工具被实际提交并采用（`42327`、`94737`、`39370`），不是单元测试桩。
 
+## 48 次调用跟进（2026-12-15，新验收器）
+
+为区分“预算不够”和“能力不够”，把 Planner/Executor 的 `max_calls` 从 24 提到 48（`extra_calls = 4`、`extra_grants = 2` 不变），其余同上，用新的 `benchmarks.run` 跑三个近例（配置含 API 密钥，不入库；复制现有配置只改两个 `max_calls`）：
+
+```powershell
+python -m benchmarks.run --picks benchmarks/thingi10k/picks-near3.txt --meshes <meshes> `
+  --config <config48.toml> --out <out> --tag fixed48 --budget 24 --timeout 2400 --shards 3
+```
+
+| 模型 | Planner/Executor | 续批 p/e | 工具 | token | 最佳 O/N/S/NV | 档 | 结束 |
+| --- | --- | --- | ---: | ---: | --- | --- | --- |
+| 42291 | 52/32 | 1/0 | 16 | 564,868 | 1/11/0/12 | 0 | 预算耗尽 |
+| 138056 | 27/16 | 0/0 | 8 | 318,270 | 0/48/0/48 | 1 | Planner 判断没有支持路径后给出空计划（未用满预算） |
+| 94737 | 52/30 | 1/0 | 15 | 594,834 | 4/8/22/12 | 0 | 预算耗尽 |
+
+合计 **1,477,972 token**（输入 1,421,002 + 输出 56,970）、209 次模型请求、13 分钟（3 分片并行）。O=开边 N=非流形边 S=自交 NV=非流形顶点。
+
+结论：**把预算翻倍没有让这三例新增二档**。`42291`、`94737` 仍以预算耗尽结束；`138056` 在第 27 次调用时 Planner 自己判断没有可走的操作，预算不是它的限制。三个结果均按 `surface-v3-libigl` 验收（含 `nonmanifold_vertices`），比 24 次调用那一轮（`surface-v2-libigl`）多出来的 NV 列不是新增缺陷，而是新验收器第一次显示它。
+
 ## 与当前验收器的关系
 
 上表产生于 `surface-v2-libigl` 验收器。2026-12-15 起 `Diagnostics` 增加 `nonmanifold_vertices`，二档要求边与顶点都可流形，验收器版本升为 `surface-v3-libigl`。旧结果不自动失效（它记录的是当时的档位），但新配置重跑或复用旧案例前需要按新验收器复验；旧案例库中的 `surface-v2-libigl` 记录不会进入新的检索。
