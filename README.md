@@ -81,7 +81,20 @@ Planner 可用内置几何算子和当前安装的原生算子编写最多五步
 
 程序试跑会区分未选到补片、无法提取边界、重剖分未通过局部验证及多分支编辑冲突。Planner 可根据具体失败原因修改程序并在同一快照上重试，重试共用模型与扩展提议预算。
 
+### 可用工具如何下发给模型
+
+MCP 服务器（`mcp_servers/worker.py`）注册的工具不会把 schema 直接交给 LLM：它们只由 Python 侧的 MCP 客户端通过 `session.call_tool` 调用。每次请求里，控制器按当前快照把可用工具写进上下文：
+
+- Planner 的 `candidate_tools`：按当前缺陷和局部证据、工具自身前置条件、本机已安装且声明的原生算子、本次已注册扩展筛出，并去掉本快照上已尝试或被拒绝的动作。例如有开边才给 `fill_small_holes`、`cgal_fill_holes`、`occ_sew_faces`；有自交才给 `cgal_remove_self_intersections` 与 `cgal_rebuild_intersection_patch`（后者要求同壳相交证据）；有非流形边才给 `cgal_duplicate_nonmanifold`；有 T 型接缝才给 `align_t_junction_seams`。
+- Executor 的 `proposed_tools`：只包含计划里列出的动作。
+- 来源包括内置工具的 `TOOL_DESCRIPTIONS`、`NATIVE_SPECS` 中声明并在本机发现的算子（部分算子还要求 worker 在 `--capabilities` 中声明）、本次试跑通过注册的扩展，以及工具库中已发布的 `validated_tool_versions`（最多 3 条；源码工具只给元数据，用 `candidate_id` 复用）。
+- `extension_operators` 列出可写进配方的已安装算子；模型仍可自由提议新扩展。
+
+上下文还带有剩余工具调用、剩余模型调用、剩余观察次数和剩余扩展提议次数。`inspect` 观察请求接受 `kind` 与 `region_ids` 并用，拒绝时会说明具体原因（例如未知 kind 列出可用类型、观察预算已用尽），并进入下一轮的 `previous_request_error`。
+
 ### 生成工具的评估和发布
+
+「生成 → 试跑 → 留出评估 → 晋升/回滚」构成项目的工具自进化机制。
 
 Planner 生成的配方、补片程序和源码工具通过当前快照试跑后，自动进入 SQLite 工具候选库。`extension_registered` 日志带有 `tool_candidate_id`，SQLite 同时保存开发输入、试跑快照的几何指纹和工具版本。包含 `seed_face` 的配方绑定当前面索引，仅用于该快照。
 
@@ -106,7 +119,7 @@ python -m storage.tool_trials rollback <已发布候选ID>
 
 运行 JSON 的 `model_usage` 和 SQLite 的 `run_model_usage` 表记录按角色、模型及单次请求统计的输入、缓存命中、输出和推理 token。按实际套餐填写 `[repair_agent.pricing]` 和 `[execution_agent.pricing]`，单位为每百万 token 的美元价格。`cost_usd` 是按配置估算的总额。定价或服务端用量缺失时，该字段为 `null`，`known_cost_usd` 保留有依据的部分。历史日志无法补出当时未记录的 token。使用 `python -m storage.cost_report` 逐行汇总默认库，或用 `--store <批跑目录>` 汇总指定库。
 
-规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
+规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。自交区域还附带相交线段端点与长度、两个面顶点到对侧平面的有符号距离、共享顶点、最近顶点对，以及接触类别 `crossing` / `point` / `coplanar`；一次只读观察最多返回 8 个区域，每个快照最多 2 次。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
 
 ## CGAL、Geogram 和 OCCT
 
