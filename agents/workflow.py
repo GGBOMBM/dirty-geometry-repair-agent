@@ -177,6 +177,8 @@ class RepairRun:
         self.feedback = []
         self.rejections = {}
         self.attempts = {}
+        # (snapshot, action) pairs already tried by the run this one continues.
+        self.seen: set[tuple[str, str]] = set()
         self.extension_proposals = 0
         self.extensions: dict[tuple[str, str], StagedExtension] = {}
         self.probed_extensions: set[tuple[str, str]] = set()
@@ -271,6 +273,8 @@ class RepairRun:
                 new_trace = [*parent.trace, cached.trace[-1]]
                 return self.record(parent.id, cached.artifact, action, source, new_trace,
                                    reused_node=cached.id)
+            return None
+        if key in self.seen:
             return None
         if len(self.attempts) >= self.budget:
             return None
@@ -670,7 +674,16 @@ class RepairRun:
         actions = self.eligible_actions(parent, analysis)
         actions.extend(name for artifact, name in self.extensions if artifact == parent.artifact)
         return [name for name in actions
-                if name not in rejected and (parent.artifact, name) not in self.attempts]
+                if name not in rejected and (parent.artifact, name) not in self.attempts
+                and (parent.artifact, name) not in self.seen]
+
+    def seed_attempts(self, origin: tuple[str, int] | None) -> None:
+        """Skip attempts already made by the run that --from-node continues."""
+        if origin is None:
+            return
+        self.seen = set(self.journal.db.execute(
+            "SELECT p.artifact, n.action FROM nodes n JOIN nodes p ON n.parent = p.id "
+            "WHERE n.run_id = ? AND n.action IS NOT NULL", (origin[0],)))
 
     def extension_descriptions(self, artifact: str, actions: list[str]) -> dict:
         return {name: self.extensions[(artifact, name)].description() for name in actions
@@ -1199,6 +1212,7 @@ class RepairRun:
     async def search(self, artifact: str, source: str, origin=None, *,
                      tool_trial: dict | None = None) -> tuple[Node | None, Node]:
         self.tool_trial = tool_trial
+        self.seed_attempts(origin)
         with self.journal.db:
             self.journal.db.execute(
                 "INSERT INTO runs (id, source, target, status, winner, source_run, source_node, started_at) "
