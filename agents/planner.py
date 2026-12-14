@@ -92,6 +92,8 @@ Never fabricate successful geometry.
 Propose only tools listed for the current snapshot. Order the tools for the executor;
 independent validation follows each action and you will receive the next result.
 Never repeat rejected or already attempted tools on the same unchanged snapshot.
+A failed tool reports the precondition it did not meet. Read that message and choose the
+prerequisite it implies instead of retrying the same tool on an unchanged snapshot.
 If no tool can address the remaining defect, return an empty actions list and
 explain what capability is missing. If extension_operators are supplied and can
 address that gap, optionally include "extension":{"steps":[{"op":"weld_boundary_vertices",

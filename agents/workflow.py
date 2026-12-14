@@ -100,6 +100,12 @@ class SearchState(TypedDict, total=False):
 
 class PlanningAgent:
     def actions(self, d: Diagnostics) -> list[str]:
+        """Built-in candidates, gated only by each operator's own precondition.
+
+        No sequencing opinions: whether orient must precede filling, or whether a
+        non-manifold edge has to be split first, is the planner's call. The order is a
+        default, and a tool that refuses reports why through the feedback channel.
+        """
         actions = []
         if d.degenerate_faces or d.duplicate_faces or d.open_edges or d.self_intersections:
             actions.append("cleanup")
@@ -109,11 +115,6 @@ class PlanningAgent:
             actions.append("remove_flaps")
         if d.open_edges:
             actions.append("fill_small_holes")
-        if d.self_intersections and not (d.open_edges or d.reversed_edges or d.nonmanifold_edges):
-            actions.append("manifold_union_components")
-        # Manifold conversion needs a closed, consistently oriented surface, so it is a
-        # doomed attempt on a shell that only self-intersects. Keeping it out of that plan
-        # leaves the snapshot free to reach the extension proposals designed for it.
         if d.open_edges or d.nonmanifold_edges or not actions:
             actions.append("manifold_merge")
         return actions
@@ -296,30 +297,31 @@ class RepairRun:
         return analysis
 
     def eligible_actions(self, parent: Node, analysis: dict) -> list[str]:
+        """Every tool whose own precondition can hold on this snapshot.
+
+        Deliberately free of sequencing opinions. Whether to orient before filling, or
+        to split non-manifold edges before removing intersections, is the planner's
+        decision: a tool that refuses reports why through the feedback channel, so the
+        planner chooses the prerequisite itself on the next round instead of being
+        handed a pipeline.
+        """
         d = parent.diagnostics
         actions = self.planner.actions(d)
-        seams = analysis["seam_split_count"]
-        if not analysis["fillable_boundary_count"] or seams:
-            actions = [action for action in actions if action != "fill_small_holes"]
-        if seams:
+        if analysis["seam_split_count"]:
             actions.insert(0, "align_t_junction_seams")
-        if not analysis["cross_component_pairs"]:
-            actions = [name for name in actions if name != "manifold_union_components"]
+        if analysis["cross_component_pairs"]:
+            index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
+            actions.insert(index, "manifold_union_components")
         native = []
         if d.tier < 2:
-            # Resolve non-manifold edges before anything that needs a manifold surface:
-            # self-intersection removal only applies to a closed, edge-manifold shell.
+            if d.open_edges:
+                native.extend(("cgal_fill_holes", "occ_sew_faces"))
             if d.nonmanifold_edges:
                 native.append("cgal_duplicate_nonmanifold")
-            if d.open_edges and not (d.nonmanifold_edges or d.reversed_edges or d.degenerate_faces):
-                if (not seams and analysis["boundary_count"] == analysis["cgal_fillable_boundary_count"]
-                        and analysis["fillable_boundary_count"] < analysis["boundary_count"]):
-                    native.append("cgal_fill_holes")
-                native.append("occ_sew_faces")
-            native.extend(("cgal_repair_soup", "geogram_repair"))
-            if d.self_intersections and not (d.open_edges or d.nonmanifold_edges or d.reversed_edges):
+            if d.self_intersections:
                 native.append("cgal_remove_self_intersections")
-        # Try targeted native tools before the general Manifold fallback.
+            native.extend(("cgal_repair_soup", "geogram_repair"))
+        # Native tools act before the general Manifold fallback.
         index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
         actions[index:index] = [name for name in native if name in self.native_tools]
         return actions
@@ -724,6 +726,7 @@ class RepairRun:
 
     async def return_feedback(self, state: SearchState) -> SearchState:
         parent, action, result = state["parent"], state["dispatched_action"], state["result_node"]
+        detail = None
         if action is None:
             self.rejections.setdefault(parent.artifact, set()).update(state["pending_actions"])
             status, issue, reason = "executor_rejected", "plan_rejected", state["dispatch_reason"]
@@ -731,13 +734,17 @@ class RepairRun:
             status, report = self.journal.action_outcome(self.id, parent.id, action)
             issue, reason = None, None
             if status == "failed":
-                error = report.get("error", "").lower()
+                # The message names the unmet precondition, which is what lets the
+                # planner choose a prerequisite instead of retrying the same tool.
+                message = str(report.get("error") or "")
+                error = message.lower()
                 issue = next((tag for text, tag in (
                     ("requires multiple components", "requires_multiple_components"),
                     ("notmanifold", "input_not_manifold"),
                     ("timeout", "tool_timeout"),
                     ("changed the triangular face topology", "triangle_topology_changed"),
                 ) if text in error), "tool_error")
+                detail = self.model_executor.clean_text(message)[:400]
             elif status == "no_change":
                 issue = "unchanged_snapshot"
             elif result is not None and result.tier < self.target:
@@ -746,6 +753,8 @@ class RepairRun:
                     "issue": issue, "reason": reason, "before": parent.diagnostics.report(),
                     "after": result.diagnostics.report() if result is not None else None,
                     "achieved_tier": result.tier if result is not None else parent.tier}
+        if detail:
+            feedback["error_detail"] = detail
         if result is not None:
             feedback["measured_changes"] = {
                 name: feedback["after"][name] - feedback["before"][name] for name in DEFECTS
