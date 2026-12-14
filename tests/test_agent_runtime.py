@@ -127,6 +127,61 @@ class RunsTimestampTests(unittest.TestCase):
             self.assertIsNone(db.execute("SELECT started_at FROM runs").fetchone()[0])
 
 
+class ExecutorBudgetTests(unittest.TestCase):
+    """Running out of authorisation budget ends the search; it must not fail the run."""
+
+    def test_an_exhausted_executor_budget_halts_instead_of_raising(self):
+        from types import SimpleNamespace
+
+        from agents.workflow import RepairRun
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            snapshots = Snapshots(Path(directory) / "objects")
+            engine = RepairRun(Journal(db), snapshots, 2, 4, 5, "tetgen",
+                               native_dir=Path(directory) / "no-native")
+            engine.model_executor = SimpleNamespace(config=SimpleNamespace(max_calls=0))
+            node = engine.record(None, snapshots.save(TETRAHEDRON), None, "input", [])
+            state = {"parent": node, "pending_actions": ["cleanup"], "analysis": {}}
+            result = asyncio.run(engine.dispatch_plan(state))
+        self.assertTrue(result["halt"])
+        self.assertIsNone(result["dispatched_action"])
+
+    def test_search_ends_with_the_best_snapshot_when_the_executor_budget_runs_out(self):
+        from types import SimpleNamespace
+
+        from agents.workflow import RepairRun
+
+        class StubPlanner:
+            config = SimpleNamespace(max_calls=10)
+
+            def make_plan(self, candidates, context):
+                return ["cleanup"], "reason", "diagnosis", None
+
+        class StubExecutor:
+            # One authorisation is enough for the first action, then the budget is gone.
+            config = SimpleNamespace(max_calls=1)
+
+            def dispatch(self, actions, context):
+                return "cleanup", "reason"
+
+            def assess(self, outcome):
+                return "feedback"
+
+            def clean_text(self, text):
+                return text
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            snapshots = Snapshots(Path(directory) / "objects")
+            engine = RepairRun(Journal(db), snapshots, 2, 8, 5, "tetgen",
+                               native_dir=Path(directory) / "no-native",
+                               model_planner=StubPlanner(), model_executor=StubExecutor())
+            root = snapshots.save(Mesh(TETRAHEDRON.points, TETRAHEDRON.faces[:3]))
+            winner, best = asyncio.run(engine.search(root, "budget"))
+            self.assertIsNone(winner)
+            self.assertIsNotNone(best)
+            self.assertEqual(engine.executor_model_calls, 1)
+
+
 class ExtensionBudgetTests(unittest.TestCase):
     def test_exhausted_budget_is_not_reported_as_a_rejection(self):
         from agents.workflow import RepairRun

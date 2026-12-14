@@ -96,6 +96,7 @@ class SearchState(TypedDict, total=False):
     inspection_request: InspectRegions | None
     observations: list[dict]
     economy_route: str
+    halt: bool
 
 
 class PlanningAgent:
@@ -692,10 +693,14 @@ class RepairRun:
         parent, actions = state["parent"], state["pending_actions"]
         model = self.model_executor
         if self.executor_model_calls >= model.config.max_calls:
+            # Running out of authorisation budget ends the search with the best
+            # snapshot so far. It is not a tool failure and must not fail the run:
+            # the caller can still recover the best candidate for review.
             self.journal.agent_event(self.id, parent.id, "executor_dispatch", {
                 "source": "controller", "error": "Executor model call budget exhausted",
+                "halted": True,
             })
-            raise PlannerError("Executor model call budget exhausted")
+            return {"halt": True, "dispatched_action": None}
         self.executor_model_calls += 1
         try:
             extensions = self.extension_descriptions(parent.artifact, actions)
@@ -863,7 +868,11 @@ class RepairRun:
                                                 'dispatch_plan' if state['pending_actions'] else 'select_snapshot'),
                 ['observe_plan', 'dispatch_plan', 'select_snapshot'],
             )
-            graph.add_edge("dispatch_plan", "execute_dispatch")
+            graph.add_conditional_edges(
+                "dispatch_plan",
+                lambda state: END if state.get("halt") else "execute_dispatch",
+                [END, "execute_dispatch"],
+            )
             graph.add_edge("execute_dispatch", "return_feedback")
             graph.add_conditional_edges(
                 "return_feedback", lambda state: END if "winner" in state else "select_snapshot",

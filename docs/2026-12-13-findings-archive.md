@@ -43,6 +43,8 @@
 | 11.4 | 环境 | 四个原生工具全部依赖 WSL | WSL 不可用时静默降级 | 已修复（Windows 原生 exe） |
 | 12.1 | 能力 | 没有工具能消解非共面自交或拆分非流形边 | 14/14 硬样本卡死 | 已补（两个 CGAL action，见 12.1） |
 | 12.9 | 缺陷 | 导出复验用全局保真度上限，放宽只在搜索阶段生效 | 合法修复在导出阶段被判失败 | 已修复（见 12.9） |
+| 13.1 | 设计 | 控制器替 Planner 写死了工具组合门 | Planner 无法自主组合前置动作 | 已修复（见 13.1） |
+| 13.4 | 缺陷 | 模型调用预算耗尽会抛异常终止整次运行 | 能力不足被误报为程序失败 | 已修复（优雅收尾，见 13.4） |
 
 ---
 
@@ -698,6 +700,54 @@ ValueError: Exported mesh drifted by 0.0152 of the bounding-box diagonal (limit 
 
 **缺陷二：几轮构建其实跑的是另一个脚本.** 我最初在 `.mesh-repair/` 下手写了一个临时 `build-win-native.bat`，后来把正式脚本写进仓库 `mcp_servers/native/build-windows.bat`，但继续执行的是前者——它没有复制步骤，所以每次"BUILD_OK"之后 `native/bin` 里的 exe 都没更新。这也是 12.2 中"改了代码却看不到效果"的真正原因。仓库脚本还踩了两个 cmd 陷阱：`%ProgramFiles(x86)%` 里的括号会破坏 `if (...)` 块解析；`for` 在同一个括号块里设置的变量无法被 `if defined` 读到（需改用标签跳转）。现在脚本用 vswhere 解析 vcvars、按标签跳转、并在每次复制后检查 `errorlevel`。
 
+## 13. 第五轮：把规划权交还 Planner，并修掉预算耗尽的崩溃
+
+### 13.1 控制器曾经替 Planner 排好了顺序
+
+`eligible_actions` 里写死了组合门：
+
+- 有反向边或非流形边 → 不给 `cgal_fill_holes`；
+- 有开边 → 不给 `cgal_remove_self_intersections`；
+- 边界环不全可补 → 直接不给 CGAL 补洞。
+
+这等于控制器先决定了流水线，Planner 只能在剩余选项里挑，永远看不到"先 orient 再补洞"这类组合。同时工具失败只回传一个 `tool_error` 标签，Planner 拿不到"补洞需要一致绕向"的原因，也就无从推断前置动作。
+
+改为：候选集只按**每个算子自身的前置条件**生成（缺陷存在就给对应工具），顺序偏好交还 Planner；`align_t_junction_seams` 与 `manifold_union_components` 仍按证据加入，因为那是前置事实而非顺序偏好。失败反馈新增 `error_detail`（报错原文，截断 400 字并脱敏），提示词补一句"失败信息指明了未满足的前置条件，应选择它隐含的前置操作"。
+
+### 13.2 实测：Planner 确实在自主推理
+
+12 个先前失败样本（双 Agent，`--budget 10`）：**2/12 转为达标**，其中 `102309`（自交 927）是新突破。运行日志里的计划理由显示它在用实测差值换分支：
+
+> "Split the nonmanifold joins first. This keeps vertex coordinates fixed, so do not assume it clears geometric crossings."
+
+> "duplication cleared all 12 nonmanifold edges but opened 48 edges and increased self-intersections" —— 于是改从另一个快照尝试 `geogram_repair`。
+
+> "No listed repair has evidence-supported preconditions for the remaining defects." —— 主动结束计划，而不是反复重试。
+
+### 13.3 加预算没有用（重要结论）
+
+其余 10 个全部撞在 `max_calls = 12`，因此把规划预算提到 24、工具预算提到 16 再跑一遍：
+
+| | 12 次预算 | 24 次预算 |
+|---|---|---|
+| 达标 | 2/12 | **0/10**（这 10 个正是上一轮剩下的） |
+| 模型调用 | 均撞 12 | 平均 21.7，最多 24 |
+| 结果 | 10 个 needs_review | 6 个 needs_review + **4 个 failed** |
+
+**结论：这些失败是能力缺口，不是轮次不够。** 多给一倍预算，Planner 探索得更多（工具 7–12 个），但依然没有可用的组合能消除剩余缺陷。
+
+### 13.4 顺带修掉：预算耗尽会把整次运行判失败
+
+上表里 4 个 `failed` 都不是修不动，而是：
+
+```
+PlannerError: Executor model call budget exhausted
+```
+
+授权模型的调用预算用尽时，`dispatch_plan` 直接抛异常，整个运行以 `failed` 结束——把"能力不足"误报成"程序出错"，还会丢掉已经找到的最佳快照。这与 README 里"用完预算时保留最佳快照并返回 `needs_review`"的约定矛盾。
+
+改为：预算耗尽时记录 `halted` 事件并返回 `halt: True`，图的 `dispatch_plan` 条件边直接走到 END，`search()` 返回最佳快照 → `needs_review`。API 失败（连接/鉴权）仍按原约定中止并记录错误。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |
@@ -744,7 +794,7 @@ git ls-files -i -c --exclude-standard
 | 受跟踪文件 | 60 |
 | 源码行数（含 main/mesh_repair 与四个包） | 3,751 |
 | 测试文件 | 12 |
-| 测试用例 | 92（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
+| 测试用例 | 93（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
 | 静态检查 | ruff，全绿 |
 | CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |
 | 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），6 个工具，WSL 回退保留 |
