@@ -1,4 +1,4 @@
-# 网格修复 Agent
+# 自进化脏几何修复 Agent
 
 需要 Python 3.11 或更新版本。修复、BGE-M3 和城市网格工作流的 Python 依赖统一在 `requirements.txt`，建议在独立环境中安装。自交检测使用 libigl 的 AABB 实现和精确谓词，绕向修正及小孔三角化使用 Trimesh，连通分量使用 SciPy。
 
@@ -91,6 +91,81 @@ flowchart TD
 ```
 
 每次工具调用后都会重新诊断并写入新节点；分支搜索（LangGraph 状态机）可在旧快照上继续尝试其他候选。
+
+### LangGraph 节点与路由
+
+```mermaid
+flowchart TD
+    S((START)) --> ECO{"economy?"}
+    ECO -->|是| TE["try_economy"]
+    ECO -->|否| RC["replay_cases"]
+    TE -->|胜出| E((END))
+    TE -->|未胜出| ER["enter_react"]
+    ER -->|economy_route 为 react| RC
+    ER -->|否则| E
+    RC -->|胜出| E
+    RC -->|未胜出| SS["select_snapshot"]
+    SS -->|frontier 为空| E
+    SS -->|选到快照| LD["locate_defects"]
+    LD --> AD["analyze_defects"]
+    AD --> PS["plan_snapshot"]
+    PS -->|halt| E
+    PS -->|inspection_request| OP["observe_plan"]
+    OP --> PS
+    PS -->|有待执行动作| DP["dispatch_plan"]
+    DP -->|halt| E
+    DP --> ED["execute_dispatch"]
+    ED --> RF["return_feedback"]
+    RF -->|winner| E
+    RF -->|继续| SS
+    PS -->|无动作| SS
+```
+
+双模型模式经过 `dispatch_plan → execute_dispatch → return_feedback`；规则模式或只配置 Planner 时，`plan_snapshot` 产出有序动作，由 `execute_action` 逐个执行。`select_snapshot` 按优先级从前沿队列取快照，没有可用分支或预算耗尽即结束并保留最佳快照。
+
+### 一轮修复的协作时序
+
+```mermaid
+sequenceDiagram
+    participant P as Planner LLM
+    participant C as 控制器 LangGraph
+    participant E as Executor LLM
+    participant M as MCP worker
+    participant V as 独立验收
+    P->>C: 计划：动作列表 / inspect / extension
+    opt 需要区域证据
+        C->>C: inspect_regions 只读观察（最多 8 个区域）
+        C-->>P: 区域观察
+    end
+    opt 提议扩展
+        C->>M: 隔离试跑（独立 MCP worker）
+        M-->>C: 输出快照或失败原因
+        C->>V: 诊断 + 保真度
+        V-->>C: 通过则注册 ext_*
+    end
+    C->>E: 计划 + proposed_tools
+    E-->>C: 选用一个动作，或退回计划
+    C->>M: call_tool(action, artifact)
+    M-->>C: 新快照 artifact
+    C->>V: 验收：档位 + 保真度
+    V-->>C: 新节点与实测缺陷差值
+    C-->>P: 反馈 + 剩余预算 + 当前最佳快照
+```
+
+### 验收与发布门槛
+
+```mermaid
+flowchart TD
+    N["候选快照"] --> D["inspect：拓扑缺陷计数"]
+    D --> T["档位<br/>0 有缺陷<br/>1 水密、无自交/反向/开边<br/>2 + 无非流形边<br/>3 + TetGen 校验"]
+    T -->|未达目标档| C["继续搜索"]
+    T -->|达到目标档| F{"保真度 agreement_max<br/>≤ 阈值（改写动作放宽到 5e-2）"}
+    F -->|超限| C
+    F -->|通过| W["胜出 → 导出"]
+    W --> R["重新读入文件 + 复验"]
+    R -->|超限| X["拒绝发布"]
+    R -->|通过| O["accepted"]
+```
 
 ## 模型规划
 
