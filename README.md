@@ -69,9 +69,9 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 同时配置 `[repair_agent]` 和 `[execution_agent]` 会启用双模型模式。两个角色都通过 LangChain 的 `ChatOpenAI` 接入兼容 Chat Completions 的服务。两者可以分别设置 `provider = "deepseek"`，也可以让从 Agent 设置 `provider = "repair_agent"` 复用 Planner 的连接和令牌，并按需覆盖模型。Planner 基于当前快照的诊断证据给出原因和修复计划。从 Agent 审阅并选择一个计划内工具，通过 MCP 执行后，把实际结果和剩余问题反馈给 Planner。未达标时继续规划，直到通过验收、无适用工具或用完预算。历史案例在此模式下只作为建议提供给 Planner。模型连接错误和其他可重试错误会在角色预算内退避重试一次。Planner 输出持续不合法时，使用现有规则列出候选工具，仍由 Executor 授权。若 API 持续不可用，或 Executor 无法给出合法授权，运行保留最佳快照并返回 `needs_review`。运行日志的 `agent_events` 记录诊断、计划、执行决策与反馈，模型调用计数和有效回复计数分别显示。
 
-Planner 可用当前安装的原生算子编写最多三步的 MCP 扩展配方。边界环、可填边界环、同壳和跨壳的相交样本数以及拓扑前置条件会随当前快照提供。隔离 worker 试跑整个配方，任一步出错时把算子名称和错误返回给 Planner。只有独立验收显示缺陷有改善且没有新增缺陷，配方才注册到当前快照的工具列表，供 Executor 审阅。
+Planner 可用内置几何算子和当前安装的原生算子编写最多五步的 MCP 扩展配方。可组合的内置算子包括小孔填补、挂片移除、Manifold 转换和相交封闭分量并集。边界环、可填边界环、同壳和跨壳的相交样本数以及拓扑前置条件会随当前快照提供。分量并集会在它实际接收的中间网格上检查跨壳相交证据，仍要求各分量闭合、绕向一致且朝外。隔离 worker 试跑整个配方，任一步出错时把算子名称和错误返回给 Planner。只有独立验收显示缺陷有改善且没有新增缺陷，配方才注册到当前快照的工具列表，供 Executor 审阅。
 
-双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议三次，每个配方最多包含三个预定义几何算子。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。只有至少一项缺陷数减少、其余缺陷数均未增加并通过面片数量检查时，才将工具加入该快照的候选列表。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。试跑失败的原因会反馈给 Planner。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程。扩展仅在当前运行的原输入快照上可用。成功用过的配方随案例保存，版本兼容时可作为历史提示供 Planner 重新提议，并在新快照上重新验证。
+双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议三次，配方内的算子须互不相同。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。面片数量检查会记录各步骤的减面量，经验证的挂片移除可计入允许的减面量。布尔并集的减面还要求输出拓扑达到二档，且新外表面与输入表面符合距离限制。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程和失败原因。MCP 注册绑定本次试跑所用的快照。跨运行推荐由工具晋升流程控制。
 
 对于绕向一致、边界环唯一的重叠水平底面，Planner 可依据 `planar_base_caps` 提议 `retriangulate_planar_base`。该算子保留边界边、顶点坐标及面片总数，候选仍按原验收标准检查。规划时以工具运行前后的几何计数为准。Planner 遇到无效 JSON、模型连接失败或临时 HTTP 错误时，在调用预算内重试一次，并记录异常和重试决定。
 
@@ -80,6 +80,23 @@ Planner 可用当前安装的原生算子编写最多三步的 MCP 扩展配方�
 当现有平面工具没有匹配、当前快照仍有自交时，Planner 可依据 `surface_program_patches` 生成 `extension.program`。程序由 4–10 条有类型的几何指令组成，可以选择受影响的共面补片、提取定向边界、重新三角化、合并互不重叠的补片修改，再写回相应面。补片可处于水平、竖直或倾斜平面。程序只处理匹配条件的快照，沿用扩展的隔离试跑、缺陷计数门槛和 Executor 授权。成功程序随案例入库，后续快照上需重新验证。
 
 程序试跑会区分未选到补片、无法提取边界、重剖分未通过局部验证及多分支编辑冲突。Planner 可根据具体失败原因修改程序并在同一快照上重试，重试共用模型与扩展提议预算。
+
+### 生成工具的评估和发布
+
+Planner 生成的配方、补片程序和源码工具通过当前快照试跑后，自动进入 SQLite 工具候选库。`extension_registered` 日志带有 `tool_candidate_id`，SQLite 同时保存开发输入、试跑快照的几何指纹和工具版本。包含 `seed_face` 的配方绑定当前面索引，仅用于该快照。
+
+从未用于开发或评估同系列工具的网格中选至少三个。每个网格都要匹配候选的缺陷与根因特征。以下命令默认使用 `logs/repair.sqlite3`，修复使用 `--store` 时给试验命令加 `--db <store目录>/repair.sqlite3`。
+
+```powershell
+python -m storage.tool_trials list
+python -m storage.tool_trials evaluate <候选ID> holdout-a.obj holdout-b.obj holdout-c.obj
+python -m storage.tool_trials history <候选ID>
+python -m storage.tool_trials rollback <已发布候选ID>
+```
+
+`evaluate` 对每个输入使用同样的工具预算，分别跑候选优先与对照路线。对照优先使用同系列的已发布版本，无版本时使用规则搜索。两组都走真实 MCP、二档验收、表面保真度检查和导出复检，模型调用量为零。自动晋升要求候选工具参与并修复至少一个对照组未达标的网格，同时对照组已达标的网格全部继续达标。复验当前版本时，对照为上一发布版本或规则搜索，测出退化就自动回退。手动回滚同样保留审计记录。出现 MCP 执行异常时，本轮评估中止。历史会保存逐网格的结果、实际工具调用数、耗时、模型用量和验收指标。源码评估读取同样的 `[source_tools].image` 配置。
+
+后续 Planner 仅收到对当前快照匹配且依赖版本兼容的已发布配方，跨运行案例提示也遵循这道门槛。Planner 重新提议配方时，仍会在新快照上通过 MCP 试跑，再交由 Executor 审阅。
 
 ### 批量节省调用与费用统计
 
@@ -107,12 +124,43 @@ Planner 可用当前安装的原生算子编写最多三步的 MCP 扩展配方�
 | 工具 | 适用场景 |
 |---|---|
 | `cgal_repair_soup` | 清理面片汤、统一朝向和缝合重合边界。 |
+| `cgal_orient_soup` | 单独调用 CGAL 统一面片汤绕向。保留三角面数量，非流形连接处可能复制顶点。可作为后续缝合的前置步骤。 |
+| `cgal_stitch_borders` | 单独调用 CGAL 缝合几何位置完全重合、方向相反的边界。输入须能构成绕向一致的多边形网格，输出保留三角面数量。 |
 | `cgal_fill_holes` | 对方向一致且没有重合接缝的独立闭环补面。`PMP::triangulate_hole` 本身不限环长，代码只保留 4096 条边的兜底上限——此前 64 条边的限制是本项目自己加的，会把真实模型的洞全部跳过。 |
 | `cgal_duplicate_nonmanifold` | 复制被两个以上面共享的边与顶点，让每片面各自的拓扑独立，从而把非流形曲面拆成多张流形片。保留原始顶点坐标，拆分处会出现边界边。 |
-| `cgal_remove_self_intersections` | 沿自交曲线切开曲面并重建受影响的面片，是唯一能消解非共面自交的工具。要求闭合、边流形且朝向一致；CGAL 将其标为 experimental，可能改变亏格，且不保证完全清零。 |
+| `cgal_remove_self_intersections` | 沿自交曲线切开曲面并重建受影响的面片，包括非共面自交。优先用于闭合、边流形且朝向一致的网格。CGAL 将其标为 experimental，可能改变曲面几何并留下自交。 |
+| `cgal_rebuild_intersection_patch` | 由独立 C++ worker 按检测到的相交面对局部选区，用 CGAL 重建选区内的交叠。要求输入能构成绕向一致的边流形网格。逐项校验原开边、补片边界、锐边和选区之外的面。与已测相交面相邻的近 180° 折返可作为缺陷处理。 |
 | `geogram_repair` | 近重合点焊接、移除重复面和修复局部拓扑。合并容差为包围盒最大跨度的 `1e-7`。 |
 | `occ_sew_faces` | 将三角面构造成平面 BRep 面并缝合近重合边。缝合容差为包围盒最大跨度的 `2e-6`。 |
 | `occ_shape_fix` | 修复缝合后的 BRep、合并共面区域并重新三角化，允许边界缝合改变原有三角形分割。验证 BRep 和两向表面偏差，可在扩展配方中使用。 |
+
+### 逐步接入新的 C++ 算子
+
+1. 在相应的 C++ worker 实现单一几何操作，沿用 `protocol.hpp` 的网格读写，定义几何前置条件、可预期的修改和失败信息。在 worker 的 `--capabilities` 输出中列出新操作。
+2. 在 `mcp_servers/native_backend.py` 的 `NATIVE_SPECS` 添加操作名、后端和说明，新项使用 `requires_advertisement=True`。模型只会收到当前已安装 worker 支持的选项，旧二进制继续提供其已有工具。
+3. MCP 服务为发现的算子注册同名工具，配方 schema 从描述表接收这些操作。需要作为独立候选直接推荐给 Planner 时，在工作流中提供对应的几何证据。每一步使用相同的快照接口，也可以把多步组合为一次隔离试跑。
+4. 重新编译后检查 `--capabilities`，测试单步的几何变化、失败前置条件、配方注册和二档复验。旧 worker 也应继续通过兼容性测试。
+
+例如面对同时有绕向冲突和精确重合缝的输入，Planner 可以分别选择 `cgal_orient_soup` 和 `cgal_stitch_borders`，观察中间结果后继续规划，或提出同样的两步 MCP 配方。部署的新 C++ 实现通过构建流程接入，Planner 在运行时选择和组合已接入的操作。
+
+对已定位的局部相交，Planner 可提议 `{"steps":[{"op":"cgal_rebuild_intersection_patch","rings":2,"sharp_angle":60}]}`，也可在同一配方前面先加入修复拓扑的算子。邻域按中间网格的实测相交面自动选择。`rings` 的取值为 0–3，`sharp_angle` 为 20–80 度。选区过大、局部重建未减少自交或输出改变受保护的区域时，worker 会将具体原因反馈给 Planner。注册后仍走原有的 Executor 授权与独立验收。
+
+当原生 worker 支持种子选区时，Planner 还可从当前快照的相交证据选择 `seed_face`，只尝试与该面相交的邻域。带种子的算子须是配方第一步，且面编号必须出现在当前快照的实测相交对中。拓扑改变后需要重新定位种子。
+
+### 让 Planner 直接调用依赖库函数
+
+本地 Linux 容器镜像可用时，双模型 Planner 可以提交 `extension.source_tool`，包含 `language`、`code` 和 `purpose`。Python 实现 `repair(points, faces)` 并返回两个 NumPy 数组。C++ 实现 `MeshData repair(const MeshData& mesh)`，使用 `protocol.hpp` 的三角网格类型。可调用镜像内安装的几何库提供的函数，新函数无需逐项登记为算子。编译和运行只在容器内发生。函数和版本取决于镜像实际安装的依赖。
+
+```powershell
+docker build -f mcp_servers/source_sandbox/Dockerfile -t mesh-repair-source:local .
+```
+
+```toml
+[source_tools]
+image = "mesh-repair-source:local"
+```
+
+Windows 已编译的原生 worker 继续用 MSVC 和 vcpkg。源码扩展使用本地 Docker 默认 context 和带版本协议标签的 Linux 镜像。扩展 worker 沿用 MCP 注册流程，以 `ext_*` 名称对外提供绑定当前快照的工具，并在收到 MCP 调用后把源码和快照交给容器。容器使用断网、只读根文件系统、非特权用户及临时工作目录，并限制时间、内存、进程数和输出量。生成工具的版本绑定源码和镜像 ID，成功的源码与原配方一并记录。候选还要通过缺陷计数和表面保真度检查，Executor 授权后才被采用。运行摘要中的 `source_tools` 会记录可用状态。容器不可用时，Planner 仍可使用已注册的几何算子。 [Docker 容器参数](https://docs.docker.com/reference/cli/docker/container/run/)
 
 TetGen 用于第三档验收，是独立的可选可执行文件，不在上表中。conda-forge 的 win-64 包自带 `Library\bin\tetgen.exe`，`libtet.a` 和 `tet.lib` 只在需要链接时才有用。
 

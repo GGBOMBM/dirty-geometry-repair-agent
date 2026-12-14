@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+import tempfile
 from contextlib import AsyncExitStack, nullcontext, suppress
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from mcp.client.stdio import stdio_client
 
 from mcp_servers.extensions import Recipe
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
+from mcp_servers.source_tools import SourceRecipe
 from mcp_servers.surface_program import SurfaceProgram
 from storage.snapshots import Snapshots
 
@@ -205,12 +207,22 @@ class ExecutionAgent:
             raise RuntimeError(str(response.content))
         return response.structuredContent
 
-    async def probe_extension(self, recipe: Recipe | SurfaceProgram, artifact: str) -> dict:
-        return await self._call_tool('mcp_servers.extension_worker', recipe.name, artifact,
-                                     [artifact, json.dumps(recipe.payload()),
-                                      '--native-dir', str(self.native_dir),
-                                      '--native-timeout', str(self.native_timeout),
-                                      *(['--native-wsl', self.native_wsl] if self.native_wsl else [])])
+    async def probe_extension(self, recipe: Recipe | SurfaceProgram | SourceRecipe, artifact: str, *,
+                              source_image: str | None = None) -> dict:
+        timeout = max(.1, self.timeout - 7) if isinstance(recipe, SourceRecipe) else self.native_timeout
+        options = ['--native-dir', str(self.native_dir), '--native-timeout', str(timeout),
+                   *(['--native-wsl', self.native_wsl] if self.native_wsl else [])]
+        payload = json.dumps(recipe.payload())
+        if isinstance(recipe, SourceRecipe):
+            if source_image is None:
+                raise ValueError("Source extension requires a sandbox image")
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "source-recipe.json"
+                path.write_text(payload, encoding="utf-8")
+                return await self._call_tool('mcp_servers.extension_worker', recipe.name, artifact,
+                                             [artifact, '--recipe-file', str(path), '--source-image', source_image,
+                                              *options])
+        return await self._call_tool('mcp_servers.extension_worker', recipe.name, artifact, [artifact, payload, *options])
 
     async def _call_tool(self, module: str, action: str, artifact: str, options: list[str]) -> dict:
         parameters = StdioServerParameters(

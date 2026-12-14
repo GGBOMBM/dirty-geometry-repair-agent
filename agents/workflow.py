@@ -7,6 +7,7 @@ import heapq
 import json
 import re
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import islice
@@ -23,12 +24,14 @@ from geometry.planar_caps import horizontal_patch_replacements, planar_cap_repla
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
 from mcp_servers.extensions import MAX_STEPS, MAX_TOLERANCE, NATIVE_OPERATORS, OPERATORS, Recipe, boundary_matches
-from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, discover_native
-from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS
+from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, PATCH_REBUILD, PATCH_SEED_FACE, discover_native
+from mcp_servers.source_tools import MAX_SOURCE, SourceRecipe, SourceSandbox
+from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS, SurfaceProgram
 from mcp_servers.tools import tool_versions
 from storage.embedding import BgeM3, diagnosis_text
-from storage.journal import VALIDATOR, CaseCandidate, Journal
+from storage.journal import VALIDATOR, CaseCandidate, Journal, case_profile
 from storage.snapshots import Snapshots
+from storage.tool_catalog import mesh_identity
 
 from .diagnosis import analyze_causes
 from .executor import ChatExecutor, ExecutionAgent
@@ -131,7 +134,7 @@ class RepairRun:
                  *, model_planner: ChatPlanner | None = None, native_dir: Path = DEFAULT_NATIVE_DIR,
                  native_wsl: str | None = None, semantic: BgeM3 | None = None,
                  model_executor: ChatExecutor | None = None, economy: bool = False,
-                 max_deviation: float | None = DEFAULT_TOLERANCE):
+                 max_deviation: float | None = DEFAULT_TOLERANCE, source_sandbox: SourceSandbox | None = None):
         self.journal = journal
         self.snapshots = snapshots
         self.target = target
@@ -167,12 +170,16 @@ class RepairRun:
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
+        self.source_sandbox = source_sandbox
+        self.source_image = source_sandbox.image_id if source_sandbox else None
         self.versions.update({name: tool.version for name, tool in self.native_tools.items()})
         self.diagnostics = {}
         self.intersection_pairs = {}
         self.localizations = {}
         self.replayed_case = None
         self.root_artifact: str | None = None
+        self.mesh_identities: dict[str, str] = {}
+        self.tool_trial: dict | None = None
         self.deviations: dict[str, dict] = {}
         # The tiers judge topology only, so a rebuild can reach tier 2 while no
         # longer describing the input. None disables the gate.
@@ -298,6 +305,28 @@ class RepairRun:
         self.journal.analysis(self.id, node.id, analysis)
         return analysis
 
+    def tool_scope(self, node: Node, analysis: dict | None = None) -> str:
+        if analysis is None:
+            analysis = analyze_causes(self.localize_node(node))
+        return json.dumps([case_profile(analysis), [bool(getattr(node.diagnostics, field)) for field in DEFECTS]],
+                          separators=(",", ":"))
+
+    def released_tools(self, node: Node, analysis: dict | None = None):
+        return [candidate for candidate in self.journal.tools.active_for(self.tool_scope(node, analysis), VALIDATOR)
+                if self.is_compatible_extension(candidate.action())]
+
+    def remember_recipe(self, parent: Node, recipe: Recipe | SurfaceProgram | SourceRecipe) -> str | None:
+        if isinstance(recipe, Recipe) and any(op == PATCH_REBUILD and len(options) == 3
+                                             for op, options in recipe.steps):
+            return None
+        origins = {self.root_artifact or parent.artifact, parent.artifact}
+        for artifact in origins - self.mesh_identities.keys():
+            self.mesh_identities[artifact] = mesh_identity(self.snapshots.load(artifact))
+        return self.journal.tools.propose(
+            {"name": recipe.name, "version": recipe.version, "extension": recipe.payload()},
+            self.tool_scope(parent), VALIDATOR, (self.mesh_identities[artifact] for artifact in origins), self.id,
+        )
+
     def eligible_actions(self, parent: Node, analysis: dict) -> list[str]:
         """Every tool whose own precondition can hold on this snapshot.
 
@@ -324,7 +353,15 @@ class RepairRun:
                     native.append("occ_shape_fix")
             if d.self_intersections:
                 native.append("cgal_remove_self_intersections")
+                if (self.model_planner is not None and analysis["same_component_pairs"]
+                        and not (d.reversed_edges or d.nonmanifold_edges or d.degenerate_faces or d.duplicate_faces)):
+                    native.append(PATCH_REBUILD)
             native.extend(("cgal_repair_soup", "geogram_repair"))
+            if self.model_planner is not None:
+                if d.reversed_edges:
+                    native.append("cgal_orient_soup")
+                if d.open_edges and any(region.get("coincident_boundary_edges") for region in analysis["regions"]):
+                    native.append("cgal_stitch_borders")
         # Native tools act before the general Manifold fallback.
         index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
         actions[index:index] = [name for name in native if name in self.native_tools]
@@ -424,16 +461,36 @@ class RepairRun:
     async def replay_cases(self, state: SearchState) -> SearchState:
         root, best = state["root"], state["best"]
         frontier = state["frontier"].copy()
+        if self.tool_trial:
+            name = await self.stage_extension(root, self.tool_trial["extension"], automatic=True)
+            if name is None:
+                self.attempts[(root.artifact, self.tool_trial["name"])] = None
+            else:
+                node = await self.step(root, name, "tool_trial")
+                if node is not None:
+                    if self.acceptable(node):
+                        return {"winner": node}
+                    rank = self.planner.priority(node)
+                    heapq.heappush(frontier, (rank, node.id, node))
+                    if rank < self.planner.priority(best):
+                        best = node
         analysis = self.analyze_node(root, self.localize_node(root)) if self.semantic or self.dual_agents else None
+        released = self.released_tools(root, analysis) if self.dual_agents else []
+
+        def reusable(action):
+            return any(candidate.matches(action) for candidate in released)
+
         cases = self.journal.retrieve(
-            root.diagnostics, self.target, self.versions, semantic=self.semantic, analysis=analysis,
-            compatible_extension=self.is_compatible_extension if self.dual_agents else None,
+            root.diagnostics, self.target, {name: version for name, version in self.versions.items()
+                                            if not name.startswith("ext_")},
+            semantic=self.semantic, analysis=analysis,
+            compatible_extension=reusable if self.dual_agents else None,
         )
         if self.dual_agents:
             allowed = set(self.eligible_actions(root, analysis))
             hints = []
             for score, case_id, trace in cases:
-                if trace[0]["name"] not in allowed and not self.is_compatible_extension(trace[0]):
+                if trace[0]["name"] not in allowed and not reusable(trace[0]):
                     continue
                 hint = {"run_id": case_id, "similarity": score,
                         "actions": [step["name"] for step in trace]}
@@ -506,7 +563,7 @@ class RepairRun:
                 if (artifact, name) in self.extensions}
 
     def is_compatible_extension(self, action: dict) -> bool:
-        return compatible_extension(action, self.native_registry)
+        return compatible_extension(action, self.native_registry, source_image=self.source_image)
 
     def find_extension_evidence(self, parent: Node, include_horizontal: bool = False) -> dict:
         diagnostics = parent.diagnostics
@@ -540,8 +597,9 @@ class RepairRun:
 
     async def stage_extension(self, parent: Node, proposal: object, *, automatic: bool = False) -> str | None:
         details = {"snapshot_node": parent.id, "attempt": self.extension_proposals,
-                   "source": "economy" if automatic else "planner"}
+                   "source": "tool_trial" if self.tool_trial else "economy" if automatic else "planner"}
         started = perf_counter()
+        validated_output = False
         if not automatic and self.extension_proposals >= MAX_PROPOSALS:
             # Nothing was attempted, so this is not a recipe failure and must not
             # be reported back to the planner as one.
@@ -552,8 +610,14 @@ class RepairRun:
             if not automatic:
                 self.extension_proposals += 1
             details["attempt"] = self.extension_proposals
-            recipe = Recipe.parse(proposal, self.native_registry)
+            recipe = Recipe.parse(proposal, self.native_registry, source_image=self.source_image)
             details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
+            if isinstance(recipe, Recipe):
+                op, options = recipe.steps[0]
+                if op == PATCH_REBUILD and len(options) == 3 and not any(
+                    options[2] in pair for pair in self.intersection_pairs[parent.artifact]
+                ):
+                    raise ValueError("Seed face must occur in the measured intersection samples of this snapshot")
             key = (parent.artifact, recipe.name)
             existing_version = self.versions.get(recipe.name)
             if existing_version is not None and existing_version != recipe.version:
@@ -561,21 +625,45 @@ class RepairRun:
             if key in self.probed_extensions:
                 raise ValueError("This recipe has already been proposed for the snapshot")
             self.probed_extensions.add(key)
-            result = await self.executor.probe_extension(recipe, parent.artifact)
+            if isinstance(recipe, SourceRecipe):
+                result = await self.executor.probe_extension(recipe, parent.artifact, source_image=self.source_image)
+            else:
+                result = await self.executor.probe_extension(recipe, parent.artifact)
             if result.get("version") != recipe.version:
                 raise ValueError("Unexpected extension worker version")
             if 'failure' in result:
                 failure = result['failure']
                 if not isinstance(failure, str) or failure not in PROGRAM_FAILURES:
                     raise ValueError('Unexpected surface program failure status')
+                validated_output = True
                 details['failure_code'] = failure
                 raise ValueError(PROGRAM_FAILURES[failure])
             output = result["artifact"]
             after, _, _ = await asyncio.to_thread(self.validate, output)
+            validated_output = True
             details["after"] = after.report()
+            face_losses = result.get("face_losses", {})
+            if face_losses:
+                details["step_face_losses"] = face_losses
+            explained_face_loss = face_losses.get("remove_flaps", 0)
+            if after.self_intersections < parent.diagnostics.self_intersections:
+                # The patch worker checks the output's outside faces and protected
+                # segments before it can report any local face replacement.
+                explained_face_loss += face_losses.get(PATCH_REBUILD, 0)
             equivalent_surface = False
-            if (isinstance(recipe, Recipe) and any(op == "occ_shape_fix" for op, _ in recipe.steps)
-                    and after.faces < parent.diagnostics.faces):
+            contains_shape_fix = isinstance(recipe, Recipe) and any(op == "occ_shape_fix" for op, _ in recipe.steps)
+            union_loss = face_losses.get("manifold_union_components", 0)
+            check_equivalence = contains_shape_fix or bool(face_losses.get("manifold_merge"))
+            if isinstance(recipe, SourceRecipe):
+                deviation = await asyncio.to_thread(
+                    surface_deviation, self.snapshots.load(parent.artifact), self.snapshots.load(output)
+                )
+                details["probe_fidelity"] = deviation
+                limit = self.max_deviation if self.max_deviation is not None else DEFAULT_TOLERANCE
+                if deviation.get("status") != "measured" or deviation["agreement_max"] > limit:
+                    raise ValueError("Source extension exceeded the surface fidelity limit")
+                equivalent_surface = deviation["symmetric_max"] <= limit
+            if after.faces < parent.diagnostics.faces and (check_equivalence or union_loss):
                 deviation = await asyncio.to_thread(
                     surface_deviation, self.snapshots.load(parent.artifact), self.snapshots.load(output)
                 )
@@ -583,15 +671,30 @@ class RepairRun:
                 limit = DEFAULT_TOLERANCE if self.max_deviation is None else min(
                     DEFAULT_TOLERANCE, self.max_deviation
                 )
-                equivalent_surface = deviation.get("status") == "measured" and deviation["symmetric_max"] <= limit
-            check_improvement(parent.diagnostics, after, equivalent_surface=equivalent_surface)
+                if deviation.get("status") == "measured":
+                    equivalent_surface = check_equivalence and deviation["symmetric_max"] <= limit
+                    # A Boolean union may erase interior surfaces, but its new exterior
+                    # must remain on the old surface and qualify as a closed valid mesh.
+                    if after.tier == 2 and deviation["repaired_to_source_max"] <= limit:
+                        explained_face_loss += union_loss
+            check_improvement(parent.diagnostics, after, equivalent_surface=equivalent_surface,
+                              explained_face_loss=explained_face_loss)
             probe_ms = round((perf_counter() - started) * 1000)
         except Exception as exc:
+            if self.tool_trial and (not validated_output or not isinstance(exc, ValueError)):
+                raise
             reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
             rejected = {**details, "status": "extension_rejected", "reason": reason}
-            self.feedback.append(rejected)
+            feedback = rejected.copy()
+            if "source_tool" in feedback:
+                feedback["source_tool"] = {key: value for key, value in feedback["source_tool"].items() if key != "code"}
+            self.feedback.append(feedback)
             self.journal.agent_event(self.id, parent.id, "extension_rejected", rejected)
             return None
+        if not automatic:
+            candidate_id = self.remember_recipe(parent, recipe)
+            if candidate_id:
+                details["tool_candidate_id"] = candidate_id
         self.extensions[key] = StagedExtension(recipe, output, probe_ms, after)
         self.versions[recipe.name] = recipe.version
         self.journal.agent_event(self.id, parent.id, "extension_registered", {
@@ -611,6 +714,7 @@ class RepairRun:
         regions = analysis['regions']
         compact = {**analysis, 'regions': [{key: region[key] for key in ('region_id', 'kind', 'face_count')}
                                            for region in regions[:6]], 'findings': analysis['findings'][:6]}
+        released = self.released_tools(parent, analysis)
         while candidates or self.extension_proposals < MAX_PROPOSALS or retry_extension or observations:
             if self.model_calls >= model.config.max_calls:
                 reason = "Planner model call budget exhausted"
@@ -633,6 +737,11 @@ class RepairRun:
                 context['inspection_available'] = sorted({region['kind'] for region in regions})
             evidence = {}
             if self.extension_proposals < MAX_PROPOSALS:
+                context["validated_tool_versions"] = bounded_entries(
+                    [{"candidate_id": item.id, **item.action()} for item in reversed(released)
+                     if (parent.artifact, item.name) not in self.probed_extensions],
+                    FEEDBACK_BUDGET_BYTES, 3,
+                )
                 try:
                     evidence = await asyncio.to_thread(self.find_extension_evidence, parent, True)
                 except Exception as exc:
@@ -648,6 +757,16 @@ class RepairRun:
                         "same_component_intersection_samples": analysis["same_component_pairs"],
                         "cross_component_intersection_samples": analysis["cross_component_pairs"],
                     }
+                patch_tool = self.native_tools.get(PATCH_REBUILD)
+                if (patch_tool and PATCH_SEED_FACE in patch_tool.capabilities
+                        and not (d.nonmanifold_edges or d.reversed_edges or d.duplicate_faces or d.degenerate_faces)):
+                    pairs = self.intersection_pairs[parent.artifact]
+                    incidence = Counter(face for pair in pairs for face in pair)
+                    seed_faces = sorted(incidence, key=lambda face: (incidence[face], face))[:8]
+                    if seed_faces:
+                        evidence["local_rebuild_seeds"] = [
+                            {"seed_face": face, "sampled_intersection_pairs": incidence[face]} for face in seed_faces
+                        ]
                 context.update(
                     extension_operators={name: description for name, description in OPERATORS.items()
                                          if name not in NATIVE_OPERATORS or name in self.native_registry},
@@ -657,6 +776,11 @@ class RepairRun:
                 )
                 if evidence.get('surface_program_patches'):
                     context['program_operators'] = PROGRAM_OPERATORS
+                if self.source_sandbox:
+                    context['source_tool_environment'] = {
+                        'languages': ['python', 'cpp'], 'max_code_characters': MAX_SOURCE,
+                        'libraries': self.source_sandbox.libraries,
+                    }
             descriptions = self.extension_descriptions(parent.artifact, candidates)
             if descriptions:
                 context["extension_tools"] = descriptions
@@ -941,7 +1065,9 @@ class RepairRun:
         graph.add_conditional_edges("execute_action", next_action, [END, "execute_action", "select_snapshot"])
         return graph.compile()
 
-    async def search(self, artifact: str, source: str, origin=None) -> tuple[Node | None, Node]:
+    async def search(self, artifact: str, source: str, origin=None, *,
+                     tool_trial: dict | None = None) -> tuple[Node | None, Node]:
+        self.tool_trial = tool_trial
         with self.journal.db:
             self.journal.db.execute(
                 "INSERT INTO runs (id, source, target, status, winner, source_run, source_node, started_at) "

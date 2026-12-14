@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+import sys
 import tempfile
 import unittest
 from contextlib import closing
@@ -13,7 +14,14 @@ from agents.executor import ChatExecutor, ExecutionAgent
 from agents.planner import ChatPlanner, PlannerConfig
 from agents.workflow import RepairRun
 from geometry.mesh import Mesh, inspect
-from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, _only_reindexed, discover_native
+from mcp_servers.native_backend import (
+    DEFAULT_NATIVE_DIR,
+    PATCH_REBUILD,
+    PATCH_SEED_FACE,
+    NativeTool,
+    _only_reindexed,
+    discover_native,
+)
 from storage.journal import Journal
 from storage.snapshots import Snapshots
 
@@ -131,6 +139,21 @@ class NativeRegistryTests(unittest.TestCase):
         for action in NATIVE_ACTIONS:
             self.assertIn(action, TOOL_DESCRIPTIONS, action)
 
+    def test_optional_cgal_operations_require_worker_advertisement(self):
+        suffix = ".exe" if sys.platform == "win32" else ""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / f"mesh_repair_cgal{suffix}").write_bytes(b"legacy worker fixture")
+            with patch("mcp_servers.native_backend._advertised_actions", return_value=frozenset()):
+                self.assertIn("cgal_repair_soup", discover_native(root, None, 20))
+                self.assertNotIn("cgal_stitch_borders", discover_native(root, None, 20))
+            with patch("mcp_servers.native_backend._advertised_actions",
+                       return_value=frozenset({"cgal_stitch_borders", "unknown_action"})):
+                available = discover_native(root, None, 20)
+            self.assertIn("cgal_stitch_borders", available)
+            self.assertNotIn("cgal_orient_soup", available)
+            self.assertNotIn("unknown_action", available)
+
 
 class NativeRecipeTests(unittest.TestCase):
     """Native workers must be composable, not only callable one at a time."""
@@ -162,6 +185,110 @@ class NativeRecipeTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             Recipe.parse({"steps": [{"op": "occ_sew_faces"}, {"op": "cgal_repair_soup"}]}, {})
+
+    def test_local_reconstruction_recipe_has_bounded_versioned_options(self):
+        from mcp_servers.extensions import Recipe
+
+        registry = {PATCH_REBUILD: (None, "cgal-patch:1")}
+        p = {"steps": [{"op": PATCH_REBUILD, "rings": 1, "sharp_angle": 65}]}
+        recipe = Recipe.parse(p, registry)
+        self.assertEqual(recipe.payload(), p)
+        self.assertNotEqual(Recipe.parse({"steps": [{"op": PATCH_REBUILD}]}, registry).name, recipe.name)
+        for key, invalid in (("rings", -1), ("rings", 4), ("sharp_angle", 81), ("sharp_angle", "65"),
+                             ("seed_face", -1), ("command", "other")):
+            with self.subTest(key=key, invalid=invalid), self.assertRaises(ValueError):
+                Recipe.parse({"steps": [{**p["steps"][0], key: invalid}]}, registry)
+        seeded = {**p["steps"][0], "seed_face": 5}
+        with self.assertRaisesRegex(ValueError, "installed CGAL patch worker"):
+            Recipe.parse({"steps": [seeded]}, registry)
+        worker = NativeTool(PATCH_REBUILD, (), "test", 15, frozenset({PATCH_SEED_FACE}))
+        registry[PATCH_REBUILD] = (worker, worker.version)
+        self.assertEqual(Recipe.parse({"steps": [seeded]}, registry).payload(), {"steps": [seeded]})
+        with self.assertRaisesRegex(ValueError, "first recipe step"):
+            Recipe.parse({"steps": [{"op": "orient"}, seeded]}, registry)
+
+    def test_local_reconstruction_reports_mcp_precondition_back_to_planner(self):
+        if PATCH_REBUILD not in discover_native(DEFAULT_NATIVE_DIR, None, 30):
+            self.skipTest("CGAL local reconstruction worker has not been built")
+
+        config = PlannerConfig("http://localhost:1/v1", "test-model", "test-key", max_calls=2)
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+
+        def plan(_prompt, context):
+            self.assertIn(PATCH_REBUILD, context["extension_operators"])
+            if context["feedback"]:
+                self.assertIn("no intersecting faces", context["feedback"][-1]["reason"])
+                return {"actions": ["fill_small_holes"], "diagnosis": "Missing triangular face", "reason": "Fill loop"}
+            return {"actions": [], "diagnosis": "Test whether local reconstruction applies", "reason": "Probe local patch",
+                    "extension": {"steps": [{"op": PATCH_REBUILD, "rings": 1, "sharp_angle": 65}]}}
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            snapshots = Snapshots(Path(directory))
+            run = RepairRun(Journal(db), snapshots, 2, 4, 30, None, model_planner=planner, model_executor=executor)
+            with patch.object(planner, "complete", side_effect=plan), patch.object(
+                executor, "complete", return_value={"action": "fill_small_holes", "reason": "Boundary loop was verified"}
+            ):
+                winner, _ = asyncio.run(run.search(snapshots.save(Mesh(POINTS, FACES[:-1])), "open tetrahedron"))
+            self.assertIsNotNone(winner)
+            self.assertEqual(winner.tier, 2)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM agent_events WHERE stage = 'extension_rejected'"
+            ).fetchone(), (1,))
+
+    def test_planner_registers_local_reconstruction_that_preserves_box_walls(self):
+        tool = discover_native(DEFAULT_NATIVE_DIR, None, 30).get(PATCH_REBUILD)
+        if not tool or PATCH_SEED_FACE not in tool.capabilities:
+            self.skipTest("The seeded CGAL local reconstruction worker has not been built")
+
+        n = 9
+        top = np.array([(x, y, 1.) for y in range(n) for x in range(n)])
+        faces = []
+        for y in range(n - 1):
+            for x in range(n - 1):
+                a = y * n + x
+                faces.extend(([a, a + 1, a + n + 1], [a, a + n + 1, a + n]))
+        rim = [*range(n), *(y * n + n - 1 for y in range(1, n)),
+               *((n - 1) * n + x for x in reversed(range(n - 1))), *(y * n for y in reversed(range(1, n - 1)))]
+        bottom = top[rim].copy()
+        bottom[:, 2] = 0
+        points = np.vstack((top, bottom, [4., 4., 0.]))
+        for j, a in enumerate(rim):
+            k = (j + 1) % len(rim)
+            b, low_a, low_b = rim[k], n * n + j, n * n + k
+            faces.extend(([b, a, low_a], [b, low_a, low_b], [low_b, low_a, len(points) - 1]))
+        points[4 * n + 4] += [1.35, .07, 0]
+        mesh = Mesh(points, np.array(faces))
+
+        def walls_and_floor(m):
+            return {tuple(sorted(map(tuple, triangle))) for triangle in m.points[m.faces] if (triangle[:, 2] == 0).any()}
+
+        proposal = {"steps": [{"op": PATCH_REBUILD, "rings": 1, "sharp_angle": 60, "seed_face": 74}]}
+        config = PlannerConfig("http://localhost:1/v1", "test-model", "test-key", max_calls=1)
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+
+        def plan(_prompt, context):
+            self.assertIn(PATCH_REBUILD, context["candidate_tools"])
+            self.assertTrue(context["extension_evidence"]["local_rebuild_seeds"])
+            return {"actions": [], "diagnosis": "Folded patch on an otherwise closed box",
+                    "reason": "Rebuild the folded patch and preserve the outline", "extension": proposal}
+
+        def dispatch(_prompt, context):
+            name, tool = next(iter(context["proposed_tools"].items()))
+            self.assertEqual(tool["verified_geometry"]["tier"], 2)
+            return {"action": name, "reason": "The probe removed the crossing"}
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            snapshots = Snapshots(Path(directory))
+            run = RepairRun(Journal(db), snapshots, 2, 4, 30, None, model_planner=planner, model_executor=executor)
+            with patch.object(planner, "complete", side_effect=plan), patch.object(
+                executor, "complete", side_effect=dispatch
+            ):
+                winner, root = asyncio.run(run.search(snapshots.save(mesh), "folded box top"))
+            self.assertGreater(root.diagnostics.self_intersections, 0)
+            self.assertIsNotNone(winner)
+            self.assertEqual(winner.trace[-1]["extension"], proposal)
+            self.assertEqual(winner.tier, 2)
+            self.assertEqual(walls_and_floor(snapshots.load(winner.artifact)), walls_and_floor(mesh))
 
     def test_a_composed_recipe_runs_against_real_workers(self):
         from mcp_servers.extensions import Recipe
@@ -217,3 +344,53 @@ class NativeRecipeTests(unittest.TestCase):
             self.assertEqual(db.execute(
                 "SELECT COUNT(*) FROM agent_events WHERE stage = 'extension_registered'"
             ).fetchone(), (1,))
+
+    def test_cgal_orientation_and_stitching_run_separately_and_as_a_planner_recipe(self):
+        actions = ["cgal_orient_soup", "cgal_stitch_borders"]
+        backends = discover_native(DEFAULT_NATIVE_DIR, None, 30)
+        if not set(actions) <= backends.keys():
+            self.skipTest("The CGAL worker with separately advertised seam operators has not been built")
+
+        faces = FACES.copy()
+        points = np.vstack((POINTS, POINTS[faces[-1]]))
+        faces[-1] = [4, 5, 6]
+        faces[1] = faces[1, ::-1]
+        mesh = Mesh(points, faces)
+        proposal = {"steps": [{"op": name} for name in actions]}
+        config = PlannerConfig("http://localhost:1/v1", "test-model", "test-key", max_calls=2)
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+
+        def plan(_prompt, context):
+            self.assertTrue(set(actions) <= context["candidate_tools"].keys())
+            self.assertTrue(set(actions) <= context["extension_operators"].keys())
+            return {"actions": [], "diagnosis": "Exact border seam and a winding conflict",
+                    "reason": "Orient the crossing seam faces before stitching", "extension": proposal}
+
+        def dispatch(_prompt, context):
+            tool_name, tool = next(iter(context["proposed_tools"].items()))
+            self.assertEqual(tool["steps"], proposal["steps"])
+            return {"action": tool_name, "reason": "Probe confirmed a closed oriented shell"}
+
+        async def run_individual_tools(snapshots, artifact):
+            agent = ExecutionAgent(snapshots, 30)
+            try:
+                first = await agent.execute(actions[0], artifact)
+                intermediate = inspect(snapshots.load(first["artifact"]))
+                self.assertEqual((intermediate.faces, intermediate.open_edges, intermediate.reversed_edges), (4, 6, 0))
+                second = await agent.execute(actions[1], first["artifact"])
+                self.assertEqual(inspect(snapshots.load(second["artifact"])).tier, 2)
+            finally:
+                await agent.aclose()
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            snapshots = Snapshots(Path(directory))
+            artifact = snapshots.save(mesh)
+            asyncio.run(run_individual_tools(snapshots, artifact))
+            run = RepairRun(Journal(db), snapshots, 2, 3, 30, None, model_planner=planner, model_executor=executor)
+            with patch.object(planner, "complete", side_effect=plan), patch.object(
+                executor, "complete", side_effect=dispatch
+            ):
+                winner, _ = asyncio.run(run.search(artifact, "exact seam with winding conflict"))
+            self.assertIsNotNone(winner)
+            self.assertEqual((winner.tier, winner.diagnostics.faces), (2, 4))
+            self.assertEqual(winner.trace[-1]["extension"], proposal)

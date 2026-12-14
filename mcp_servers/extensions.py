@@ -10,16 +10,26 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 from scipy.spatial import cKDTree
 
-from geometry.mesh import Mesh, edges
+from geometry.mesh import Mesh, edges, inspect
 from geometry.planar_caps import retriangulate_horizontal_patch, retriangulate_planar_base
+from geometry.topology import face_components
 
-from .native_backend import DEFAULT_NATIVE_DIR, NATIVE_ACTIONS, discover_native
+from .native_backend import (
+    DEFAULT_NATIVE_DIR,
+    NATIVE_ACTIONS,
+    NATIVE_DESCRIPTIONS,
+    PATCH_REBUILD,
+    PATCH_SEED_FACE,
+    PatchOptions,
+    discover_native,
+)
+from .source_tools import SourceRecipe
 from .surface_program import SurfaceProgram
 from .tools import TOOLS, tool_versions
 
 MIN_TOLERANCE = 1e-9
 MAX_TOLERANCE = 2e-5
-MAX_STEPS = 3
+MAX_STEPS = 5
 
 NATIVE_OPERATORS = frozenset(NATIVE_ACTIONS)
 
@@ -43,6 +53,13 @@ OPERATORS = {
     "align_t_junction_seams": "Split boundary edges at existing vertices to match opposing edges.",
     "cleanup": "Merge exactly coincident vertices and remove duplicate and degenerate triangles.",
     "orient": "Correct winding across edges shared by two triangles.",
+    "fill_small_holes": "Fill isolated, consistently directed triangular or quadrilateral boundary loops.",
+    "remove_flaps": "Remove a face with two open edges attached to an edge shared by more than two faces.",
+    "manifold_merge": "Convert a candidate to a Manifold solid after resolving blockers with other steps.",
+    "manifold_union_components": (
+        "Boolean union of overlapping closed, outward-oriented components. Requires observed intersections "
+        "between distinct components and evidence that they should represent the same solid."
+    ),
     "retriangulate_planar_base": (
         "Replace overlapping triangles of a horizontal lowest-plane cap with a simple, verified rim. "
         "Requires consistent winding at the cap and preserves rim edges, vertex coordinates and triangle count."
@@ -52,24 +69,9 @@ OPERATORS = {
         "Preserves the consistently oriented rim, coordinates and face count. Use when the current snapshot "
         "reports horizontal_overlap_patches; it can also eliminate wall crossings caused by the overlap."
     ),
-    "cgal_duplicate_nonmanifold": (
-        "Split the edges and vertices shared by more than two faces so each sheet owns them. "
-        "Removes non-manifold edges at the cost of new boundary edges."
-    ),
-    "cgal_remove_self_intersections": (
-        "Cut the surface along its self-intersection curves and rebuild the patches. Needs a closed, "
-        "edge-manifold, consistently oriented surface and may move the surface where it overlapped."
-    ),
-    "cgal_fill_holes": "Triangulate separate, consistently wound boundary loops without coincident seams.",
-    "cgal_repair_soup": "Polygon-soup cleanup, orientation and exact border stitching.",
-    "geogram_repair": "Close-vertex welding, duplicate facet removal and local topology repair.",
-    "occ_sew_faces": "Sew the triangle soup as planar BRep faces and stitch close coincident seams.",
-    "occ_shape_fix": (
-        "Heal sewn planar BRep wires, unify coplanar faces and tessellate the result. "
-        "Can preserve seams when simple sewing changes triangle topology. Requires nondegenerate input "
-        "and a mesh within the two-way fidelity limit. It does not fill missing faces."
-    ),
+    **NATIVE_DESCRIPTIONS,
 }
+MESH_OPERATORS = tuple(name for name in OPERATORS if name not in {"weld_boundary_vertices", PATCH_REBUILD})
 
 
 def boundary_matches(mesh: Mesh, tolerance: float) -> tuple[dict[int, int], int, float]:
@@ -115,6 +117,18 @@ def weld_boundary_vertices(mesh: Mesh, tolerance: float) -> Mesh:
     return Mesh(mesh.points, remap[mesh.faces])
 
 
+def _check_union_evidence(mesh: Mesh) -> None:
+    pairs = []
+    inspect(mesh, intersection_pairs=pairs)
+    if not pairs:
+        raise ValueError("Component union needs evidence of a crossing between closed shells")
+    owner = np.empty(len(mesh.faces), dtype=np.intp)
+    for label, component in enumerate(face_components(edges(mesh.faces), range(len(mesh.faces)))):
+        owner[component] = label
+    if any(owner[a] == owner[b] for a, b in pairs):
+        raise ValueError("Component union cannot resolve a sampled same-shell intersection")
+
+
 class WeldStep(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
     op: Literal['weld_boundary_vertices']
@@ -123,26 +137,34 @@ class WeldStep(BaseModel):
 
 class MeshStep(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
-    op: Literal['align_t_junction_seams', 'cleanup', 'orient', 'retriangulate_planar_base',
-                'retriangulate_horizontal_patch', 'cgal_repair_soup', 'cgal_fill_holes',
-                'cgal_duplicate_nonmanifold', 'cgal_remove_self_intersections',
-                'geogram_repair', 'occ_sew_faces', 'occ_shape_fix']
+    op: Literal[*MESH_OPERATORS]
+
+
+class LocalPatchStep(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    op: Literal['cgal_rebuild_intersection_patch']
+    rings: Annotated[int, Field(ge=0, le=3)] = 2
+    sharp_angle: Annotated[int, Field(ge=20, le=80)] = 60
+    seed_face: Annotated[int, Field(ge=0, lt=100_000)] | None = None
 
 
 class RecipeInput(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
-    steps: Annotated[list[Annotated[WeldStep | MeshStep, Field(discriminator='op')]],
+    steps: Annotated[list[Annotated[WeldStep | LocalPatchStep | MeshStep, Field(discriminator='op')]],
                      Field(min_length=1, max_length=MAX_STEPS)]
 
 
 @dataclass(frozen=True)
 class Recipe:
-    steps: tuple[tuple[str, float | None], ...]
+    steps: tuple[tuple[str, float | PatchOptions | None], ...]
     name: str
     version: str
 
     @classmethod
-    def parse(cls, proposal: object, native: dict | None = None) -> "Recipe | SurfaceProgram":
+    def parse(cls, proposal: object, native: dict | None = None, *,
+              source_image: str | None = None) -> "Recipe | SurfaceProgram | SourceRecipe":
+        if isinstance(proposal, dict) and 'source_tool' in proposal:
+            return SourceRecipe.parse(proposal, source_image)
         if isinstance(proposal, dict) and 'program' in proposal:
             return SurfaceProgram.parse(proposal)
         try:
@@ -150,12 +172,23 @@ class Recipe:
         except ValueError as exc:
             # Validation errors may contain the raw, untrusted proposal.
             raise ValueError(f'Extension requires 1–{MAX_STEPS} supported operators with valid parameters') from exc
-        parsed = [(step.op, step.tolerance if isinstance(step, WeldStep) else None) for step in steps]
+        parsed = []
+        for index, step in enumerate(steps):
+            value = None
+            if isinstance(step, WeldStep):
+                value = step.tolerance
+            elif isinstance(step, LocalPatchStep):
+                value = (step.rings, step.sharp_angle)
+                if step.seed_face is not None:
+                    if index:
+                        raise ValueError("A seed face is scoped to the input snapshot and requires the first recipe step")
+                    value = (step.rings, step.sharp_angle, step.seed_face)
+            parsed.append((step.op, value))
         if len({op for op, _ in parsed}) != len(parsed):
             raise ValueError('Each step must use a distinct supported operator')
         needs_native = any(op in NATIVE_OPERATORS for op, _ in parsed)
         registry = (native_registry() if needs_native else {}) if native is None else native
-        if len(parsed) == 1 and (parsed[0][0] in TOOLS or parsed[0][0] in registry):
+        if len(parsed) == 1 and parsed[0][1] is None and (parsed[0][0] in TOOLS or parsed[0][0] in registry):
             raise ValueError("A single built-in operator must be selected by its existing tool name")
         versions = tool_versions()
         versions.update({name: tool_version for name, (_, tool_version) in registry.items()})
@@ -167,21 +200,35 @@ class Recipe:
         missing = [op for op, _ in parsed if op not in versions]
         if missing:
             raise ValueError(f'Operator is not available in this installation: {missing[0]}')
+        for op, value in parsed:
+            if (op == PATCH_REBUILD and len(value) == 3
+                    and PATCH_SEED_FACE not in getattr(registry[op][0], "capabilities", ())):
+                raise ValueError("The installed CGAL patch worker does not support seeded local reconstruction")
         dependencies = [versions[op] for op, _ in parsed]
         digest = sha256(json.dumps(["recipe-v1", parsed, dependencies]).encode()).hexdigest()
         return cls(tuple(parsed), f"ext_{digest[:20]}", f"recipe-v1:{digest}")
 
     def payload(self) -> dict:
-        return {"steps": [{"op": op} if tolerance is None else {"op": op, "tolerance": tolerance}
-                          for op, tolerance in self.steps]}
+        steps = []
+        for op, value in self.steps:
+            step = {"op": op}
+            if op == PATCH_REBUILD:
+                step.update(rings=value[0], sharp_angle=value[1])
+                if len(value) == 3:
+                    step["seed_face"] = value[2]
+            elif value is not None:
+                step["tolerance"] = value
+            steps.append(step)
+        return {"steps": steps}
 
-    def apply(self, mesh: Mesh, native: dict | None = None) -> Mesh:
+    def apply(self, mesh: Mesh, native: dict | None = None, *, face_losses: dict[str, int] | None = None) -> Mesh:
         needs_native = any(op in NATIVE_OPERATORS for op, _ in self.steps)
         registry = (native_registry() if needs_native else {}) if native is None else native
-        for index, (op, tolerance) in enumerate(self.steps, start=1):
+        for index, (op, value) in enumerate(self.steps, start=1):
+            before_faces = len(mesh.faces)
             try:
                 if op == "weld_boundary_vertices":
-                    mesh = weld_boundary_vertices(mesh, tolerance)
+                    mesh = weld_boundary_vertices(mesh, value)
                 elif op == "retriangulate_planar_base":
                     mesh = retriangulate_planar_base(mesh)
                 elif op == 'retriangulate_horizontal_patch':
@@ -190,10 +237,14 @@ class Recipe:
                     if op not in registry:
                         raise ValueError("Native operator is unavailable")
                     tool, _ = registry[op]
-                    mesh = tool(mesh)
+                    mesh = tool(mesh, patch_options=value) if op == PATCH_REBUILD else tool(mesh)
                 else:
+                    if op == "manifold_union_components":
+                        _check_union_evidence(mesh)
                     operation, _ = TOOLS[op]
                     mesh = operation(mesh)
             except (RuntimeError, ValueError) as exc:
                 raise ValueError(f"Recipe step {index} ({op}) failed: {exc}") from exc
+            if face_losses is not None and len(mesh.faces) < before_faces:
+                face_losses[op] = before_faces - len(mesh.faces)
         return mesh

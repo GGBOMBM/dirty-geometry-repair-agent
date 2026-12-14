@@ -79,6 +79,10 @@ MeshData repair(const MeshData& input, const std::string& action) {
     if (action == "cgal_repair_soup") {
         PMP::repair_polygon_soup(points, faces);
         PMP::orient_polygon_soup(points, faces);
+    } else if (action == "cgal_orient_soup") {
+        // Expose orientation by itself so a recipe can inspect, split or stitch
+        // afterward without the combined soup tool welding the vertices first.
+        PMP::orient_polygon_soup(points, faces);
     } else if (action == "cgal_duplicate_nonmanifold") {
         // Split shared edges so each sheet owns its own copy, then re-orient: a
         // print model can have several surfaces glued along one edge.
@@ -98,7 +102,7 @@ MeshData repair(const MeshData& input, const std::string& action) {
     }
     Surface mesh;
     PMP::polygon_soup_to_polygon_mesh(points, faces, mesh);
-    if (action == "cgal_repair_soup") {
+    if (action == "cgal_repair_soup" || action == "cgal_stitch_borders") {
         PMP::stitch_borders(mesh);
     } else if (action == "cgal_fill_holes") {
         std::vector<Surface::Halfedge_index> cycles;
@@ -128,8 +132,12 @@ MeshData repair(const MeshData& input, const std::string& action) {
         PMP::experimental::remove_self_intersections(
             mesh.faces(), mesh,
             CGAL::parameters::number_of_iterations(kSelfIntersectionPasses));
-    } else {
+    } else if (action != "cgal_orient_soup") {
         throw std::runtime_error("Unknown CGAL operation");
+    }
+    if ((action == "cgal_orient_soup" || action == "cgal_stitch_borders")
+        && mesh.number_of_faces() != input.faces.size()) {
+        throw std::runtime_error("CGAL orientation and stitching must preserve the triangle count");
     }
     MeshData output;
     std::map<Surface::Vertex_index, std::size_t> indices;
@@ -152,4 +160,11 @@ MeshData repair(const MeshData& input, const std::string& action) {
     return output;
 }
 
-int main(int argc, char** argv) { return worker_main(argc, argv, repair); }
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--capabilities") {
+        std::cout << "cgal_repair_soup cgal_orient_soup cgal_stitch_borders cgal_fill_holes "
+                     "cgal_duplicate_nonmanifold cgal_remove_self_intersections\n";
+        return 0;
+    }
+    return worker_main(argc, argv, repair);
+}

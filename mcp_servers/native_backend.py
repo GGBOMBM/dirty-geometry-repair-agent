@@ -15,16 +15,59 @@ from geometry.localize import MAX_CGAL_HOLE_EDGES, boundary_regions, is_cgal_hol
 from geometry.mesh import Mesh, edges
 
 DEFAULT_NATIVE_DIR = Path(__file__).resolve().parents[1] / ".mesh-repair" / "native" / "bin"
-NATIVE_ACTIONS = {
-    "cgal_repair_soup": "cgal",
-    "cgal_fill_holes": "cgal",
-    "cgal_duplicate_nonmanifold": "cgal",
-    "cgal_remove_self_intersections": "cgal",
-    "geogram_repair": "geogram",
-    "occ_sew_faces": "occt",
-    "occ_shape_fix": "occt",
-}
 MAGIC = b"mesh-repair-v1"
+PATCH_REBUILD = "cgal_rebuild_intersection_patch"
+PATCH_SEED_FACE = "cgal_patch_seed_face"
+PatchOptions = tuple[int, int] | tuple[int, int, int]
+
+
+@dataclass(frozen=True)
+class NativeAction:
+    backend: str
+    description: str
+    requires_advertisement: bool = False
+
+
+NATIVE_SPECS = {
+    "cgal_repair_soup": NativeAction("cgal", "Polygon-soup cleanup, orientation and exact border stitching."),
+    "cgal_orient_soup": NativeAction(
+        "cgal",
+        "Orient a triangle soup without welding coincident vertices or filling holes. "
+        "May duplicate topology at nonmanifold joins. Use on winding conflicts before a later stitch.",
+        requires_advertisement=True,
+    ),
+    "cgal_stitch_borders": NativeAction(
+        "cgal",
+        "Stitch exactly coincident opposing borders in a consistently oriented polygon mesh. "
+        "Preserve positions and faces. Leaves genuine holes and near-but-distinct borders alone.",
+        requires_advertisement=True,
+    ),
+    "cgal_fill_holes": NativeAction(
+        "cgal", "Triangulate separate, consistently wound boundary loops without coincident seams.",
+    ),
+    "cgal_duplicate_nonmanifold": NativeAction(
+        "cgal", "Split shared edges and vertices so each sheet owns a copy. Preserves coordinates and may create openings.",
+    ),
+    "cgal_remove_self_intersections": NativeAction(
+        "cgal", "Cut and rebuild self-intersecting patches, including non-coplanar crossings. "
+        "Prefer a closed, edge-manifold, consistently oriented input. May change surface geometry.",
+    ),
+    PATCH_REBUILD: NativeAction(
+        "cgal_patch", "Rebuild a bounded neighborhood of intersecting faces in an oriented edge-manifold mesh. "
+        "Checks sharp edges and the patch perimeter and rejects changes outside the region. "
+        "A recipe can set rings (0–3, default 2) and sharp_angle (20–80 degrees, default 60).",
+        requires_advertisement=True,
+    ),
+    "geogram_repair": NativeAction("geogram", "Weld close vertices, remove duplicate facets and repair local topology."),
+    "occ_sew_faces": NativeAction("occt", "Sew triangular BRep faces across close coincident seams."),
+    "occ_shape_fix": NativeAction(
+        "occt", "Heal sewn BRep wires, unify coplanar regions and tessellate changed face topology within a "
+        "tight two-way fidelity bound. Use on seams that simple OCCT sewing cannot export as triangles.",
+        requires_advertisement=True,
+    ),
+}
+NATIVE_ACTIONS = {name: spec.backend for name, spec in NATIVE_SPECS.items()}
+NATIVE_DESCRIPTIONS = {name: spec.description for name, spec in NATIVE_SPECS.items()}
 
 
 def _ordered_surface(mesh: Mesh):
@@ -57,10 +100,13 @@ class NativeTool:
     command: tuple[str, ...]
     version: str
     timeout: float
+    capabilities: frozenset[str] = frozenset()
 
-    def __call__(self, mesh: Mesh) -> Mesh:
+    def __call__(self, mesh: Mesh, *, patch_options: PatchOptions | None = None) -> Mesh:
         if not (0 < len(mesh.points) <= 10_000_000 and 0 < len(mesh.faces) <= 20_000_000):
             raise ValueError("Mesh size is outside the native worker limits")
+        if self.action == PATCH_REBUILD and len(mesh.faces) > 100_000:
+            raise ValueError("Local reconstruction is limited to 100000 input faces")
         if self.action == "cgal_fill_holes":
             rings = [info for _, _, info in boundary_regions(edges(mesh.faces), mesh.points)]
             if not rings or not all(map(is_cgal_hole, rings)):
@@ -79,8 +125,9 @@ class NativeTool:
         stream.write(MAGIC + f" {len(mesh.points)} {len(mesh.faces)}\n".encode())
         np.savetxt(stream, normalized, fmt="%.17g")
         np.savetxt(stream, mesh.faces, fmt="%d")
+        options = [str(value) for value in patch_options] if patch_options is not None else []
         try:
-            result = subprocess.run([*self.command, self.action], input=stream.getvalue(),
+            result = subprocess.run([*self.command, self.action, *options], input=stream.getvalue(),
                                     capture_output=True, timeout=self.timeout)
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"{self.action} timed out after {self.timeout:g} seconds") from exc
@@ -119,39 +166,42 @@ class NativeTool:
         return mesh if _only_reindexed(mesh, candidate) else candidate
 
 
-def _occt_supports_shape_fix(command) -> bool:
+def _advertised_actions(command: tuple[str, ...]) -> frozenset[str]:
     try:
         result = subprocess.run([*command, "--capabilities"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and b"occ_shape_fix" in result.stdout.split()
+        return frozenset()
+    return frozenset(result.stdout.decode("ascii", errors="ignore").split()) if result.returncode == 0 else frozenset()
 
 
 def discover_native(directory: Path, wsl_distribution: str | None, timeout: float) -> dict[str, NativeTool]:
     directory = directory.resolve()
     backends = {}
-    for _action, backend in NATIVE_ACTIONS.items():
-        if backend not in backends:
-            name = f"mesh_repair_{backend}"
-            path = directory / (name + ".exe" if sys.platform == "win32" else name)
-            command = (str(path),)
-            if not path.is_file() and sys.platform == "win32":
-                path = directory / name
-                wsl = shutil.which("wsl.exe")
-                if wsl and path.is_file() and path.drive and len(path.drive) == 2:
-                    mounted = f"/mnt/{path.drive[0].lower()}/{path.relative_to(path.anchor).as_posix()}"
-                    distro = ("--distribution", wsl_distribution) if wsl_distribution else ()
-                    command = (wsl, *distro, "--exec", mounted)
-                else:
-                    continue
-            if not path.is_file():
+    advertised = {}
+    probed_backends = {spec.backend for spec in NATIVE_SPECS.values() if spec.requires_advertisement}
+    for backend in dict.fromkeys(NATIVE_ACTIONS.values()):
+        name = f"mesh_repair_{backend}"
+        path = directory / (name + ".exe" if sys.platform == "win32" else name)
+        command = (str(path),)
+        if not path.is_file() and sys.platform == "win32":
+            path = directory / name
+            wsl = shutil.which("wsl.exe")
+            if wsl and path.is_file() and path.drive and len(path.drive) == 2:
+                mounted = f"/mnt/{path.drive[0].lower()}/{path.relative_to(path.anchor).as_posix()}"
+                distro = ("--distribution", wsl_distribution) if wsl_distribution else ()
+                command = (wsl, *distro, "--exec", mounted)
+            else:
                 continue
-            with path.open("rb") as file:
-                digest = hashlib.file_digest(file, "sha256").hexdigest()
-            backends[backend] = (command, f"1:{backend}:{digest}")
-    tools = {action: NativeTool(action, *backends[backend], timeout)
-             for action, backend in NATIVE_ACTIONS.items() if backend in backends}
-    shape_fix = tools.get("occ_shape_fix")
-    if shape_fix and not _occt_supports_shape_fix(shape_fix.command):
-        del tools["occ_shape_fix"]
-    return tools
+        if not path.is_file():
+            continue
+        with path.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        backends[backend] = (command, f"1:{backend}:{digest}")
+        if backend in probed_backends:
+            advertised[backend] = _advertised_actions(command)
+    return {
+        action: NativeTool(action, *backends[spec.backend], timeout, advertised.get(spec.backend, frozenset()))
+        for action, spec in NATIVE_SPECS.items()
+        if spec.backend in backends
+        and (not spec.requires_advertisement or action in advertised[spec.backend])
+    }

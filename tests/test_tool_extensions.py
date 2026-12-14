@@ -5,8 +5,10 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import meshio
 import numpy as np
 from test_mesh_repair import FACES, POINTS
 
@@ -18,6 +20,7 @@ from geometry.planar_caps import horizontal_patch_replacements, planar_cap_repla
 from mcp_servers.extensions import Recipe, boundary_matches
 from storage.journal import Journal
 from storage.snapshots import Snapshots
+from storage.tool_trials import evaluate
 
 
 def split_seam() -> Mesh:
@@ -36,6 +39,52 @@ def overlapping_base() -> Mesh:
 
 
 class ToolExtensionTests(unittest.TestCase):
+    def test_planner_composes_five_steps_with_flap_removal_and_manifold(self):
+        faces = FACES[:-1].copy()
+        faces[-1] = faces[-1, ::-1]
+        points = np.vstack((POINTS, [[.5, -1e-5, 0.], [.50001, .50001, 0.]]))
+        mesh = Mesh(points, np.vstack((faces, [[1, 0, 4], [2, 1, 5]])))
+        ops = ["cleanup", "remove_flaps", "orient", "fill_small_holes", "manifold_merge"]
+        proposal = {"steps": [{"op": op} for op in ops]}
+        recipe = Recipe.parse(proposal, {})
+        config = PlannerConfig("http://localhost:1/v1", "test-model", "test-key", max_calls=2)
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+
+        def plan(_prompt, context):
+            self.assertEqual(context["extension_max_steps"], 5)
+            self.assertTrue(set(ops) <= context["extension_operators"].keys())
+            self.assertNotIn("occ_shape_fix", context["extension_operators"])
+            return {"actions": [], "diagnosis": "A shell with attached flaps, a missing face and winding conflicts",
+                    "reason": "Remove flaps, orient the remaining faces and close the hole.", "extension": proposal}
+
+        def dispatch(_prompt, context):
+            self.assertEqual(context["proposed_tools"][recipe.name]["verified_geometry"]["tier"], 2)
+            return {"action": recipe.name, "reason": "Verified a closed shell after removal"}
+
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / "snapshots")
+            run = RepairRun(Journal(db), snapshots, 2, 3, 30, None, native_dir=base / "no-native",
+                            model_planner=planner, model_executor=executor)
+            with patch.object(planner, "complete", side_effect=plan), patch.object(executor, "complete", side_effect=dispatch):
+                winner, root = asyncio.run(run.search(snapshots.save(mesh), "tetrahedron with a flap"))
+            self.assertIsNotNone(winner)
+            self.assertEqual(root.diagnostics.faces, 5)
+            self.assertEqual((winner.tier, winner.diagnostics.faces), (2, 4))
+            self.assertEqual(winner.trace[-1]["extension"], proposal)
+            report, = db.execute("SELECT report FROM agent_events WHERE stage = 'extension_registered'").fetchone()
+            self.assertEqual(json.loads(report)["step_face_losses"], {"remove_flaps": 2})
+
+    def test_recipe_unions_crossing_components_but_refuses_disjoint_shells(self):
+        recipe = Recipe.parse({"steps": [{"op": "orient"}, {"op": "manifold_union_components"}]}, {})
+        faces = np.vstack((FACES, FACES + len(POINTS)))
+        crossing = Mesh(np.vstack((POINTS, POINTS + .2)), faces)
+        self.assertGreater(inspect(crossing).self_intersections, 0)
+        self.assertEqual(inspect(recipe.apply(crossing, {})).tier, 2)
+        disjoint = Mesh(np.vstack((POINTS, POINTS + 2)), faces)
+        with self.assertRaisesRegex(ValueError, r"Recipe step 2 .*crossing between closed shells"):
+            recipe.apply(disjoint, {})
+
     def test_planner_synthesizes_an_oblique_patch_program(self):
         original = overlapping_base()
         points = original.points.copy()
@@ -318,10 +367,10 @@ class ToolExtensionTests(unittest.TestCase):
 
                 def replay_plan(_prompt, context):
                     self.assertNotIn(recipe.name, context["candidate_tools"])
-                    hint = context["case_hints"][0]
-                    self.assertEqual(hint["run_id"], run.id)
-                    return {"actions": [], "diagnosis": "Similar seam", "reason": "Reuse the validated recipe",
-                            "extension": hint["extension_recipes"][recipe.name]}
+                    self.assertEqual(context["case_hints"], [])
+                    self.assertEqual(context["validated_tool_versions"], [])
+                    return {"actions": [], "diagnosis": "Similar seam", "reason": "Propose a seam repair independently",
+                            "extension": good}
 
                 with patch.object(planner, "complete", side_effect=replay_plan), patch.object(
                     executor, "complete", side_effect=dispatch
@@ -329,6 +378,45 @@ class ToolExtensionTests(unittest.TestCase):
                     next_winner, _ = asyncio.run(next_run.search(artifact, "similar seam"))
                 self.assertEqual(next_winner.trace, winner.trace)
                 self.assertEqual(next_run.extension_proposals, 1)
+
+                candidate, = journal.tools.list()
+                self.assertFalse(candidate["active"])
+                inputs = []
+                for index in range(3):
+                    points = mesh.points.copy()
+                    points[4:] += (index + 1) * 3e-8
+                    path = base / f"holdout-{index}.ply"
+                    meshio.write(path, meshio.Mesh(points, [("triangle", mesh.faces)]))
+                    inputs.append(path)
+                config_path = base / "test.toml"
+                config_path.write_text("", encoding="utf-8")
+                options = SimpleNamespace(candidate=candidate["id"], inputs=inputs, config=config_path,
+                                          budget=1, timeout=30, native_dir=base / "no-native", native_wsl=None)
+                report = evaluate(journal.tools, options)
+                self.assertEqual((report["decision"], report["gained"], report["lost"]), ("promoted", 3, 0))
+                self.assertTrue(journal.tools.list()[0]["active"])
+                self.assertTrue(all(not row["trial"]["model_usage"]["requests"] for row in report["trials"]))
+                with self.assertRaisesRegex(ValueError, "duplicates"):
+                    evaluate(journal.tools, options)
+
+                def use_released(_prompt, context):
+                    self.assertNotIn(recipe.name, context["candidate_tools"])
+                    self.assertEqual(context["case_hints"][0]["run_id"], run.id)
+                    released, = context["validated_tool_versions"]
+                    self.assertEqual(released["candidate_id"], candidate["id"])
+                    return {"actions": [], "diagnosis": "Similar seam", "reason": "Reuse the released recipe",
+                            "extension": released["extension"]}
+
+                released_run = RepairRun(journal, snapshots, 2, 3, 30, None, native_dir=base / "no-native",
+                                         model_planner=planner, model_executor=executor)
+                with patch.object(planner, "complete", side_effect=use_released), patch.object(
+                    executor, "complete", side_effect=dispatch
+                ):
+                    released_winner, _ = asyncio.run(released_run.search(artifact, "released recipe"))
+                self.assertEqual(released_winner.trace, winner.trace)
+                self.assertIsNone(journal.tools.rollback(candidate["id"])["restored"])
+                self.assertEqual(released_run.released_tools(root, None), [])
+                self.assertFalse(journal.tools.list()[0]["active"])
 
 
 if __name__ == "__main__":

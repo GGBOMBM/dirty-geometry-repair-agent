@@ -16,6 +16,8 @@ from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError, OpenAIError
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from mcp_servers.native_backend import NATIVE_DESCRIPTIONS
+
 from .usage import ACTIVE_USAGE, Pricing, RequestUsage
 
 TOOL_DESCRIPTIONS = {
@@ -25,23 +27,7 @@ TOOL_DESCRIPTIONS = {
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
     "manifold_merge": "Try to convert the surface to a Manifold solid and return its surface.",
-    "cgal_repair_soup": "CGAL polygon-soup cleanup, orientation and exact border stitching.",
-    "cgal_fill_holes": "CGAL triangulation of separate, consistently wound boundary loops without coincident seams.",
-    "cgal_duplicate_nonmanifold": (
-        "Duplicate the edges and vertices shared by more than two faces so each sheet owns "
-        "its own copy. Turns a non-manifold surface into separate manifold sheets and keeps "
-        "the original vertex coordinates."
-    ),
-    "cgal_remove_self_intersections": (
-        "Split the surface along its self-intersection curves and rebuild the affected "
-        "patches. Requires a closed, edge-manifold, consistently oriented surface. This is "
-        "the only available tool that removes non-coplanar self-intersections; it can change "
-        "the genus unless CGAL preserves it."
-    ),
-    "geogram_repair": "Geogram topology repair, duplicate facets removal and close-vertex merging.",
-    "occ_sew_faces": "OCCT sewing of triangular BRep faces across close coincident seams.",
-    "occ_shape_fix": ("Heal sewn BRep wires and tessellate changed face topology within a tight two-way fidelity bound. "
-                      "Use for seams that simple OCCT sewing cannot export as triangles."),
+    **NATIVE_DESCRIPTIONS,
     "manifold_union_components": (
         "Boolean union of multiple closed outward-oriented components. Only use for "
         "overlapping component solids whose material should be combined."
@@ -103,14 +89,42 @@ whether new combinations of installed operators are appropriate. A multi-step
 recipe may address an intermediate blocker before running its final operation.
 Each step still checks its own preconditions, and the complete recipe must improve
 the original snapshot. Use distinct operators and respect extension_max_steps.
+If you diagnose a need for local, feature-preserving reconstruction and
+cgal_rebuild_intersection_patch is listed, decide whether the intermediate mesh
+can meet its oriented edge-manifold precondition. The tool selects a region from
+measured intersections and checks the patch boundary, sharp edges and all faces
+outside the patch. You can propose that operator with rings (0–3) and sharp_angle
+(20–80 degrees). If the patch is blocked by a real feature or the neighborhood
+would span much of the mesh, report the limitation rather than claiming a repair.
+When extension_evidence supplies local_rebuild_seeds, try a seed_face from that
+list if a whole-neighborhood rebuild was too broad or the intersections are
+dispersed. A seed is valid only at the first step on the current snapshot.
+After any topology-changing action, select a seed again from the new evidence.
+Other eligible recipe operators include flap removal, small-hole filling and
+Manifold conversion. Use component union only when distinct outward closed shells
+intersect and the evidence supports treating them as one solid. Conditions inside a
+recipe apply to the intermediate mesh; leave several independent alternatives in
+actions when the order of operations is uncertain.
 If extension_operators are supplied and can
 address that gap, optionally include "extension":{"steps":[{"op":"weld_boundary_vertices",
 "tolerance":0.000001}]} in the same JSON object. Use only the supplied operators
 and parameter bounds. The controller will test the recipe and assign its tool
-name. Keep actions empty or list existing eligible fallback tools. Never submit
-code, commands or paths. A case hint's extension_recipes can be proposed again
-if applicable; an old extension name is not available unless it is listed in the
-current candidate tools. Return one JSON object, for example:
+name. Keep actions empty or list existing eligible fallback tools.
+If source_tool_environment is supplied and the registered operators lack a needed
+geometry function, you may implement a tool using library functions in that
+environment. Put the implementation only in
+{"extension":{"source_tool":{"language":"python","code":"...","purpose":"..."}}}.
+For Python define repair(points, faces) returning (points, faces) as NumPy arrays,
+with zero-based triangle indices. For C++ set language to "cpp" and implement
+MeshData repair(const MeshData& mesh) using the supplied protocol.hpp. Imports and
+headers of installed libraries are available. The source is compiled and run
+in a container with the current mesh as its input. Do not request installation,
+host access or shell actions. Keep the repair specific to observed defects and
+use probe errors to revise it. Without source_tool_environment, use the supplied
+recipe and program operators. If a validated_tool_versions entry or case hint's
+extension_recipes match the measured defect, propose the payload in "extension"
+to run preflight on the current snapshot. Use action names from current candidate
+tools. Return one JSON object, for example:
 {"diagnosis":"R1 is a supported T-junction seam","actions":["align_t_junction_seams"],
 "reason":"Split the long boundary edge before attempting to close any holes."}
 If you need region-level evidence before choosing a repair, use the supplied
@@ -208,8 +222,9 @@ class ChatModel:
         usage = ACTIVE_USAGE.get()
         capture = RequestUsage(usage, self.usage_role, self.config) if usage is not None else None
         try:
+            options = {"max_tokens": 4096} if context.get("source_tool_environment") else {}
             message = self.client.invoke([("system", prompt), ("human", json.dumps(context))],
-                                         config={"callbacks": [capture]} if capture else None)
+                                         config={"callbacks": [capture]} if capture else None, **options)
         except APIStatusError as exc:
             body = exc.body if isinstance(exc.body, dict) else {}
             error = body.get("error", body)

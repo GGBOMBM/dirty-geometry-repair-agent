@@ -20,6 +20,7 @@ from agents.workflow import RepairRun
 from geometry.fidelity import DEFAULT_TOLERANCE
 from geometry.mesh import read_mesh
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
+from mcp_servers.source_tools import SourceSandbox
 from storage import DEFAULT_LOG_DIR
 from storage.embedding import BgeM3, RagConfig, weights_missing
 from storage.journal import Journal
@@ -96,8 +97,18 @@ def main(argv=None) -> int:
         if (type(max_deviation) not in (int, float) or not math.isfinite(max_deviation)
                 or max_deviation < 0):
             raise ValueError('[repair_policy].max_deviation must be a nonnegative number')
+        source_config = settings.get('source_tools', {})
+        if not isinstance(source_config, dict) or not isinstance(source_config.get('image', ''), str):
+            raise ValueError('[source_tools].image must be a string')
+        source_image = source_config.get('image', '').strip()
     except (OSError, ValueError) as exc:
         parser.error(f"Invalid planner configuration: {exc}")
+    source_sandbox, source_warning = None, None
+    if source_image:
+        try:
+            source_sandbox = SourceSandbox.discover(source_image)
+        except (RuntimeError, ValueError) as exc:
+            source_warning = str(exc)
     store = (args.store or Path('.mesh-repair')).resolve()
     logs = args.log_dir.resolve()
     logs.mkdir(parents=True, exist_ok=True)
@@ -111,7 +122,7 @@ def main(argv=None) -> int:
                            native_dir=args.native_dir, native_wsl=args.native_wsl,
                            semantic=BgeM3(rag_config) if rag_config else None,
                            economy=args.economy or policy.get('economy', False),
-                           max_deviation=float(max_deviation))
+                           max_deviation=float(max_deviation), source_sandbox=source_sandbox)
         started = perf_counter()
         log_path = logs / 'runs' / f'{engine.id}.json'
         worker_log = logs / 'workers' / f'{engine.id}.stderr.log'
@@ -125,7 +136,7 @@ def main(argv=None) -> int:
         # Retrieval falls back to geometry-only when the checkpoint is absent, which
         # used to be visible only on the first encode attempt. State it up front.
         rag_warning = weights_missing(rag_config.model_path) if rag_config else None
-        startup_warnings = [*native_warnings, *([rag_warning] if rag_warning else [])]
+        startup_warnings = [warning for warning in [*native_warnings, rag_warning, source_warning] if warning]
         report = {"run_id": engine.id, "target": args.target,
                   "source": str(args.input.resolve()) if args.input else f"node:{args.from_node}",
                   "requested_output": str(args.out.resolve()),
@@ -134,6 +145,10 @@ def main(argv=None) -> int:
                   "native_tools": sorted(engine.native_tools),
                   "native_tools_missing": not engine.native_tools,
                   "max_deviation": engine.max_deviation,
+                  "source_tools": {
+                      "status": "available" if source_sandbox else ("unavailable" if source_image else "disabled"),
+                      "image_id": source_sandbox.image_id if source_sandbox else None,
+                  },
                   "rag_model_path": str(rag_config.model_path) if rag_config else None,
                   "rag_weights_missing": rag_warning is not None,
                   "warnings": startup_warnings}

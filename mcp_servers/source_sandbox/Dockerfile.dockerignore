@@ -1,0 +1,7 @@
+**
+!mcp_servers/
+!mcp_servers/native/
+!mcp_servers/native/protocol.hpp
+!mcp_servers/source_sandbox/
+!mcp_servers/source_sandbox/Dockerfile
+!mcp_servers/source_sandbox/runner.py

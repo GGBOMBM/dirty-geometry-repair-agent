@@ -5,7 +5,7 @@ from mcp.server.fastmcp import FastMCP
 
 from storage.snapshots import Snapshots
 
-from .native_backend import DEFAULT_NATIVE_DIR, discover_native
+from .native_backend import DEFAULT_NATIVE_DIR, NATIVE_DESCRIPTIONS, discover_native
 from .tools import TOOLS, tool_versions
 
 
@@ -30,7 +30,7 @@ def main():
     for name, (operation, _) in TOOLS.items():
         register(name, operation, versions[name], name.replace("_", " "))
     for name, tool in discover_native(args.native_dir, args.native_wsl, args.native_timeout).items():
-        register(name, tool, tool.version, name.replace("_", " "))
+        register(name, tool, tool.version, NATIVE_DESCRIPTIONS[name])
     server.run()
 
 

@@ -34,6 +34,10 @@ python_executable = ''
 # Opt in for batches. Validated winding and planar-base repairs can run without a model call.
 economy = false
 
+[source_tools]
+# Set this to a trusted, locally built Linux image to enable Planner-generated Python/C++ tools.
+image = ""
+
 # Optional USD prices per 1M tokens. Configure each role from its provider invoice or rate card.
 # [repair_agent.pricing]
 # input_usd_per_million = ...

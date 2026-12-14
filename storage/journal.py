@@ -12,6 +12,7 @@ import numpy as np
 from geometry.mesh import Diagnostics
 
 from .embedding import DIMENSION, BgeM3, diagnosis_text
+from .tool_catalog import ToolCatalog
 
 VALIDATOR = "surface-v2-libigl"
 DEFECT_COLUMNS = tuple(f"(json_extract(vector, '$[{index}]') > 0)" for index in range(6))
@@ -93,6 +94,7 @@ class Journal:
         if "started_at" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
             db.execute("ALTER TABLE runs ADD COLUMN started_at TEXT")
         db.execute(f"CREATE INDEX IF NOT EXISTS cases_defects ON cases(validator, {', '.join(DEFECT_COLUMNS)}, tier)")
+        self.tools = ToolCatalog(db)
 
     def node(self, run, parent, artifact, action, status, report) -> int:
         with self.db:

@@ -13,6 +13,8 @@ if(BUILD_CGAL)
   find_package(CGAL CONFIG REQUIRED)
   add_executable(mesh_repair_cgal cgal.cpp)
   target_link_libraries(mesh_repair_cgal PRIVATE CGAL::CGAL)
+  add_executable(mesh_repair_cgal_patch cgal_patch.cpp)
+  target_link_libraries(mesh_repair_cgal_patch PRIVATE CGAL::CGAL)
 endif()
 
 if(BUILD_GEOGRAM)
