@@ -167,6 +167,102 @@ flowchart TD
     R -->|通过| O["accepted"]
 ```
 
+### 进程与工具执行
+
+```mermaid
+flowchart LR
+    subgraph PROC["本机修复进程（Python）"]
+        RUN["RepairRun 控制器"]
+        EXEA["ExecutionAgent<br/>MCP 客户端"]
+        RUN --> EXEA
+    end
+    EXEA -->|"同一次运行复用一个 stdio 会话"| W["mcp_servers.worker<br/>内置工具 + discover_native 的算子"]
+    W -->|"subprocess / WSL"| NAT["CGAL · Geogram · OCCT 可执行文件"]
+    EXEA -->|"每次试跑新起隔离 worker"| EW["mcp_servers.extension_worker<br/>配方 / 表面程序 / 源码"]
+    EW -->|"配方内的原生步骤"| NAT
+    EW -->|"源码工具：隔离容器"| SB["Docker 容器<br/>无网络 · 只读 · 非 root · 限额"]
+```
+
+MCP 客户端只通过 stdio 与 worker 通信；正式执行复用同一次运行启动的 worker，传输失败才重建会话。扩展试跑每次新起 `extension_worker`，源码工具的容器在其中启动。
+
+### 快照与分支搜索
+
+```mermaid
+flowchart TD
+    R["root 快照<br/>缺陷计数 · 轨迹为空"] --> N1["节点 2 · 动作 A<br/>新快照 · 实测差值"]
+    R --> N2["节点 3 · 动作 B<br/>新快照 · 实测差值"]
+    N1 --> N3["节点 4 · 动作 C<br/>新快照 · 实测差值"]
+    N2 -->|"同一（快照, 动作）已尝试或被拒"| SK["跳过，不重复执行"]
+    N1 -->|"未达标"| FR["前沿队列<br/>按 priority 排序"]
+    N2 --> FR
+    N3 --> FR
+    FR -->|"select_snapshot 取最优"| N2
+    N1 -->|"达标"| WIN["winner → 导出"]
+    R -.-> STORE["objects/ 内容寻址快照<br/>文件名 = SHA-256"]
+    N1 -.-> STORE
+```
+
+每个候选保存快照、父节点、动作、轨迹与验收结果；`priority` 依次比较档位、自交、非流形、开边、反向、退化+重复与轨迹长度。相同 `(快照, 动作)` 不重复执行；`--from-node` 可基于历史节点的快照另起一个运行（`runs.source_run/source_node`）。
+
+### 审计与数据模型
+
+```mermaid
+erDiagram
+    runs ||--o{ nodes : "run_id"
+    runs ||--o{ plans : "run_id"
+    runs ||--o{ agent_events : "run_id"
+    runs ||--o| cases : "run_id"
+    runs ||--o| case_profiles : "run_id"
+    runs ||--o{ case_embeddings : "run_id"
+    runs ||--o| run_model_usage : "run_id"
+    nodes ||--o{ plans : "node_id"
+    nodes ||--o| analyses : "node_id"
+    tool_candidates ||--o{ tool_origins : "candidate"
+    tool_candidates ||--o{ tool_evaluations : "candidate"
+    tool_candidates ||--o{ tool_releases : "candidate"
+    tool_evaluations ||--o{ tool_holdouts : "evaluation"
+    tool_heads ||--|| tool_releases : "release"
+
+    runs {
+        TEXT id PK
+        TEXT status
+        INTEGER target
+        INTEGER winner
+    }
+    nodes {
+        INTEGER id PK
+        TEXT run_id
+        INTEGER parent
+        TEXT artifact
+        TEXT action
+        TEXT status
+    }
+    cases {
+        TEXT run_id PK
+        INTEGER tier
+        TEXT trace
+        TEXT validator
+    }
+    tool_candidates {
+        TEXT id PK
+        TEXT name
+        TEXT version
+        TEXT extension
+    }
+    tool_releases {
+        INTEGER id PK
+        TEXT candidate
+        INTEGER previous
+        INTEGER evaluation
+    }
+    tool_heads {
+        TEXT family PK
+        INTEGER release
+    }
+```
+
+`nodes.artifact` 指向 `.mesh-repair/objects/` 下按 SHA-256 命名的 NPZ 快照；`plans`/`analyses`/`agent_events` 按节点和运行记录审计；`cases`/`case_profiles`/`case_embeddings` 保存可检索的成功案例；`tool_*` 表管理候选工具、留出网格、评估、发布版本与回滚。
+
 ## 模型规划
 
 在本地的 `config.local.toml` 中添加示例配置里的 `[repair_agent]` 表，也可以用 `--config` 指定文件。填写 `base_url`、`model`、`api_key` 后启用兼容 Chat Completions 的模型。配置模板中的三项均留空，默认使用本地规则。模型接收诊断指标、候选工具和近期执行摘要，用于排序修复动作；工具上下文只带当前快照可用的候选工具，已发布工具与案例配方中的源码工具用 `candidate_id` 引用、不重复携带源码。模型超时或返回无效计划时回退到本地规则。SQLite 的 `plans` 表记录动作顺序、来源和理由。
