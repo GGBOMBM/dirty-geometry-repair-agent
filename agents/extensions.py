@@ -8,8 +8,8 @@ from mcp_servers.source_tools import SourceRecipe
 from mcp_servers.surface_program import SurfaceProgram
 
 MAX_PROPOSALS = 3
-DEFECTS = ("open_edges", "reversed_edges", "nonmanifold_edges", "self_intersections",
-           "degenerate_faces", "duplicate_faces")
+DEFECTS = ("open_edges", "reversed_edges", "nonmanifold_edges", "nonmanifold_vertices",
+           "self_intersections", "degenerate_faces", "duplicate_faces")
 
 
 def compact_extension(extension: object) -> object:

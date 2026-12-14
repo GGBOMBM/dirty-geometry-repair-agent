@@ -1,0 +1,22 @@
+# Thingi10K hard surface meshes used for the repair benchmarks.
+# One file id per line; resolve against the directory given to --meshes.
+68250
+42291
+186543
+50736
+112852
+85797
+39150
+138039
+94737
+90439
+102309
+110038
+52310
+39370
+42327
+1458704
+71565
+138056
+1432739
+76897

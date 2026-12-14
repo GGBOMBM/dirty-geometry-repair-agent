@@ -1,0 +1,11 @@
+# The nine meshes from picks.txt that had no tier-2 success after the 2026-12-14
+# reruns. Used for the budget / capability follow-up experiments.
+68250
+42291
+112852
+85797
+39150
+94737
+52310
+42327
+138056

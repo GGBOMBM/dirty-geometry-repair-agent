@@ -9,6 +9,8 @@ import mapbox_earcut
 import meshio
 import numpy as np
 from igl.predicates import find_self_intersections
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 from shapely.geometry import Polygon
 
 
@@ -111,6 +113,38 @@ def edge_groups(faces: np.ndarray):
     return keys[starts], starts, counts, incident, direction, stride
 
 
+def nonmanifold_vertex_count(faces: np.ndarray) -> int:
+    """Count vertices whose incident triangle fan is not connected.
+
+    An edge-manifold mesh can still be non-manifold at a vertex when two sheets
+    touch only there (a bowtie). Each face corner is a node; corners of faces that
+    share an edge are linked at both edge endpoints. A vertex with more than one
+    resulting component is non-manifold.
+    """
+    if len(faces) < 2:
+        return 0
+    keys, starts, counts, incident, _, stride = edge_groups(faces)
+    shared = np.flatnonzero(counts == 2)
+    first = incident[starts[shared]]
+    second = incident[starts[shared] + 1]
+    low = keys[shared] // stride
+    high = keys[shared] % stride
+
+    def corner(face: np.ndarray, vertex: np.ndarray) -> np.ndarray:
+        return 3 * face + (faces[face] == vertex[:, None]).argmax(axis=1)
+
+    a1, a2 = corner(first, low), corner(second, low)
+    b1, b2 = corner(first, high), corner(second, high)
+    total = 3 * len(faces)
+    rows = np.concatenate((a1, a2, b1, b2))
+    cols = np.concatenate((a2, a1, b2, b1))
+    graph = coo_matrix((np.ones(len(rows), dtype=np.int8), (rows, cols)), shape=(total, total))
+    _, labels = connected_components(graph, directed=False)
+    per_vertex = np.unique(np.column_stack((faces.reshape(-1), labels)), axis=0)
+    _, fans = np.unique(per_vertex[:, 0], return_counts=True)
+    return int((fans > 1).sum())
+
+
 def degenerate_mask(points: np.ndarray, faces: np.ndarray) -> np.ndarray:
     a, b, c = points[faces].transpose(1, 0, 2)
     return np.linalg.norm(np.cross(b - a, c - a), axis=1) <= 1e-14
@@ -155,13 +189,14 @@ class Diagnostics:
     reversed_edges: int
     nonmanifold_edges: int
     self_intersections: int
+    nonmanifold_vertices: int = 0
 
     @property
     def tier(self) -> int:
         if not self.faces or any((self.degenerate_faces, self.duplicate_faces, self.open_edges,
                                   self.reversed_edges, self.self_intersections)):
             return 0
-        return 1 if self.nonmanifold_edges else 2
+        return 1 if self.nonmanifold_edges or self.nonmanifold_vertices else 2
 
     def report(self) -> dict:
         return {**asdict(self), "tier": self.tier, "watertight": self.faces > 0 and self.open_edges == 0}
@@ -189,5 +224,5 @@ def inspect(mesh: Mesh, *, intersection_pairs=None) -> Diagnostics:
         len(mesh.points), len(mesh.faces), int(degenerate.sum()),
         len(mesh.faces) - len(np.unique(np.sort(mesh.faces, axis=1), axis=0)),
         int((counts == 1).sum()), int(conflicting.sum()), int((counts > 2).sum()),
-        count,
+        count, nonmanifold_vertex_count(valid_faces),
     )

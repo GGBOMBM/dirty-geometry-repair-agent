@@ -127,13 +127,13 @@ class PlanningAgent:
             actions.append("remove_flaps")
         if d.open_edges:
             actions.append("fill_small_holes")
-        if d.open_edges or d.nonmanifold_edges or not actions:
+        if d.open_edges or d.nonmanifold_edges or d.nonmanifold_vertices or not actions:
             actions.append("manifold_merge")
         return actions
 
     def priority(self, node: Node) -> tuple:
         d = node.diagnostics
-        return (-node.tier, d.self_intersections, d.nonmanifold_edges, d.open_edges,
+        return (-node.tier, d.self_intersections, d.nonmanifold_edges, d.nonmanifold_vertices, d.open_edges,
                 d.reversed_edges, d.degenerate_faces + d.duplicate_faces, len(node.trace))
 
 
@@ -375,14 +375,15 @@ class RepairRun:
         if d.tier < 2:
             if d.open_edges:
                 native.extend(("cgal_fill_holes", "occ_sew_faces", "occ_shape_fix"))
-            if d.nonmanifold_edges:
+            if d.nonmanifold_edges or d.nonmanifold_vertices:
                 native.append("cgal_duplicate_nonmanifold")
-                if not d.open_edges:
+                if d.nonmanifold_edges and not d.open_edges:
                     native.append("occ_shape_fix")
             if d.self_intersections:
                 native.append("cgal_remove_self_intersections")
                 if (self.model_planner is not None and analysis["same_component_pairs"]
-                        and not (d.reversed_edges or d.nonmanifold_edges or d.degenerate_faces or d.duplicate_faces)):
+                        and not (d.reversed_edges or d.nonmanifold_edges or d.nonmanifold_vertices
+                                 or d.degenerate_faces or d.duplicate_faces)):
                     native.append(PATCH_REBUILD)
             native.extend(("cgal_repair_soup", "geogram_repair"))
             if self.model_planner is not None:
@@ -472,7 +473,7 @@ class RepairRun:
     async def try_economy(self, state: SearchState) -> SearchState:
         root = state['root']
         d = root.diagnostics
-        if any((d.open_edges, d.nonmanifold_edges, d.duplicate_faces, d.degenerate_faces)):
+        if any((d.open_edges, d.nonmanifold_edges, d.nonmanifold_vertices, d.duplicate_faces, d.degenerate_faces)):
             self.journal.agent_event(self.id, root.id, 'economy', {
                 'actions': [], 'candidate_node': root.id, 'passed': False,
                 'reason': 'input_outside_economy_preconditions',
@@ -671,6 +672,7 @@ class RepairRun:
                 for ids, _ in islice(patches, 4)
             ]
             if (not diagnostics.open_edges and not diagnostics.reversed_edges and not diagnostics.nonmanifold_edges
+                    and not diagnostics.nonmanifold_vertices
                     and not evidence.get('planar_base_caps') and not evidence['horizontal_overlap_patches']
                     and diagnostics.faces <= 100_000):
                 evidence['surface_program_patches'] = patch_evidence(mesh, self.intersection_pairs[parent.artifact])
@@ -834,10 +836,12 @@ class RepairRun:
                     evidence = {"status": "unavailable", "error": type(exc).__name__}
                 evidence = dict(evidence)
                 d = parent.diagnostics
-                if self.native_tools and (d.open_edges or d.nonmanifold_edges or d.self_intersections):
+                if self.native_tools and (d.open_edges or d.nonmanifold_edges or d.nonmanifold_vertices
+                                          or d.self_intersections):
                     evidence["native_composition"] = {
                         "blockers": [name for name in ("open_edges", "nonmanifold_edges", "reversed_edges",
-                                                      "duplicate_faces", "degenerate_faces") if getattr(d, name)],
+                                                      "nonmanifold_vertices", "duplicate_faces",
+                                                      "degenerate_faces") if getattr(d, name)],
                         "boundary_loops": analysis["boundary_count"],
                         "cgal_fillable_loops": analysis["cgal_fillable_boundary_count"],
                         "same_component_intersection_samples": analysis["same_component_pairs"],
@@ -845,7 +849,8 @@ class RepairRun:
                     }
                 patch_tool = self.native_tools.get(PATCH_REBUILD)
                 if (patch_tool and PATCH_SEED_FACE in patch_tool.capabilities
-                        and not (d.nonmanifold_edges or d.reversed_edges or d.duplicate_faces or d.degenerate_faces)):
+                        and not (d.nonmanifold_edges or d.nonmanifold_vertices or d.reversed_edges
+                                 or d.duplicate_faces or d.degenerate_faces)):
                     pairs = self.intersection_pairs[parent.artifact]
                     incidence = Counter(face for pair in pairs for face in pair)
                     seed_faces = sorted(incidence, key=lambda face: (incidence[face], face))[:8]

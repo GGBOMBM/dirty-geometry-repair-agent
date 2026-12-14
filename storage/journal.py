@@ -14,8 +14,8 @@ from geometry.mesh import Diagnostics
 from .embedding import DIMENSION, BgeM3, diagnosis_text
 from .tool_catalog import ToolCatalog
 
-VALIDATOR = "surface-v2-libigl"
-DEFECT_COLUMNS = tuple(f"(json_extract(vector, '$[{index}]') > 0)" for index in range(6))
+VALIDATOR = "surface-v3-libigl"
+DEFECT_COLUMNS = tuple(f"(json_extract(vector, '$[{index}]') > 0)" for index in range(7))
 CASE_SIMILARITY = 0.995
 
 
@@ -39,7 +39,7 @@ def case_profile(analysis: dict) -> str:
 
 def fingerprint(d: Diagnostics) -> np.ndarray:
     defects = np.array([d.degenerate_faces, d.duplicate_faces, d.open_edges, d.reversed_edges,
-                        d.nonmanifold_edges, d.self_intersections], dtype=float)
+                        d.nonmanifold_edges, d.nonmanifold_vertices, d.self_intersections], dtype=float)
     vector = np.r_[(defects > 0) * 2, np.log1p(defects * 100 / max(d.faces, 1)),
                    np.log1p(d.faces) / 5]
     return vector / np.linalg.norm(vector)
@@ -126,7 +126,8 @@ class Journal:
             'FROM cases c LEFT JOIN case_profiles p ON p.run_id=c.run_id '
             f'WHERE c.validator=? AND c.tier>=? AND {defect_filter} '
             'AND (p.run_id IS NULL OR (p.signature=? AND p.trajectory=?))',
-            (VALIDATOR, candidate.tier, *(int(value > 0) for value in vector[:6]), signature, trajectory),
+            (VALIDATOR, candidate.tier, *(int(value > 0) for value in vector[:len(DEFECT_COLUMNS)]),
+             signature, trajectory),
         )
         best = None
         for other, stored, trace, profile, legacy_analysis in rows:
@@ -152,7 +153,7 @@ class Journal:
         defect_filter = ' AND '.join(f'{column} = ?' for column in DEFECT_COLUMNS)
         for run, stored, trace in self.db.execute(
             f"SELECT run_id, vector, trace FROM cases WHERE tier>=? AND validator=? AND {defect_filter}",
-            (tier, VALIDATOR, *(int(value > 0) for value in vector[:6])),
+            (tier, VALIDATOR, *(int(value > 0) for value in vector[:len(DEFECT_COLUMNS)])),
         ):
             actions = json.loads(trace)
             if not actions or any(

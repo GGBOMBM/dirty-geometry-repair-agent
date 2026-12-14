@@ -52,7 +52,8 @@ def diagnosis_text(metrics: dict, analysis: dict | None) -> str:
     labels = (
         ("open_edges", "open boundary edges"), ("self_intersections", "intersecting face pairs"),
         ("reversed_edges", "inconsistent shared edge orientation"),
-        ("nonmanifold_edges", "non-manifold edges"), ("degenerate_faces", "degenerate triangles"),
+        ("nonmanifold_edges", "non-manifold edges"), ("nonmanifold_vertices", "non-manifold vertices"),
+        ("degenerate_faces", "degenerate triangles"),
         ("duplicate_faces", "duplicate triangles"),
     )
     symptoms = [f"{label}: {metrics[key]}" for key, label in labels if metrics.get(key)]

@@ -11,9 +11,9 @@ uv pip install -r requirements.txt
 
 输入由 meshio 读取，支持其可读取且含线性三角形、四边形或多边形的面网格。修复和输出使用三角面。可输出 OBJ、STL、PLY、OFF、VTK、VTU 和 Gmsh MSH。输出保留几何，输入中的材质、分组和字段会报告为未转移。
 
-默认目标为第二档。第一档要求水密、无自交、无反向边和无开边。水密按边界闭合判断。只有一个邻面的边是开边，两个邻面沿共享边方向相同时计为反向边。第二档另外要求无连接三个及以上面的边。两档都拒绝空网格、退化面和重复面。第三档在第二档基础上要求指定的 TetGen 二进制以 `-p` 返回成功并生成非空四面体网格。最终输出始终是面网格，且导出后重新读取验收。
+默认目标为第二档。第一档要求水密、无自交、无反向边和无开边。水密按边界闭合判断。只有一个邻面的边是开边，两个邻面沿共享边方向相同时计为反向边。第二档另外要求无连接三个及以上面的边，且每个顶点周围的面片扇区连通（无非流形顶点；两个壳体只在一个顶点相接的“蝴蝶结”不能通过）。两档都拒绝空网格、退化面和重复面。第三档在第二档基础上要求指定的 TetGen 二进制以 `-p` 返回成功并生成非空四面体网格。最终输出始终是面网格，且导出后重新读取验收。
 
-精确自交谓词可能改变临界接触的相交对数。验收版本为 `surface-v2-libigl`，历史审计保留原版本与计数，旧验收版本的案例需要以当前验收器复验后才能进入当前案例库。
+精确自交谓词可能改变临界接触的相交对数。验收版本为 `surface-v3-libigl`，历史审计保留原版本与计数，旧验收版本的案例需要以当前验收器复验后才能进入当前案例库。
 
 档位只判定拓扑，因此一个把表面整体重采样或体素化的"修复"也能达到第二档。所以每个快照还会与本次运行的原始输入比较表面偏差：两侧各取两万个面积加权采样点，用 libigl 的精确点到三角形距离计算，并按输入包围盒最长边归一化。只看一个方向会误伤正常操作——补洞只增加表面（修复→输入变大），相交壳并集只删除内部表面（输入→修复变大）——因此判据取两个方向的较小值，它只在表面被整体替换时才会变大。默认上限 `[repair_policy].max_deviation = 1e-4`；实测重连、定向、补洞、并集都低于 `1e-12`，而把顶点量化到 1/20 已达 `5.5e-4`。导出前会对重新读入的文件再查一次，超限即拒绝发布。
 
@@ -65,7 +65,7 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 ## 架构
 
-图源为 [diagrams/src](diagrams/src) 下的 Mermaid 文件，README 引用预渲染的 SVG，避免 GitHub 等渲染器的差异；重新生成见 [diagrams/README.md](diagrams/README.md)。
+图源为 [diagrams/src](diagrams/src) 下的 Mermaid 文件，README 引用预渲染的 SVG，避免 GitHub 等渲染器的差异；重新生成见 [diagrams/README.md](diagrams/README.md)。可复现的批量评测见 [benchmarks/README.md](benchmarks/README.md)，Thingi10K 结果见 [benchmarks/thingi10k/RESULTS.md](benchmarks/thingi10k/RESULTS.md)，设计索引见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ### 修复流程
 
@@ -254,5 +254,5 @@ cmake --build .mesh-repair/native --parallel 2
 静态检查使用根目录 `pyproject.toml` 中的 Ruff 配置。
 
 ```powershell
-uvx ruff check main.py mesh_repair.py agents geometry mcp_servers storage tests
+uvx ruff check main.py mesh_repair.py agents geometry mcp_servers storage tests benchmarks
 ```
