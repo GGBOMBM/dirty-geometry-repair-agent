@@ -803,7 +803,7 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 
 ### 15.5 测试与结论
 
-`tests/test_intersection_evidence.py` 新增 5 条：线段端点与长度、共面无线段、crossing 区域、point 接触区域、coplanar 区域。全量 **123 项通过**，Ruff 全绿。
+`tests/test_intersection_evidence.py` 新增 5 条：线段端点与长度、共面无线段、crossing 区域、point 接触区域、coplanar 区域。全量 **134 项通过**，Ruff 全绿。
 
 这轮只增加证据，不改判定：自交门槛与保真度门槛保持不变，交给 Planner 依据更准确的观察决定下一步。
 
@@ -819,10 +819,39 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 
 三轮都未降到 2 档，但 Planner 的判断逐步收敛：从"缺少相交几何证据"→"要求全精度坐标与顶点关联"→"需要特征约束的局部点接触修复"，并已自行尝试实现。
 
+### 15.7 排查阻碍：Planner 为什么没能自己完成
+
+对照运行日志，阻碍来自交互与预算，而不是几何能力：
+
+1. **观察请求的校验过严**：`InspectionReply` 要求整条回复恰好是 `{"inspect": ...}`，且 `kind` 与 `region_ids` 同时出现（哪怕 `region_ids` 为空）即判非法。运行 1、3 各有 **2 次**模型调用消耗在 `model returned an invalid inspection request` 上（分别占 6 次中的 2 次、8 次中的 2 次）。
+2. **拒绝时没有原因**：错误一律是同一句，下一轮 `previous_request_error` 里也只有这句话，Planner 无法据此改写请求。
+3. **预算不透明**：上下文只给 `remaining_tool_calls`，不给剩余模型调用、剩余观察次数、剩余提议次数（提议次数只在尚未耗尽时才出现）。
+4. **观察覆盖被截断**：`local_analysis.regions` 只列前 6 个区域，一次观察最多返回 4 个、每个快照 2 次观察——12 个自交区域最多看 8 个，Planner 只能靠猜 ID 请求 R7、R8，R9–R12 从未被看到（其中 4 对是真实短线段相交）。
+5. **预算用尽后 Planner 自己明确说被挡住**：第 4 轮结束时它的原话是 "No source environment or extension budget is available on this snapshot."。
+
+对应的修改（提交 `d882b0002`）：只校验 `inspect` 子对象并接受 `kind` 与 `region_ids` 并用；拒绝理由写清是哪种（可用类型、预算、字段、上限）并进入 `previous_request_error`；上下文新增 `remaining_model_calls`、`observations_left`、`extension_proposals_left`；`local_analysis.regions` 列出全部区域；单次观察由 4 个提高到 8 个。新增 11 条测试。
+
+### 15.8 排除阻碍后的两轮续修
+
+第 4 轮：机制修好后，预算仍为 Planner 8 次调用 / 提议上限 4。
+
+- 一次观察拿到 8 个区域，第二次取到 R7–R12，**12 个区域全部看到**；没有任何无效观察请求。
+- Planner 自行写出 `ext_2429bc53a4fb9d53fbbe`（在命中对角线上做窄范围翻转），试跑通过，自交 **12 → 6**，注册并采用（节点 28）。
+- 之后又试了 2 个源码工具（未改善）、1 个格式不合法的源码提议，然后 8 次调用耗尽，`needs_review`。
+
+第 5 轮：从节点 28 继续，预算放宽到 Planner 24 次、Executor 24 次、提议上限 8。
+
+- 仅用 **2 次模型调用**：观察 6 个区域 → 写出 `ext_a9b5387f1cc7cdc2f210`（对近重合边端点 506/507 做有界局部移动）→ 试跑通过、注册采用 → 自交 **6 → 0**。
+- 结果 **`accepted`、二档**：水密、开边/反向边/非流形边均为 0、自交 0；保真度 `agreement_max = 3.9e-8`（远低于 `1e-4`）。
+- 该轮 17,794 token、68 秒，导出文件重新读入复验通过。
+
+两轮对比说明：此前卡住的原因是可观测性与预算信息不对等，而非模型不会规划或不会写工具。给到清晰的预算与完整的观察后，Planner 自己完成了从 12 → 6 → 0 的修复。
+
 环境记录：
 
 - 源码沙箱依赖 `.mesh-repair/source-runtime/bin/docker.exe` 启动器（转发到 WSL 内的 dockerd）。不在 `PATH` 时运行会记 `source_tools: unavailable` 与 `Local Docker CLI is unavailable`。
 - PowerShell 里设置 `PATH` 要先把 `(Resolve-Path ...).Path` 存进变量；写成 `"$(Resolve-Path ...).Path"` 会得到 `...\bin.Path`，`shutil.which('docker')` 就找不到（第 2 轮踩了）。
+- PowerShell 的 `Set-Content -Encoding UTF8` 会写 BOM，`tomllib` 拒绝解析带 BOM 的配置文件；生成配置要用 `UTF8Encoding($false)`。
 - 启动器打印的 WSL localhost 代理与 cgroup swap 警告是噪声，不影响容器执行。
 
 ## 附录 A 提交清单
@@ -871,7 +900,7 @@ git ls-files -i -c --exclude-standard
 | 受跟踪文件 | 60 |
 | 源码行数（含 main/mesh_repair 与四个包） | 3,751 |
 | 测试文件 | 12 |
-| 测试用例 | 123（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
+| 测试用例 | 134（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
 | 静态检查 | ruff，全绿 |
 | CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |
 | 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），10 个工具，WSL 回退保留 |
