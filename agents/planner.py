@@ -61,6 +61,9 @@ segment_normalized), "point" (they meet at one point, often two vertices a few u
 apart or a shared vertex) or "coplanar" (overlap in one plane). A point contact is
 not cleared by cutting the surface; use the plane offsets, shared_vertex_count and
 segment_length_normalized to decide whether welding or a local snap fits better.
+The region also carries a_vertex_ids/b_vertex_ids, shared_vertex_ids and
+nearest_vertex_pair with full-precision positions: use them to tell a contact at a
+shared vertex from a nonincident vertex that merely lies very close to the other face.
 Use measured before/after defect counts as authoritative over model commentary.
 Zero open edges rules out boundary filling as a response to residual intersections.
 Orient can clear winding conflicts while leaving self-intersections unchanged.

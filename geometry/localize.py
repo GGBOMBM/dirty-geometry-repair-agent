@@ -189,9 +189,25 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
         cross += different_shell
         evidence = {"exact_coincidence": coincident_faces,
                     "face_components": [component[a], component[b]],
-                    "cross_component": different_shell,
-                    "shared_vertex_count": len(set(mesh.faces[a].tolist())
-                                               & set(mesh.faces[b].tolist()))}
+                    "cross_component": different_shell}
+        vertices_a, vertices_b = mesh.faces[a].tolist(), mesh.faces[b].tolist()
+        shared = sorted(set(vertices_a) & set(vertices_b))
+        evidence["shared_vertex_count"] = len(shared)
+        evidence["shared_vertex_ids"] = shared
+        # Vertex incidence and the exact nearest pair are what separate a point
+        # contact at a shared vertex from a near-coincident pair of vertices that
+        # only looks coincident at the rounded precision of the segment endpoints.
+        evidence["a_vertex_ids"] = vertices_a
+        evidence["b_vertex_ids"] = vertices_b
+        gaps = np.linalg.norm(points[vertices_a][:, None, :] - points[vertices_b][None, :, :], axis=2)
+        first, second = np.unravel_index(int(np.argmin(gaps)), gaps.shape)
+        evidence["nearest_vertex_pair"] = {
+            "a_vertex": vertices_a[first],
+            "b_vertex": vertices_b[second],
+            "distance_normalized": float(gaps[first, second]),
+            "a_position_normalized": [float(value) for value in points[vertices_a[first]]],
+            "b_position_normalized": [float(value) for value in points[vertices_b[second]]],
+        }
         segment = intersection_segment(points, mesh.faces[a], mesh.faces[b])
         if segment is None:
             evidence["intersection_kind"] = "coplanar"

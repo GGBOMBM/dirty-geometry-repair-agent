@@ -785,6 +785,7 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 - `intersection_segment(points, first, second)`：两个非共面三角形的相交线段（平面交线 + 三条边半平面裁剪），并返回每面三个顶点到另一面的有符号距离。
 - 交叉区域新增 `intersection_kind`：`crossing`（沿线段相交）、`point`（仅在一点接触，线段长度 ≤ `1e-6` 包围盒对角线）、`coplanar`（共面重叠）；以及 `segment_normalized`、`segment_length_normalized`、`a_vertices_to_b_plane`、`b_vertices_to_a_plane`、`shared_vertex_count`。
 - Planner 提示词补充这些字段的含义：点接触不是靠切开曲面消除的，应结合有符号偏移与共享顶点数判断焊接或局部吸附是否更合适。
+- 顶点级证据：`a_vertex_ids` / `b_vertex_ids`、`shared_vertex_ids`，以及 `nearest_vertex_pair`（最近的顶点对、归一化距离与两侧全精度坐标）——用来区分共享顶点处的合法接触与仅仅靠得很近的非关联顶点。
 
 ### 15.3 实测：12 对到底是什么
 
@@ -805,6 +806,24 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 `tests/test_intersection_evidence.py` 新增 5 条：线段端点与长度、共面无线段、crossing 区域、point 接触区域、coplanar 区域。全量 **123 项通过**，Ruff 全绿。
 
 这轮只增加证据，不改判定：自交门槛与保真度门槛保持不变，交给 Planner 依据更准确的观察决定下一步。
+
+### 15.6 用新证据续修的三轮验证
+
+三轮都从节点 18 出发、用同一配置（Planner 8 次模型调用，Executor 12 次）：
+
+| 轮次 | 证据 | 源码环境 | 结果 |
+|---|---|---|---|
+| 1 | 线段 / 接触类型 | 不可用 | `needs_review`；Planner 正确判定 R1–R4 为点接触，并明确要求**全精度坐标与顶点关联**；6 次模型调用、1 次工具调用（去自交 no_change）、47,297 token |
+| 2 | 再加顶点级证据 | 不可用 | Planner 指出 R1/R2/R4 是共享顶点 505/507/506 的点接触，R3 的顶点 507 与 518 相距 1.00e-8；`needs_review`；2 次模型调用、10,337 token |
+| 3 | 顶点级证据 | 可用 | Planner 写了 4 个 Python 源码工具，均在容器内因**自己写的拓扑/特征检查**抛 `ValueError`（例如 "Neither observed short edge passed the topology and feature checks"）被拒；`needs_review`；8 次模型调用、74,820 token |
+
+三轮都未降到 2 档，但 Planner 的判断逐步收敛：从"缺少相交几何证据"→"要求全精度坐标与顶点关联"→"需要特征约束的局部点接触修复"，并已自行尝试实现。
+
+环境记录：
+
+- 源码沙箱依赖 `.mesh-repair/source-runtime/bin/docker.exe` 启动器（转发到 WSL 内的 dockerd）。不在 `PATH` 时运行会记 `source_tools: unavailable` 与 `Local Docker CLI is unavailable`。
+- PowerShell 里设置 `PATH` 要先把 `(Resolve-Path ...).Path` 存进变量；写成 `"$(Resolve-Path ...).Path"` 会得到 `...\bin.Path`，`shutil.which('docker')` 就找不到（第 2 轮踩了）。
+- 启动器打印的 WSL localhost 代理与 cgroup swap 警告是噪声，不影响容器执行。
 
 ## 附录 A 提交清单
 

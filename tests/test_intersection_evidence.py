@@ -43,10 +43,17 @@ class LocalizedIntersectionTests(unittest.TestCase):
         mesh = Mesh(np.vstack((PLANE_A, CROSSING_B)), np.array([[0, 1, 2], [3, 4, 5]]))
         region, = self.regions(mesh)
         self.assertEqual(region["intersection_kind"], "crossing")
-        self.assertEqual(region["shared_vertex_count"], 0)
+        self.assertEqual(region["shared_vertex_ids"], [])
+        self.assertEqual(region["a_vertex_ids"], [0, 1, 2])
+        self.assertEqual(region["b_vertex_ids"], [3, 4, 5])
         self.assertAlmostEqual(region["segment_length_normalized"], 0.5099, places=3)
         self.assertEqual(len(region["segment_normalized"]), 2)
         self.assertEqual(len(region["a_vertices_to_b_plane"]), 3)
+        pair = region["nearest_vertex_pair"]
+        self.assertIn(pair["a_vertex"], (0, 1, 2))
+        self.assertIn(pair["b_vertex"], (3, 4, 5))
+        self.assertGreater(pair["distance_normalized"], 0)
+        self.assertEqual(len(pair["a_position_normalized"]), 3)
 
     def test_a_vertex_contact_is_a_point_not_a_crossing(self):
         """The two faces only meet at a duplicated vertex, so cutting is not the fix."""
@@ -56,7 +63,11 @@ class LocalizedIntersectionTests(unittest.TestCase):
         region, = self.regions(mesh)
         self.assertEqual(region["intersection_kind"], "point")
         self.assertLess(region["segment_length_normalized"], 1e-6)
-        self.assertEqual(region["shared_vertex_count"], 0)
+        self.assertEqual(region["shared_vertex_ids"], [])
+        pair = region["nearest_vertex_pair"]
+        self.assertEqual(pair["distance_normalized"], 0.0)
+        self.assertEqual((pair["a_vertex"], pair["b_vertex"]), (0, 3))
+        np.testing.assert_allclose(pair["a_position_normalized"], pair["b_position_normalized"])
 
     def test_coplanar_overlap_is_labelled_coplanar(self):
         points = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0],
