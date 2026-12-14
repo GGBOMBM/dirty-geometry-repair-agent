@@ -13,6 +13,9 @@ max_calls = 12
 # Example: extra_calls = 4, extra_grants = 2 allows up to 8 extra calls per role.
 extra_calls = 0
 extra_grants = 0
+# Stop a role early when this many of its own model calls in a row produce no
+# better best-snapshot priority. 0 disables the check.
+stall_calls = 0
 
 # Uncomment to review and dispatch the Planner's plan with a second model.
 # provider = "repair_agent" reuses the [repair_agent] connection and token.
@@ -25,6 +28,7 @@ extra_grants = 0
 # max_calls = 24
 # extra_calls = 0
 # extra_grants = 0
+# stall_calls = 0
 
 
 [rag]

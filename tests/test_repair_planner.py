@@ -157,8 +157,9 @@ class PlannerTests(unittest.TestCase):
                     self.assertNotIn("cleanup", replan["candidate_tools"])
                     log = json.loads(Path(summary["run_log"]).read_text(encoding="utf-8"))
                     self.assertEqual([event["stage"] for event in log["agent_events"]],
-                                     ["case_hints", "planner", "executor_dispatch", "executor_feedback",
-                                      "planner", "executor_dispatch", "executor_feedback", "case_admission"])
+                                     ["case_hints", "context_size", "planner", "context_size",
+                                      "executor_dispatch", "executor_feedback", "context_size", "planner",
+                                      "context_size", "executor_dispatch", "executor_feedback", "case_admission"])
             finally:
                 server.shutdown()
                 thread.join()

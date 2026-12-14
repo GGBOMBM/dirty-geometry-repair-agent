@@ -172,6 +172,8 @@ class RepairRun:
         self.planner_grants = 0
         self.executor_grants = 0
         self.budget_markers: dict[str, tuple | None] = {"planner": None, "executor": None}
+        # (priority of the best snapshot at this role's previous model call, consecutive calls without improvement)
+        self.stall: dict[str, tuple] = {"planner": (None, 0), "executor": (None, 0)}
         self.feedback = []
         self.rejections = {}
         self.attempts = {}
@@ -436,6 +438,31 @@ class RepairRun:
         })
         return True
 
+    def stall_exceeded(self, role: str, state: SearchState | None) -> bool:
+        """True when this role made stall_calls consecutive calls without a better snapshot."""
+        model = self.model_planner if role == "planner" else self.model_executor
+        limit = getattr(model.config, "stall_calls", 0) if model is not None else 0
+        best = state.get("best") if state is not None else None
+        if limit <= 0 or best is None:
+            return False
+        priority = self.planner.priority(best)
+        marker, count = self.stall.get(role, (None, 0))
+        count = count + 1 if marker is not None and priority >= marker else 0
+        self.stall[role] = (priority, count)
+        if count < limit:
+            return False
+        self.journal.agent_event(self.id, best.id, "stall", {
+            "role": role, "stall_calls": limit, "best_priority": list(priority),
+        })
+        return True
+
+    def record_context(self, parent: Node, role: str, context: dict) -> None:
+        """Journal the serialized size of every context field for later trimming."""
+        sizes = {key: len(json.dumps(value, ensure_ascii=False)) for key, value in context.items()}
+        self.journal.agent_event(self.id, parent.id, "context_size", {
+            "role": role, "fields": sizes, "total": sum(sizes.values()),
+        })
+
     async def plan_actions(self, parent: Node, analysis: dict,
                            state: SearchState | None = None) -> tuple[list[str], str]:
         actions = self.eligible_actions(parent, analysis)
@@ -446,7 +473,8 @@ class RepairRun:
                   if seams else "Ordered by localized evidence and tool preconditions")
         if model is not None and actions and self.model_calls >= self.call_limit("planner") and state is not None:
             self.grant_budget("planner", state)
-        if model is not None and actions and self.model_calls < self.call_limit("planner"):
+        stalled = model is not None and actions and self.stall_exceeded("planner", state)
+        if model is not None and actions and self.model_calls < self.call_limit("planner") and not stalled:
             self.model_calls += 1
             tetgen = self.validate(parent.artifact)[2]
             context = {
@@ -458,6 +486,7 @@ class RepairRun:
                 "current_trace": [step["name"] for step in parent.trace],
                 "recent_steps": self.journal.recent_steps(self.id),
             }
+            self.record_context(parent, "planner", context)
             try:
                 ranked, reason = await asyncio.to_thread(model.rank, actions, context)
                 actions = [*ranked, *(name for name in actions if name not in ranked)]
@@ -465,6 +494,8 @@ class RepairRun:
                 self.planner_replies += 1
             except PlannerError as exc:
                 source, reason = "rules_fallback", str(exc)
+        elif model is not None and actions and stalled:
+            reason = f"Model stalled: no better snapshot after {getattr(model.config, 'stall_calls', 0)} calls"
         elif model is not None:
             reason = "Model call budget exhausted"
         self.journal.plan(self.id, parent.id, source, actions, reason)
@@ -804,6 +835,8 @@ class RepairRun:
             if self.model_calls >= self.call_limit("planner") and not self.grant_budget("planner", state):
                 reason = "Planner model call budget exhausted"
                 break
+            if self.stall_exceeded("planner", state):
+                return {"halt": True, "pending_actions": []}
             tetgen = self.validate(parent.artifact)[2]
             context = {
                 "target_tier": self.target, "snapshot_node": parent.id,
@@ -874,6 +907,7 @@ class RepairRun:
             descriptions = self.extension_descriptions(parent.artifact, candidates)
             if descriptions:
                 context["extension_tools"] = descriptions
+            self.record_context(parent, "planner", context)
             for attempt in range(2):
                 if self.model_calls + 1 >= self.call_limit("planner"):
                     context.pop('inspection_available', None)
@@ -953,6 +987,11 @@ class RepairRun:
                 "halted": True,
             })
             return {"halt": True, "dispatched_action": None}
+        if self.stall_exceeded("executor", state):
+            self.journal.agent_event(self.id, parent.id, "executor_dispatch", {
+                "source": "controller", "error": "Executor model call stalled", "halted": True,
+            })
+            return {"halt": True, "dispatched_action": None}
         extensions = self.extension_descriptions(parent.artifact, actions)
         context = {
             "snapshot_node": parent.id, "target_tier": self.target,
@@ -961,6 +1000,7 @@ class RepairRun:
             "latest_feedback": self.feedback[-1] if self.feedback else None,
             **({"extension_tools": extensions} if extensions else {}),
         }
+        self.record_context(parent, "executor", context)
         for attempt in range(2):
             self.executor_model_calls += 1
             try:

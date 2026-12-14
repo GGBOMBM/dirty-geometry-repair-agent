@@ -156,6 +156,7 @@ class PlannerConfig:
     max_calls: int = 12
     extra_calls: int = 0
     extra_grants: int = 0
+    stall_calls: int = 0
     pricing: Pricing | None = None
 
     @classmethod
@@ -199,6 +200,7 @@ class PlannerConfig:
         calls = section.get("max_calls", 12)
         extra_calls = section.get("extra_calls", 0)
         extra_grants = section.get("extra_grants", 0)
+        stall_calls = section.get("stall_calls", 0)
         if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("[repair_agent].timeout_seconds must be finite and positive")
         if type(calls) is not int or calls < 1:
@@ -207,8 +209,10 @@ class PlannerConfig:
             raise ValueError("[repair_agent].extra_calls must be a non-negative integer")
         if type(extra_grants) is not int or extra_grants < 0:
             raise ValueError("[repair_agent].extra_grants must be a non-negative integer")
+        if type(stall_calls) is not int or stall_calls < 0:
+            raise ValueError("[repair_agent].stall_calls must be a non-negative integer")
         return cls(**fields, timeout_seconds=timeout, max_calls=calls,
-                   extra_calls=extra_calls, extra_grants=extra_grants,
+                   extra_calls=extra_calls, extra_grants=extra_grants, stall_calls=stall_calls,
                    pricing=Pricing.parse(section.get('pricing')))
 
 

@@ -253,8 +253,9 @@ class ToolExtensionTests(unittest.TestCase):
             self.assertEqual(winner.tier, 2)
             self.assertEqual((run.model_calls, run.executor_model_calls), (2, 1))
             self.assertEqual([stage for stage, in db.execute('SELECT stage FROM agent_events ORDER BY id')],
-                             ['economy', 'economy_fallback', 'case_hints', 'planner_observation',
-                              'planner', 'executor_dispatch', 'executor_feedback'])
+                             ['economy', 'economy_fallback', 'case_hints', 'context_size',
+                              'planner_observation', 'context_size', 'planner', 'context_size',
+                              'executor_dispatch', 'executor_feedback'])
 
     def test_economy_miss_without_planner_preserves_the_input(self):
         with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(':memory:')) as db:
