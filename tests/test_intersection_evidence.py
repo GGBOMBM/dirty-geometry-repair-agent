@@ -1,0 +1,72 @@
+"""What a self-intersection region tells the planner about the contact itself."""
+
+import unittest
+
+import numpy as np
+
+from geometry.localize import intersection_segment, localize
+from geometry.mesh import Mesh, inspect
+
+# A lies in z = 0.5; B stands vertically through it. Both fit in the unit cube, so
+# Mesh.normalized() is the identity and the expected numbers are easy to read.
+PLANE_A = np.array([[0., 0, .5], [1., 0, .5], [0., 1, .5]])
+CROSSING_B = np.array([[.2, .2, 0.], [.2, .2, 1.], [.7, .1, .5]])
+
+
+class IntersectionSegmentTests(unittest.TestCase):
+    def test_a_crossing_pair_yields_its_segment_and_side_offsets(self):
+        points = np.vstack((PLANE_A, CROSSING_B))
+        faces = np.array([[0, 1, 2], [3, 4, 5]])
+        start, end, a_offsets, b_offsets = intersection_segment(points, faces[0], faces[1])
+        expected = np.array([[.2, .2, .5], [.7, .1, .5]])
+        np.testing.assert_allclose(np.sort([start, end], axis=0), np.sort(expected, axis=0), atol=1e-12)
+        self.assertAlmostEqual(float(np.linalg.norm(end - start)), 0.5099, places=3)
+        np.testing.assert_allclose(a_offsets, [-.23534, -.03922, .74524], atol=1e-5)
+        np.testing.assert_allclose(b_offsets, [-.5, .5, 0.0], atol=1e-12)
+
+    def test_coplanar_triangles_have_no_segment(self):
+        points = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0],
+                           [.2, .2, 0], [.7, .1, 0], [.2, .7, 0]])
+        faces = np.array([[0, 1, 2], [3, 4, 5]])
+        self.assertIsNone(intersection_segment(points, faces[0], faces[1]))
+
+
+class LocalizedIntersectionTests(unittest.TestCase):
+    def regions(self, mesh):
+        pairs = []
+        diagnostics = inspect(mesh, intersection_pairs=pairs)
+        self.assertGreater(diagnostics.self_intersections, 0)
+        analysis = localize(mesh, pairs, diagnostics.self_intersections)
+        return [region for region in analysis["regions"] if region["kind"] == "intersection"]
+
+    def test_a_blocked_crossing_is_labelled_a_crossing_and_located(self):
+        mesh = Mesh(np.vstack((PLANE_A, CROSSING_B)), np.array([[0, 1, 2], [3, 4, 5]]))
+        region, = self.regions(mesh)
+        self.assertEqual(region["intersection_kind"], "crossing")
+        self.assertEqual(region["shared_vertex_count"], 0)
+        self.assertAlmostEqual(region["segment_length_normalized"], 0.5099, places=3)
+        self.assertEqual(len(region["segment_normalized"]), 2)
+        self.assertEqual(len(region["a_vertices_to_b_plane"]), 3)
+
+    def test_a_vertex_contact_is_a_point_not_a_crossing(self):
+        """The two faces only meet at a duplicated vertex, so cutting is not the fix."""
+        points = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0],
+                           [0., 0, 0], [1., 0, 1], [0., 1, 1]])
+        mesh = Mesh(points, np.array([[0, 1, 2], [3, 4, 5]]))
+        region, = self.regions(mesh)
+        self.assertEqual(region["intersection_kind"], "point")
+        self.assertLess(region["segment_length_normalized"], 1e-6)
+        self.assertEqual(region["shared_vertex_count"], 0)
+
+    def test_coplanar_overlap_is_labelled_coplanar(self):
+        points = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0],
+                           [0., 0, 0], [1., 0, 0], [0., 1, 0]])
+        mesh = Mesh(points, np.array([[0, 1, 2], [3, 4, 5]]))
+        region, = self.regions(mesh)
+        self.assertEqual(region["intersection_kind"], "coplanar")
+        self.assertTrue(region["exact_coincidence"])
+        self.assertNotIn("segment_normalized", region)
+
+
+if __name__ == "__main__":
+    unittest.main()

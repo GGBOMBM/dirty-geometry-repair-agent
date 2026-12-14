@@ -62,10 +62,72 @@ def is_small_hole(evidence: dict) -> bool:
 # result is re-validated afterwards. Keep only a sanity cap against absurd fills.
 MAX_CGAL_HOLE_EDGES = 4096
 
+# A crossing shorter than this (in units of the bounding-box diagonal) is a vertex
+# contact: the two faces meet at a point, typically because two vertices ended up a
+# few ulps apart. Labelling it separately keeps the planner from treating it as an
+# interpenetration that has to be cut out.
+CONTACT_EPSILON = 1e-6
+
 
 def is_cgal_hole(evidence: dict) -> bool:
     return (evidence["consistent_winding"] and 3 <= evidence["vertex_count"] <= MAX_CGAL_HOLE_EDGES
             and evidence["coincident_boundary_edges"] == 0)
+
+
+def _clip_line(triangle, normal, origin, direction):
+    """The interval of t where origin + t*direction lies inside a triangle."""
+    low, high = -np.inf, np.inf
+    for index in range(3):
+        start, end = triangle[index], triangle[(index + 1) % 3]
+        edge = end - start
+        offset = float(np.cross(edge, origin - start) @ normal)
+        slope = float(np.cross(edge, direction) @ normal)
+        if abs(slope) <= 1e-14:
+            if offset < -1e-12:
+                return None
+            continue
+        bound = -offset / slope
+        if slope > 0:
+            low = max(low, bound)
+        else:
+            high = min(high, bound)
+    return None if high < low else (low, high)
+
+
+def intersection_segment(points, first, second):
+    """Where two triangles cross, in the coordinates the caller passes.
+
+    Returns (start, end, first_offsets, second_offsets): the segment's endpoints and,
+    for each triangle, the signed distances of its three vertices from the other
+    triangle's plane. Returns None for parallel or coplanar triangles, which are not
+    a transversal crossing. The evidence is normalised by the caller, so both the
+    endpoints and the offsets share the unit of the region's bounds.
+    """
+    a, b = points[first], points[second]
+    normal_a = np.cross(a[1] - a[0], a[2] - a[0])
+    normal_b = np.cross(b[1] - b[0], b[2] - b[0])
+    scale_a, scale_b = float(np.linalg.norm(normal_a)), float(np.linalg.norm(normal_b))
+    if scale_a <= 1e-15 or scale_b <= 1e-15:
+        return None
+    normal_a, normal_b = normal_a / scale_a, normal_b / scale_b
+    direction = np.cross(normal_a, normal_b)
+    span = float(np.linalg.norm(direction))
+    if span <= 1e-12:
+        return None
+    direction = direction / span
+    height_a, height_b = float(normal_a @ a[0]), float(normal_b @ b[0])
+    # With a unit direction, n_a · (n_b x direction) is |n_a x n_b|, not 1; the
+    # plane equations only hold when the point is divided by that span.
+    origin = (height_a * np.cross(normal_b, direction) + height_b * np.cross(direction, normal_a)) / span
+    first_span = _clip_line(a, normal_a, origin, direction)
+    second_span = _clip_line(b, normal_b, origin, direction)
+    if first_span is None or second_span is None:
+        return None
+    low, high = max(first_span[0], second_span[0]), min(first_span[1], second_span[1])
+    if high < low - 1e-12:
+        return None
+    return (origin + low * direction, origin + high * direction,
+            a @ normal_b - height_b, b @ normal_a - height_a)
 
 
 def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
@@ -125,8 +187,24 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
         coincident_faces = sorted(vertex_keys[mesh.faces[a]]) == sorted(vertex_keys[mesh.faces[b]])
         different_shell = component[a] != component[b]
         cross += different_shell
-        add("intersection", [a, b], exact_coincidence=coincident_faces,
-            face_components=[component[a], component[b]], cross_component=different_shell)
+        evidence = {"exact_coincidence": coincident_faces,
+                    "face_components": [component[a], component[b]],
+                    "cross_component": different_shell,
+                    "shared_vertex_count": len(set(mesh.faces[a].tolist())
+                                               & set(mesh.faces[b].tolist()))}
+        segment = intersection_segment(points, mesh.faces[a], mesh.faces[b])
+        if segment is None:
+            evidence["intersection_kind"] = "coplanar"
+        else:
+            start, end, first_offsets, second_offsets = segment
+            length = float(np.linalg.norm(end - start))
+            evidence["intersection_kind"] = "crossing" if length > CONTACT_EPSILON else "point"
+            evidence["segment_length_normalized"] = round(length, 9)
+            evidence["segment_normalized"] = [[round(float(value), 6) for value in start],
+                                              [round(float(value), 6) for value in end]]
+            evidence["a_vertices_to_b_plane"] = [round(float(value), 6) for value in first_offsets]
+            evidence["b_vertices_to_a_plane"] = [round(float(value), 6) for value in second_offsets]
+        add("intersection", [a, b], **evidence)
     return {
         "regions": regions, "total_regions": total, "fillable_boundary_count": fillable,
         "boundary_count": boundary_count, "cgal_fillable_boundary_count": cgal_fillable,

@@ -56,6 +56,11 @@ from the topology, local region evidence and actual tool feedback. Explain the
 likely cause, what is uncertain, and how it changes the next plan. Identify affected
 regions using their supplied IDs if applicable. Treat historical cases as suggestions.
 Never treat a same-shell self-intersection as an overlap between distinct shells.
+Each intersection region reports its kind: "crossing" (the faces cut along
+segment_normalized), "point" (they meet at one point, often two vertices a few ulps
+apart or a shared vertex) or "coplanar" (overlap in one plane). A point contact is
+not cleared by cutting the surface; use the plane offsets, shared_vertex_count and
+segment_length_normalized to decide whether welding or a local snap fits better.
 Use measured before/after defect counts as authoritative over model commentary.
 Zero open edges rules out boundary filling as a response to residual intersections.
 Orient can clear winding conflicts while leaving self-intersections unchanged.

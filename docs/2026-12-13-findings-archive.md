@@ -774,6 +774,38 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 
 真实模型的三次首轮共消耗 324,508 token。两次限预算复跑共消耗 111,675 token，仍为 0/2 达到二档。双模型接缝夹具消耗 14,308 token。配置缺少完整定价，金额未知。运行审计和离线诊断见本地 `logs/native-composition-20261214/`。
 
+## 15. 第六轮：相交区域的线段与接触类型证据
+
+### 15.1 触发点
+
+`39370` 的续修停在 12 对自交。Planner 在自己的结论里写明：现有观察"无法判断是哪一侧折叠、是否有受保护边参与相交"，并要求"定位实际相交线段相对于两侧、补片边界和保护边的位置"。只读观察 `inspect_regions` 对交叉区域只给 `face_ids / bounds_normalized / exact_coincidence / face_components / cross_component`，没有线段几何。
+
+### 15.2 新增的证据
+
+- `intersection_segment(points, first, second)`：两个非共面三角形的相交线段（平面交线 + 三条边半平面裁剪），并返回每面三个顶点到另一面的有符号距离。
+- 交叉区域新增 `intersection_kind`：`crossing`（沿线段相交）、`point`（仅在一点接触，线段长度 ≤ `1e-6` 包围盒对角线）、`coplanar`（共面重叠）；以及 `segment_normalized`、`segment_length_normalized`、`a_vertices_to_b_plane`、`b_vertices_to_a_plane`、`shared_vertex_count`。
+- Planner 提示词补充这些字段的含义：点接触不是靠切开曲面消除的，应结合有符号偏移与共享顶点数判断焊接或局部吸附是否更合适。
+
+### 15.3 实测：12 对到底是什么
+
+在 `39370` 的前置快照（节点 18 的水密、边流形、自交由 143 降到 12 的那一版）上：
+
+- **7 对是点接触**：线段长度 ≤ 7e-9；多对是两个顶点相距约 1e-8、**索引不同**的近重合顶点（例如顶点 507 与 518，归一化距 1.0e-8）。
+- **5 对是真实短线段相交**：长度 7.7e-4 – 1.1e-2。
+- libigl 的相交谓词**不会**对共享顶点索引的面片对报相交（立方体测试 0 对），但对坐标相同/极近、索引不同的顶点会报；这正是这 12 对里 `point` 类的来源。
+- 工具对照（直接调用，非 Agent 运行）：`geogram_repair` 把 12 → 7，但引入 3 条开边；随后 `cgal_remove_self_intersections` 把 7 → 3 且开边回到 0，再迭代不再变化。`occ_sew_faces` 与 `occ_shape_fix` 在该快照上失败。
+
+### 15.4 过程中的两个错误（值得记）
+
+- **第一版线段公式漏了 `|na × nb|` 系数**，交线点落在两个平面上但不在两平面交线上。随机 4000 对三角形与独立的边-面求解比对，**475 个不一致**；补上系数后 0 个不一致。手算一个垂直样例不会暴露这个错——几何裁剪必须拿独立实现交叉验证。
+- **两侧偏移在返回值里写反**（`a` 的偏移给了 `b`，反之亦然），测试断言暴露后修正。单测里的期望值都是手算的，不是从实现抄的。
+
+### 15.5 测试与结论
+
+`tests/test_intersection_evidence.py` 新增 5 条：线段端点与长度、共面无线段、crossing 区域、point 接触区域、coplanar 区域。全量 **123 项通过**，Ruff 全绿。
+
+这轮只增加证据，不改判定：自交门槛与保真度门槛保持不变，交给 Planner 依据更准确的观察决定下一步。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |
@@ -820,8 +852,8 @@ git ls-files -i -c --exclude-standard
 | 受跟踪文件 | 60 |
 | 源码行数（含 main/mesh_repair 与四个包） | 3,751 |
 | 测试文件 | 12 |
-| 测试用例 | 93（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
+| 测试用例 | 123（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
 | 静态检查 | ruff，全绿 |
 | CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |
-| 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），6 个工具，WSL 回退保留 |
+| 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），10 个工具，WSL 回退保留 |
 | 表面保真度 | `[repair_policy].max_deviation = 1e-4`（按包围盒最长边归一化） |
