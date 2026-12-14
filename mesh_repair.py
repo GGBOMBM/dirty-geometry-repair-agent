@@ -192,6 +192,8 @@ def main(argv=None) -> int:
             exit_code = 1
         report.update(tool_calls=len(engine.attempts), model_calls=engine.model_calls,
                       extension_proposals=engine.extension_proposals,
+                      budget_grants={"planner": engine.planner_grants,
+                                     "executor": engine.executor_grants},
                       planner_model_replies=engine.planner_replies,
                       executor_model_calls=engine.executor_model_calls,
                       executor_model_replies=engine.executor_replies,

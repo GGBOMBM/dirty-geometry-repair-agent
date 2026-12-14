@@ -7,6 +7,12 @@ model = ""
 api_key = ""
 timeout_seconds = 20
 max_calls = 12
+# When a role's model-call budget runs out, extra_calls more are granted if the
+# best snapshot improved since that role's previous grant (or since the run began).
+# At most extra_grants grants per role; 0 disables the extension.
+# Example: extra_calls = 4, extra_grants = 2 allows up to 8 extra calls per role.
+extra_calls = 0
+extra_grants = 0
 
 # Uncomment to review and dispatch the Planner's plan with a second model.
 # provider = "repair_agent" reuses the [repair_agent] connection and token.
@@ -17,6 +23,8 @@ max_calls = 12
 # base_url = ""
 # api_key = ""
 # max_calls = 24
+# extra_calls = 0
+# extra_grants = 0
 
 
 [rag]

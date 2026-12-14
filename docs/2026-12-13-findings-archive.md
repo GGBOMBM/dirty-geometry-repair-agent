@@ -803,7 +803,7 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 
 ### 15.5 测试与结论
 
-`tests/test_intersection_evidence.py` 新增 5 条：线段端点与长度、共面无线段、crossing 区域、point 接触区域、coplanar 区域。全量 **134 项通过**，Ruff 全绿。
+`tests/test_intersection_evidence.py` 新增 5 条：线段端点与长度、共面无线段、crossing 区域、point 接触区域、coplanar 区域。全量 **145 项通过**，Ruff 全绿。
 
 这轮只增加证据，不改判定：自交门槛与保真度门槛保持不变，交给 Planner 依据更准确的观察决定下一步。
 
@@ -854,6 +854,42 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 - PowerShell 的 `Set-Content -Encoding UTF8` 会写 BOM，`tomllib` 拒绝解析带 BOM 的配置文件；生成配置要用 `UTF8Encoding($false)`。
 - 启动器打印的 WSL localhost 代理与 cgroup swap 警告是噪声，不影响容器执行。
 
+## 16. 动态模型调用预算：按最近的进步续批
+
+### 16.1 评价标准
+
+模型调用预算原本固定：`[repair_agent].max_calls` / `[execution_agent].max_calls`。现加一条**预算用尽后的评审**，标准只依赖已有的独立几何度量，不引入主观打分：
+
+1. 某个角色的模型调用次数达到当前上限（`max_calls + 已续批次数 × extra_calls`）时触发评审。
+2. 取当前最佳快照 `best`，与该角色**上一次续批时（或运行开始时）**的最佳快照比较 `PlanningAgent.priority`：`(-tier, self_intersections, nonmanifold_edges, open_edges, reversed_edges, degenerate+duplicate, 轨迹长度)`，越小越好。
+3. **严格变好**（`priority(best) < 基线`）视为"最近花掉的这组调用换来了更好的结果"，批准一次续批：该角色上限增加 `extra_calls`（m）次调用，已续批次数 +1，基线更新为当前 `best`（同一进步不能重复申请）。
+4. 每角色最多续批 `extra_grants`（n）次；两个角色各自计数。
+5. 达到上限且未改善，或续批次数用尽，按原方式收尾：保留最佳快照、`needs_review`。
+6. `extra_calls = 0` 或 `extra_grants = 0` 时关闭续批（默认），行为与之前完全一致。
+
+续批会写入 `budget_grant` 审计事件（`role / grant / grants_allowed / extra_calls / limit / baseline_priority / best_priority`），运行摘要增加 `budget_grants = {"planner": n, "executor": n}`。
+
+### 16.2 实现要点
+
+- `agents/planner.py`：`PlannerConfig` 新增 `extra_calls`、`extra_grants`（默认 0）；`from_config` 校验为非负整数。
+- `agents/workflow.py`：
+  - `RepairRun` 新增 `planner_grants` / `executor_grants` / `budget_markers`；
+  - `call_limit(role)` 返回有效上限；`grant_budget(role, state)` 按 16.1 判定并记账；
+  - Planner 路径（`plan_with_feedback`、`plan_actions`）与 Executor 路径（`dispatch_plan`、`return_feedback`）里所有 `model.config.max_calls` 比较改为 `call_limit(...)`；`search()` 用 root 的优先级初始化两个基线；
+  - 上下文里的 `remaining_model_calls` 改用有效上限，续批后 Planner 能看到新增的额度。
+- `mesh_repair.py`：运行摘要写入 `budget_grants`。
+- `config.example.toml`：新增字段与说明（默认 0 关闭；示例 `extra_calls = 4, extra_grants = 2` 表示每角色最多再批 8 次）。
+- `README.md`：双模型说明补一句续批规则，并更正观察区域数为 8。
+
+### 16.3 测试
+
+`tests/test_budget_extension.py` 共 11 条：
+- 配置默认关闭、参数读取、非法值拒绝（负数、浮点、字符串）；
+- 只有更好的结果才续批、无进步不续批、未配置不续批、次数上限与"每次续批都需新的进步"、两个角色分别计数；
+- 两个集成测试：Planner 在基础上限 1、`extra_calls=1` 时因首个动作变好而续批，实际调用 2 次且 `planner_grants=1`；关闭续批时停在 1 次；Executor 的 `dispatch_plan` 在预算用尽且结果更好时同样续批。
+
+全量 **145 项测试通过**，Ruff 全绿。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |
@@ -900,7 +936,7 @@ git ls-files -i -c --exclude-standard
 | 受跟踪文件 | 60 |
 | 源码行数（含 main/mesh_repair 与四个包） | 3,751 |
 | 测试文件 | 12 |
-| 测试用例 | 134（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
+| 测试用例 | 145（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
 | 静态检查 | ruff，全绿 |
 | CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |
 | 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），10 个工具，WSL 回退保留 |

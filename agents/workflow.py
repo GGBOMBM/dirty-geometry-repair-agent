@@ -158,6 +158,12 @@ class RepairRun:
         self.planner_replies = 0
         self.executor_model_calls = 0
         self.executor_replies = 0
+        # Model-call budget extensions: a role whose budget is used up earns
+        # extra_calls more when the best snapshot improved since its previous
+        # checkpoint, at most extra_grants times (see grant_budget).
+        self.planner_grants = 0
+        self.executor_grants = 0
+        self.budget_markers: dict[str, tuple | None] = {"planner": None, "executor": None}
         self.feedback = []
         self.rejections = {}
         self.attempts = {}
@@ -367,14 +373,57 @@ class RepairRun:
         actions[index:index] = [name for name in native if name in self.native_tools]
         return actions
 
-    async def plan_actions(self, parent: Node, analysis: dict) -> tuple[list[str], str]:
+    def call_limit(self, role: str) -> int:
+        """The model calls a role may spend: its configured limit plus granted extras."""
+        model = self.model_planner if role == "planner" else self.model_executor
+        if model is None:
+            return 0
+        grants = self.planner_grants if role == "planner" else self.executor_grants
+        return model.config.max_calls + grants * getattr(model.config, "extra_calls", 0)
+
+    def grant_budget(self, role: str, state: SearchState) -> bool:
+        """Grant more model calls when the budget just spent produced a better result.
+
+        The latest result is the best snapshot now, compared with the best snapshot at
+        this role's previous grant (or at the start of the run). A strictly better
+        priority earns one grant of extra_calls calls, at most extra_grants times.
+        """
+        model = self.model_planner if role == "planner" else self.model_executor
+        if model is None:
+            return False
+        extra_calls = getattr(model.config, "extra_calls", 0)
+        extra_grants = getattr(model.config, "extra_grants", 0)
+        grants = self.planner_grants if role == "planner" else self.executor_grants
+        marker = self.budget_markers.get(role)
+        best = state.get("best")
+        if extra_calls <= 0 or grants >= extra_grants or marker is None or best is None:
+            return False
+        priority = self.planner.priority(best)
+        if priority >= marker:
+            return False
+        if role == "planner":
+            self.planner_grants += 1
+        else:
+            self.executor_grants += 1
+        self.budget_markers[role] = priority
+        self.journal.agent_event(self.id, best.id, "budget_grant", {
+            "role": role, "grant": grants + 1, "grants_allowed": extra_grants,
+            "extra_calls": extra_calls, "limit": self.call_limit(role),
+            "baseline_priority": list(marker), "best_priority": list(priority),
+        })
+        return True
+
+    async def plan_actions(self, parent: Node, analysis: dict,
+                           state: SearchState | None = None) -> tuple[list[str], str]:
         actions = self.eligible_actions(parent, analysis)
         seams = analysis["seam_split_count"]
         model = self.model_planner
         source = "rules"
         reason = (f"{seams} boundary segmentation mismatches: align long and short edges before filling"
                   if seams else "Ordered by localized evidence and tool preconditions")
-        if model is not None and actions and self.model_calls < model.config.max_calls:
+        if model is not None and actions and self.model_calls >= self.call_limit("planner") and state is not None:
+            self.grant_budget("planner", state)
+        if model is not None and actions and self.model_calls < self.call_limit("planner"):
             self.model_calls += 1
             tetgen = self.validate(parent.artifact)[2]
             context = {
@@ -548,7 +597,7 @@ class RepairRun:
         return {"analysis": self.analyze_node(state["parent"], state["localized"])}
 
     async def plan_snapshot(self, state: SearchState) -> SearchState:
-        actions, source = await self.plan_actions(state["parent"], state["analysis"])
+        actions, source = await self.plan_actions(state["parent"], state["analysis"], state)
         return {"pending_actions": actions, "plan_source": source, "preferred_child": None}
 
     def remaining_actions(self, parent: Node, analysis: dict) -> list[str]:
@@ -716,7 +765,7 @@ class RepairRun:
                                            for region in regions], 'findings': analysis['findings'][:6]}
         released = self.released_tools(parent, analysis)
         while candidates or self.extension_proposals < MAX_PROPOSALS or retry_extension or observations:
-            if self.model_calls >= model.config.max_calls:
+            if self.model_calls >= self.call_limit("planner") and not self.grant_budget("planner", state):
                 reason = "Planner model call budget exhausted"
                 break
             tetgen = self.validate(parent.artifact)[2]
@@ -725,7 +774,7 @@ class RepairRun:
                 "geometry": parent.diagnostics.report(), "local_analysis": compact,
                 "tetgen_status": tetgen["status"] if tetgen else None,
                 "remaining_tool_calls": self.budget - len(self.attempts),
-                "remaining_model_calls": model.config.max_calls - self.model_calls,
+                "remaining_model_calls": self.call_limit("planner") - self.model_calls,
                 "observations_left": max(0, 2 - len(observations)),
                 "extension_proposals_left": max(0, MAX_PROPOSALS - self.extension_proposals),
                 "current_trace": [step["name"] for step in parent.trace],
@@ -736,7 +785,7 @@ class RepairRun:
                 context['economy_result'] = self.economy_fallback
             if observations:
                 context['observations'] = observations
-            if regions and len(observations) < 2 and self.model_calls + 1 < model.config.max_calls:
+            if regions and len(observations) < 2 and self.model_calls + 1 < self.call_limit("planner"):
                 context['inspection_available'] = sorted({region['kind'] for region in regions})
             evidence = {}
             if self.extension_proposals < MAX_PROPOSALS:
@@ -787,7 +836,7 @@ class RepairRun:
             if descriptions:
                 context["extension_tools"] = descriptions
             for attempt in range(2):
-                if self.model_calls + 1 >= model.config.max_calls:
+                if self.model_calls + 1 >= self.call_limit("planner"):
                     context.pop('inspection_available', None)
                 self.model_calls += 1
                 try:
@@ -796,7 +845,7 @@ class RepairRun:
                     self.planner_replies += 1
                     break
                 except PlannerError as exc:
-                    retry = attempt == 0 and exc.retryable and self.model_calls < model.config.max_calls
+                    retry = attempt == 0 and exc.retryable and self.model_calls < self.call_limit("planner")
                     self.journal.agent_event(self.id, parent.id, "planner", {
                         "source": "model_error", "error": str(exc), "retrying": retry,
                         "halted": not retry and not exc.invalid_output,
@@ -815,7 +864,7 @@ class RepairRun:
             if proposal is None:
                 if (not actions and evidence.get('surface_program_patches') and not retry_extension
                         and parent.artifact not in self.program_plan_reviews
-                        and self.model_calls < model.config.max_calls):
+                        and self.model_calls < self.call_limit("planner")):
                     self.program_plan_reviews.add(parent.artifact)
                     review = {'snapshot_node': parent.id, 'status': 'untried_surface_program',
                               'reason': 'Compose a program from the verified patch evidence and program_operators.'}
@@ -824,7 +873,7 @@ class RepairRun:
                     continue
                 if (not actions and evidence.get('horizontal_overlap_patches')
                         and parent.artifact not in self.horizontal_plan_reviews
-                        and self.model_calls < model.config.max_calls):
+                        and self.model_calls < self.call_limit("planner")):
                     recipe = Recipe.parse({'steps': [{'op': 'retriangulate_horizontal_patch'}]}, self.native_registry)
                     if (parent.artifact, recipe.name) not in self.probed_extensions:
                         self.horizontal_plan_reviews.add(parent.artifact)
@@ -856,7 +905,7 @@ class RepairRun:
     async def dispatch_plan(self, state: SearchState) -> SearchState:
         parent, actions = state["parent"], state["pending_actions"]
         model = self.model_executor
-        if self.executor_model_calls >= model.config.max_calls:
+        if self.executor_model_calls >= self.call_limit("executor") and not self.grant_budget("executor", state):
             # Running out of authorisation budget ends the search with the best
             # snapshot so far. It is not a tool failure and must not fail the run:
             # the caller can still recover the best candidate for review.
@@ -879,7 +928,8 @@ class RepairRun:
                 action, reason = await asyncio.to_thread(model.dispatch, actions, context)
                 break
             except PlannerError as exc:
-                retry = attempt == 0 and exc.retryable and self.executor_model_calls < model.config.max_calls
+                retry = (attempt == 0 and exc.retryable
+                         and self.executor_model_calls < self.call_limit("executor"))
                 self.journal.agent_event(self.id, parent.id, "executor_dispatch", {
                     "source": "model_error", "error": str(exc), "retrying": retry, "halted": not retry,
                 })
@@ -938,7 +988,7 @@ class RepairRun:
             feedback["measured_changes"] = dict.fromkeys(DEFECTS, 0)
         model = self.model_executor
         if not self.economy and issue is not None and action is not None and (
-            self.executor_model_calls < model.config.max_calls
+            self.executor_model_calls < self.call_limit("executor")
         ):
             self.executor_model_calls += 1
             try:
@@ -1080,6 +1130,8 @@ class RepairRun:
         try:
             self.root_artifact = artifact
             root = self.record(None, artifact, None, "input", [])
+            self.budget_markers = {"planner": self.planner.priority(root),
+                                   "executor": self.planner.priority(root)}
             if self.acceptable(root):
                 return root, root
             state = await self.build_graph().ainvoke(
