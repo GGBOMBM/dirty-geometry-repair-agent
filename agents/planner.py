@@ -131,7 +131,9 @@ host access or shell actions. Keep the repair specific to observed defects and
 use probe errors to revise it. Without source_tool_environment, use the supplied
 recipe and program operators. If a validated_tool_versions entry or case hint's
 extension_recipes match the measured defect, propose the payload in "extension"
-to run preflight on the current snapshot. Use action names from current candidate
+to run preflight on the current snapshot. Source tools omit their code from this
+context; an extension of {"candidate_id":"..."} reuses that validated tool when
+passed back as the extension. Use action names from current candidate
 tools. Return one JSON object, for example:
 {"diagnosis":"R1 is a supported T-junction seam","actions":["align_t_junction_seams"],
 "reason":"Split the long boundary edge before attempting to close any holes."}

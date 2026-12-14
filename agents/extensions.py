@@ -12,6 +12,27 @@ DEFECTS = ("open_edges", "reversed_edges", "nonmanifold_edges", "self_intersecti
            "degenerate_faces", "duplicate_faces")
 
 
+def compact_extension(extension: object) -> object:
+    """An extension payload with inline source code removed.
+
+    A source tool carries its whole program in ``source_tool.code``. That is the one
+    part of a tool description that grows without bound, so the context gets the
+    metadata only; the candidate id lets the controller reuse the tool itself.
+    """
+    if isinstance(extension, dict) and isinstance(extension.get("source_tool"), dict):
+        body = extension["source_tool"]
+        if "code" in body:
+            return {**extension, "source_tool": {key: value for key, value in body.items() if key != "code"}}
+    return extension
+
+
+def released_entry(candidate) -> dict:
+    """The compact context entry for one validated (released) tool."""
+    action = candidate.action()
+    return {"candidate_id": candidate.id, "name": action["name"], "version": action["version"],
+            "extension": compact_extension(action["extension"])}
+
+
 @dataclass(frozen=True)
 class StagedExtension:
     recipe: Recipe | SurfaceProgram | SourceRecipe

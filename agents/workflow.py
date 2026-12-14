@@ -35,7 +35,15 @@ from storage.tool_catalog import mesh_identity
 
 from .diagnosis import analyze_causes
 from .executor import ChatExecutor, ExecutionAgent
-from .extensions import DEFECTS, MAX_PROPOSALS, StagedExtension, check_improvement, compatible_extension
+from .extensions import (
+    DEFECTS,
+    MAX_PROPOSALS,
+    StagedExtension,
+    check_improvement,
+    compact_extension,
+    compatible_extension,
+    released_entry,
+)
 from .observations import inspect_snapshot
 from .planner import ChatPlanner, InspectRegions, PlannerError
 from .usage import ACTIVE_USAGE, ModelUsage
@@ -321,6 +329,20 @@ class RepairRun:
         return [candidate for candidate in self.journal.tools.active_for(self.tool_scope(node, analysis), VALIDATOR)
                 if self.is_compatible_extension(candidate.action())]
 
+    def candidate_id(self, name: str, version: str) -> str | None:
+        """The catalog id for a recipe previously registered as a tool candidate."""
+        for row in self.journal.tools.list():
+            if row.get("name") == name and row.get("version") == version:
+                return row["id"]
+        return None
+
+    def resolve_reuse(self, proposal: object) -> object:
+        """Resolve the compact {"candidate_id": ...} form to the stored payload."""
+        if isinstance(proposal, dict) and set(proposal) == {"candidate_id"}:
+            candidate = self.journal.tools.get(str(proposal["candidate_id"]))
+            return candidate.action()["extension"]
+        return proposal
+
     def remember_recipe(self, parent: Node, recipe: Recipe | SurfaceProgram | SourceRecipe) -> str | None:
         if isinstance(recipe, Recipe) and any(op == PATCH_REBUILD and len(options) == 3
                                              for op, options in recipe.steps):
@@ -543,7 +565,18 @@ class RepairRun:
                     continue
                 hint = {"run_id": case_id, "similarity": score,
                         "actions": [step["name"] for step in trace]}
-                recipes = {step["name"]: step["extension"] for step in trace if "extension" in step}
+                recipes = {}
+                for step in trace:
+                    if "extension" not in step:
+                        continue
+                    extension = step["extension"]
+                    if compact_extension(extension) != extension:
+                        candidate_id = self.candidate_id(step["name"], step.get("version", ""))
+                        if candidate_id is None:
+                            continue
+                        recipes[step["name"]] = {"candidate_id": candidate_id}
+                    else:
+                        recipes[step["name"]] = extension
                 if recipes:
                     hint["extension_recipes"] = recipes
                 hints.append(hint)
@@ -659,6 +692,7 @@ class RepairRun:
             if not automatic:
                 self.extension_proposals += 1
             details["attempt"] = self.extension_proposals
+            proposal = self.resolve_reuse(proposal)
             recipe = Recipe.parse(proposal, self.native_registry, source_image=self.source_image)
             details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
             if isinstance(recipe, Recipe):
@@ -790,7 +824,7 @@ class RepairRun:
             evidence = {}
             if self.extension_proposals < MAX_PROPOSALS:
                 context["validated_tool_versions"] = bounded_entries(
-                    [{"candidate_id": item.id, **item.action()} for item in reversed(released)
+                    [released_entry(item) for item in reversed(released)
                      if (parent.artifact, item.name) not in self.probed_extensions],
                     FEEDBACK_BUDGET_BYTES, 3,
                 )
