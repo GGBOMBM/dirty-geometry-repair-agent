@@ -1,7 +1,7 @@
 FROM python:3.11-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ cmake git libcgal-dev libeigen3-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev \
+    g++ cmake git make libcgal-dev libeigen3-dev libocct-modeling-algorithms-dev libocct-modeling-data-dev \
     && rm -rf /var/lib/apt/lists/*
 
 ARG GEOGRAM_TAG=v1.9.9
