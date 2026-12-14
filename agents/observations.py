@@ -7,14 +7,16 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode
 
+from .planner import MAX_INSPECTED_REGIONS
+
 
 @tool(response_format='content_and_artifact')
 def inspect_regions(kind: str | None, region_ids: list[str], analysis: Annotated[dict, InjectedState('analysis')]):
-    """Return up to four regions from the current snapshot."""
+    """Return the requested regions of the current snapshot (at most eight)."""
     selected = [region for region in analysis['regions'] if (kind is None or region['kind'] == kind)
                 and (not region_ids or region['region_id'] in region_ids)]
     observation = {'tool': 'inspect_regions', 'kind': kind, 'requested_ids': region_ids,
-                   'matching_regions': len(selected), 'regions': selected[:4]}
+                   'matching_regions': len(selected), 'regions': selected[:MAX_INSPECTED_REGIONS]}
     return f'{len(selected)} matching regions', observation
 
 

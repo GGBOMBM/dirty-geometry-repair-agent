@@ -713,7 +713,7 @@ class RepairRun:
         observations = state.get('observations', [])
         regions = analysis['regions']
         compact = {**analysis, 'regions': [{key: region[key] for key in ('region_id', 'kind', 'face_count')}
-                                           for region in regions[:6]], 'findings': analysis['findings'][:6]}
+                                           for region in regions], 'findings': analysis['findings'][:6]}
         released = self.released_tools(parent, analysis)
         while candidates or self.extension_proposals < MAX_PROPOSALS or retry_extension or observations:
             if self.model_calls >= model.config.max_calls:
@@ -725,6 +725,9 @@ class RepairRun:
                 "geometry": parent.diagnostics.report(), "local_analysis": compact,
                 "tetgen_status": tetgen["status"] if tetgen else None,
                 "remaining_tool_calls": self.budget - len(self.attempts),
+                "remaining_model_calls": model.config.max_calls - self.model_calls,
+                "observations_left": max(0, 2 - len(observations)),
+                "extension_proposals_left": max(0, MAX_PROPOSALS - self.extension_proposals),
                 "current_trace": [step["name"] for step in parent.trace],
                 "feedback": bounded_entries(self.feedback, FEEDBACK_BUDGET_BYTES, 8),
                 "case_hints": bounded_entries(state.get("case_hints", []), CASE_HINT_BUDGET_BYTES),
@@ -771,7 +774,6 @@ class RepairRun:
                     extension_operators={name: description for name, description in OPERATORS.items()
                                          if name not in NATIVE_OPERATORS or name in self.native_registry},
                     extension_max_steps=MAX_STEPS,
-                    extension_proposals_left=MAX_PROPOSALS - self.extension_proposals,
                     extension_evidence=evidence,
                 )
                 if evidence.get('surface_program_patches'):
