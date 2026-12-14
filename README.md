@@ -65,7 +65,7 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 ## 模型规划
 
-在本地的 `config.local.toml` 中添加示例配置里的 `[repair_agent]` 表，也可以用 `--config` 指定文件。填写 `base_url`、`model`、`api_key` 后启用兼容 Chat Completions 的模型。配置模板中的三项均留空，默认使用本地规则。模型接收诊断指标、候选工具和近期执行摘要，用于排序修复动作。模型超时或返回无效计划时回退到本地规则。SQLite 的 `plans` 表记录动作顺序、来源和理由。
+在本地的 `config.local.toml` 中添加示例配置里的 `[repair_agent]` 表，也可以用 `--config` 指定文件。填写 `base_url`、`model`、`api_key` 后启用兼容 Chat Completions 的模型。配置模板中的三项均留空，默认使用本地规则。模型接收诊断指标、候选工具和近期执行摘要，用于排序修复动作；工具上下文只带当前快照可用的候选工具，已发布工具与案例配方中的源码工具用 `candidate_id` 引用、不重复携带源码。模型超时或返回无效计划时回退到本地规则。SQLite 的 `plans` 表记录动作顺序、来源和理由。
 
 同时配置 `[repair_agent]` 和 `[execution_agent]` 会启用双模型模式。两个角色都通过 LangChain 的 `ChatOpenAI` 接入兼容 Chat Completions 的服务。两者可以分别设置 `provider = "deepseek"`，也可以让从 Agent 设置 `provider = "repair_agent"` 复用 Planner 的连接和令牌，并按需覆盖模型。Planner 基于当前快照的诊断证据给出原因和修复计划。从 Agent 审阅并选择一个计划内工具，通过 MCP 执行后，把实际结果和剩余问题反馈给 Planner。未达标时继续规划，直到通过验收、无适用工具或用完预算。预算用尽时，如果该角色的最佳快照自上次续批（或运行开始）以来按优先级严格变好（档位提高或同档缺陷数下降），可按 `extra_calls` 再批一组调用、最多 `extra_grants` 次；两个角色各自计数。历史案例在此模式下只作为建议提供给 Planner。模型连接错误和其他可重试错误会在角色预算内退避重试一次。Planner 输出持续不合法时，使用现有规则列出候选工具，仍由 Executor 授权。若 API 持续不可用，或 Executor 无法给出合法授权，运行保留最佳快照并返回 `needs_review`。运行日志的 `agent_events` 记录诊断、计划、执行决策与反馈，模型调用计数和有效回复计数分别显示，续批记为 `budget_grant` 事件。
 

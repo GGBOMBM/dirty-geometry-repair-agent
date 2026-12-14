@@ -890,6 +890,29 @@ Planner 和 Executor 的可重试错误最多退避重试一次，并计入角�
 
 全量 **145 项测试通过**，Ruff 全绿。
 
+## 17. 上下文里的工具描述压缩
+
+### 17.1 问题与事实
+
+工具数量或体积增长后，工具描述会在每次规划请求里重复。先确认链路上到底哪些工具文本进入模型：
+
+- MCP 工具 schema 只在 Python 侧的 MCP 客户端出现（`agents/executor.py` 用 `session.call_tool` 调用，未把工具列表绑定给 LLM）——**“一次性载入全部 MCP 工具”本身不消耗模型 token**。
+- 进入 LLM 上下文的只有：Planner 的 `candidate_tools`（按当前快照缺陷筛选）、`extension_operators`（已安装算子，20 条 3,095 B）、`validated_tool_versions`（最多 3 条）、本次注册扩展的描述；Executor 的 `proposed_tools`（计划内动作）。
+- 最大的一项是 `validated_tool_versions` 与 case hint 的 `extension_recipes`：源码工具存的是完整 payload（含 `source_tool.code`），最多 3 条、总上限 24 KB，每个规划请求重复携带。
+
+规模实测：全部 17 条工具描述 2,362 B（约 0.6k token，候选集通常更小）；扩展算子 20 条 3,095 B（约 0.8k token）；真实 Planner 请求输入 token 为 3,489 / 7,496 / 12,111（min/median/max）。
+
+### 17.2 改动（提交 `e072c162d`）
+
+- `agents/extensions.py` 新增 `compact_extension`（去掉 `source_tool.code`，保留 `language/purpose`）与 `released_entry`（`candidate_id` + `name` + `version` + 精简后的扩展）。
+- `agents/workflow.py`：`validated_tool_versions` 改用 `released_entry`；案例提示的 `extension_recipes` 对源码工具改用 `{"candidate_id": id}`（按 name/version 在工具候选库查得，查不到则不给这一条，避免把缺代码的载荷交给 Planner）；`stage_extension` 先经 `resolve_reuse` 把 `{"candidate_id": id}` 解析回库中存储的完整 payload，未知 id 抛 `ValueError` 反馈给 Planner。
+- `agents/planner.py` 提示词说明：源码工具在上下文中只给元数据，扩展写 `{"candidate_id": ...}` 即复用该已验证工具。
+
+### 17.3 效果与测试
+
+- 构造 3 个约 5.3 KB 代码的源码工具：上下文条目从 **17,190 B 降到 492 B**；元数据（language/purpose/version）保留，原存储不变。
+- 新增 `tests/test_context_compaction.py` 5 条：代码剥离保留元数据、recipe/program 原样、released_entry、`candidate_id` 解析、未知 id 拒绝。全量 **150 项通过**，Ruff 全绿。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |
@@ -936,7 +959,7 @@ git ls-files -i -c --exclude-standard
 | 受跟踪文件 | 60 |
 | 源码行数（含 main/mesh_repair 与四个包） | 3,751 |
 | 测试文件 | 12 |
-| 测试用例 | 145（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
+| 测试用例 | 150（4 条第三档需 `TETGEN`，未设置时跳过；原生测试在 Windows 上实际执行） |
 | 静态检查 | ruff，全绿 |
 | CI | Python 3.11 / 3.12 矩阵，lint + 忽略规则自检 + 全量测试 |
 | 原生后端 | Windows 原生 `.exe`（vcpkg CGAL 6.1 / OCCT 7.9.2 / Geogram），10 个工具，WSL 回退保留 |
