@@ -12,3 +12,5 @@ __pycache__/
 /models/
 # Editor state, including machine-specific interpreter and cmake paths.
 /.vscode/
+# Design notes and experiment reports stay local alongside the logs.
+/docs/
