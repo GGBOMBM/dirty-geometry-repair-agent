@@ -69,7 +69,7 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 ```mermaid
 flowchart TD
-    I["输入网格<br/>meshio → 三角面"] --> S["内容寻址快照 + SQLite 审计"]
+    I["输入网格<br/>meshio → 三角面"] --> S["内容寻址快照<br/>+ SQLite 审计"]
     S --> D["诊断 + 局部证据<br/>inspect / localize"]
     D --> Q{"economy?"}
     Q -->|是| E["本地规则<br/>绕向修正 / 底面重剖分"]
@@ -82,12 +82,12 @@ flowchart TD
     X -->|失败原因| P
     X -->|通过 → 注册 ext_*| A["Executor（LLM）<br/>审批一个动作"]
     P -->|计划内动作| A
-    A --> T["MCP 工具<br/>builtin / CGAL / Geogram / OCCT / ext_*"]
+    A --> T["MCP 工具<br/>builtin / CGAL / Geogram<br/>OCCT / ext_*"]
     T --> N["新快照<br/>实测缺陷变化"]
     N --> V
     N -->|未达标| P
     V -->|达标| Z["导出 → 重读复验"]
-    V -->|未达标且无候选或预算耗尽| B["保留最佳快照<br/>needs_review"]
+    V -->|未达标且无候选<br/>或预算耗尽| B["保留最佳快照<br/>needs_review"]
 ```
 
 每次工具调用后都会重新诊断并写入新节点；分支搜索（LangGraph 状态机）可在旧快照上继续尝试其他候选。
@@ -157,9 +157,9 @@ sequenceDiagram
 ```mermaid
 flowchart TD
     N["候选快照"] --> D["inspect：拓扑缺陷计数"]
-    D --> T["档位<br/>0 有缺陷<br/>1 水密、无自交/反向/开边<br/>2 + 无非流形边<br/>3 + TetGen 校验"]
+    D --> T["档位<br/>0 有缺陷<br/>1 水密、<br/>无自交/反向/开边<br/>2 + 无非流形边<br/>3 + TetGen 校验"]
     T -->|未达目标档| C["继续搜索"]
-    T -->|达到目标档| F{"保真度 agreement_max<br/>≤ 阈值（改写动作放宽到 5e-2）"}
+    T -->|达到目标档| F{"保真度 agreement_max<br/>≤ 阈值<br/>（改写动作放宽到 5e-2）"}
     F -->|超限| C
     F -->|通过| W["胜出 → 导出"]
     W --> R["重新读入文件 + 复验"]
@@ -176,11 +176,11 @@ flowchart LR
         EXEA["ExecutionAgent<br/>MCP 客户端"]
         RUN --> EXEA
     end
-    EXEA -->|"同一次运行复用一个 stdio 会话"| W["mcp_servers.worker<br/>内置工具 + discover_native 的算子"]
-    W -->|"subprocess / WSL"| NAT["CGAL · Geogram · OCCT 可执行文件"]
-    EXEA -->|"每次试跑新起隔离 worker"| EW["mcp_servers.extension_worker<br/>配方 / 表面程序 / 源码"]
+    EXEA -->|"同一次运行复用<br/>一个 stdio 会话"| W["mcp_servers.worker<br/>内置工具 +<br/>discover_native 的算子"]
+    W -->|"subprocess / WSL"| NAT["CGAL · Geogram · OCCT<br/>可执行文件"]
+    EXEA -->|"每次试跑新起<br/>隔离 worker"| EW["mcp_servers.<br/>extension_worker<br/>配方 / 表面程序 / 源码"]
     EW -->|"配方内的原生步骤"| NAT
-    EW -->|"源码工具：隔离容器"| SB["Docker 容器<br/>无网络 · 只读 · 非 root · 限额"]
+    EW -->|"源码工具：隔离容器"| SB["Docker 容器<br/>无网络 · 只读<br/>· 非 root · 限额"]
 ```
 
 MCP 客户端只通过 stdio 与 worker 通信；正式执行复用同一次运行启动的 worker，传输失败才重建会话。扩展试跑每次新起 `extension_worker`，源码工具的容器在其中启动。
@@ -192,11 +192,11 @@ flowchart TD
     R["root 快照<br/>缺陷计数 · 轨迹为空"] --> N1["节点 2 · 动作 A<br/>新快照 · 实测差值"]
     R --> N2["节点 3 · 动作 B<br/>新快照 · 实测差值"]
     N1 --> N3["节点 4 · 动作 C<br/>新快照 · 实测差值"]
-    N2 -->|"同一（快照, 动作）已尝试或被拒"| SK["跳过，不重复执行"]
+    N2 -->|"同一（快照, 动作）<br/>已尝试或被拒"| SK["跳过，不重复执行"]
     N1 -->|"未达标"| FR["前沿队列<br/>按 priority 排序"]
     N2 --> FR
     N3 --> FR
-    FR -->|"select_snapshot 取最优"| N2
+    FR -->|"select_snapshot<br/>取最优"| N2
     N1 -->|"达标"| WIN["winner → 导出"]
     R -.-> STORE["objects/ 内容寻址快照<br/>文件名 = SHA-256"]
     N1 -.-> STORE
@@ -294,14 +294,14 @@ MCP 服务器（`mcp_servers/worker.py`）注册的工具不会把 schema 直接
 
 ```mermaid
 flowchart LR
-    DEF["当前快照：缺陷 + 局部证据"] --> FIL["eligible_actions<br/>缺陷 / 前置条件 / 已安装 / 未尝试"]
-    NAT["NATIVE_SPECS<br/>discover_native：二进制 + --capabilities"] --> FIL
+    DEF["当前快照：<br/>缺陷 + 局部证据"] --> FIL["eligible_actions<br/>缺陷 / 前置条件<br/>已安装 / 未尝试"]
+    NAT["NATIVE_SPECS<br/>discover_native：<br/>二进制 +<br/>--capabilities"] --> FIL
     EXT["本次注册的 ext_*"] --> FIL
-    FIL --> CTX["Planner 上下文<br/>candidate_tools / extension_operators"]
+    FIL --> CTX["Planner 上下文<br/>candidate_tools /<br/>extension_operators"]
     CTX --> P["Planner（LLM）"]
     P --> ECTX["Executor 上下文<br/>proposed_tools"]
     ECTX --> C["MCP 客户端<br/>session.call_tool"]
-    C --> W["MCP worker<br/>工具 schema 只在 Python 侧"]
+    C --> W["MCP worker<br/>工具 schema<br/>只在 Python 侧"]
     W --> NR["新快照 + 实测反馈"]
     NR --> DEF
 ```
