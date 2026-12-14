@@ -1,0 +1,11 @@
+flowchart TD
+    A["进入一轮规划"] --> B{"调用数达到上限？"}
+    B -->|否| D{"连续 stall_calls 次<br/>没有变好？"}
+    B -->|是| C{"最佳快照比上次<br/>续批时严格变好？"}
+    C -->|是| E["grant_budget<br/>加 extra_calls 次"]
+    E --> D
+    C -->|否| Z["该角色停止<br/>保留最佳快照"]
+    D -->|是| Z
+    D -->|否| F["调用模型<br/>context_size<br/>记录字段大小"]
+    F --> G["计划 / 执行 / 新快照"]
+    G --> A

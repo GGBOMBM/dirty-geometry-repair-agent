@@ -13,6 +13,8 @@
 | `07-audit-data-model` | 审计与数据模型 |
 | `08-tool-dispatch` | 可用工具如何下发给模型 |
 | `09-tool-evolution` | 生成工具的评估和发布 |
+| `10-resume-run` | 续跑与恢复（`--resume`） |
+| `11-budget-gates` | 调用预算与停止条件 |
 
 修改 `src/*.mmd` 后在仓库根目录重新生成：
 

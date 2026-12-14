@@ -1,0 +1,11 @@
+flowchart TD
+    A["运行停止<br/>needs_review / failed /<br/>interrupted / running"] --> B["journal.nodes 表"]
+    B --> C["best_node(run_id)<br/>按 priority 取最佳快照"]
+    C --> D["--resume RUN_ID<br/>以该快照为 root"]
+    D --> E["trace_for<br/>沿父链重建 trace"]
+    D --> F["seen：源运行已尝试的<br/>(快照, 动作)"]
+    D --> G["模型 / 工具预算<br/>按新运行重新开始"]
+    E --> H["继续搜索"]
+    F --> H
+    G --> H
+    D --> I["runs.source_run /<br/>source_node<br/>报告 resumed_from"]
