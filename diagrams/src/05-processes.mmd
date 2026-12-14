@@ -1,0 +1,11 @@
+flowchart LR
+    subgraph PROC["本机修复进程（Python）"]
+        RUN["RepairRun 控制器"]
+        EXEA["ExecutionAgent<br/>MCP 客户端"]
+        RUN --> EXEA
+    end
+    EXEA -->|"同一次运行复用<br/>一个 stdio 会话"| W["mcp_servers.worker<br/>内置工具 +<br/>discover_native 的算子"]
+    W -->|"subprocess / WSL"| NAT["CGAL · Geogram · OCCT<br/>可执行文件"]
+    EXEA -->|"每次试跑新起<br/>隔离 worker"| EW["mcp_servers.<br/>extension_worker<br/>配方 / 表面程序 / 源码"]
+    EW -->|"配方内的原生步骤"| NAT
+    EW -->|"源码工具：隔离容器"| SB["Docker 容器<br/>无网络 · 只读<br/>· 非 root · 限额"]

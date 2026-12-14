@@ -1,0 +1,12 @@
+flowchart TD
+    R["root 快照<br/>缺陷计数 · 轨迹为空"] --> N1["节点 2 · 动作 A<br/>新快照 · 实测差值"]
+    R --> N2["节点 3 · 动作 B<br/>新快照 · 实测差值"]
+    N1 --> N3["节点 4 · 动作 C<br/>新快照 · 实测差值"]
+    N2 -->|"同一（快照, 动作）<br/>已尝试或被拒"| SK["跳过，不重复执行"]
+    N1 -->|"未达标"| FR["前沿队列<br/>按 priority 排序"]
+    N2 --> FR
+    N3 --> FR
+    FR -->|"select_snapshot<br/>取最优"| N2
+    N1 -->|"达标"| WIN["winner → 导出"]
+    R -.-> STORE["objects/ 内容寻址快照<br/>文件名 = SHA-256"]
+    N1 -.-> STORE

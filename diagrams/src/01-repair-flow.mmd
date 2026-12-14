@@ -1,0 +1,20 @@
+flowchart TD
+    I["输入网格<br/>meshio → 三角面"] --> S["内容寻址快照<br/>+ SQLite 审计"]
+    S --> D["诊断 + 局部证据<br/>inspect / localize"]
+    D --> Q{"economy?"}
+    Q -->|是| E["本地规则<br/>绕向修正 / 底面重剖分"]
+    Q -->|否| P["Planner（LLM）<br/>计划 / 观察 / 扩展"]
+    E -->|达标| V["独立验收<br/>档位 + 保真度"]
+    E -->|未达标| P
+    P -->|inspect_regions| O["只读观察"]
+    O --> P
+    P -->|extension 提议| X["隔离试跑<br/>独立 MCP worker"]
+    X -->|失败原因| P
+    X -->|通过 → 注册 ext_*| A["Executor（LLM）<br/>审批一个动作"]
+    P -->|计划内动作| A
+    A --> T["MCP 工具<br/>builtin / CGAL / Geogram<br/>OCCT / ext_*"]
+    T --> N["新快照<br/>实测缺陷变化"]
+    N --> V
+    N -->|未达标| P
+    V -->|达标| Z["导出 → 重读复验"]
+    V -->|未达标且无候选<br/>或预算耗尽| B["保留最佳快照<br/>needs_review"]

@@ -1,0 +1,52 @@
+erDiagram
+    runs ||--o{ nodes : "run_id"
+    runs ||--o{ plans : "run_id"
+    runs ||--o{ agent_events : "run_id"
+    runs ||--o| cases : "run_id"
+    runs ||--o| case_profiles : "run_id"
+    runs ||--o{ case_embeddings : "run_id"
+    runs ||--o| run_model_usage : "run_id"
+    nodes ||--o{ plans : "node_id"
+    nodes ||--o| analyses : "node_id"
+    tool_candidates ||--o{ tool_origins : "candidate"
+    tool_candidates ||--o{ tool_evaluations : "candidate"
+    tool_candidates ||--o{ tool_releases : "candidate"
+    tool_evaluations ||--o{ tool_holdouts : "evaluation"
+    tool_heads ||--|| tool_releases : "release"
+
+    runs {
+        TEXT id PK
+        TEXT status
+        INTEGER target
+        INTEGER winner
+    }
+    nodes {
+        INTEGER id PK
+        TEXT run_id
+        INTEGER parent
+        TEXT artifact
+        TEXT action
+        TEXT status
+    }
+    cases {
+        TEXT run_id PK
+        INTEGER tier
+        TEXT trace
+        TEXT validator
+    }
+    tool_candidates {
+        TEXT id PK
+        TEXT name
+        TEXT version
+        TEXT extension
+    }
+    tool_releases {
+        INTEGER id PK
+        TEXT candidate
+        INTEGER previous
+        INTEGER evaluation
+    }
+    tool_heads {
+        TEXT family PK
+        INTEGER release
+    }

@@ -1,0 +1,24 @@
+flowchart TD
+    S((START)) --> ECO{"economy?"}
+    ECO -->|是| TE["try_economy"]
+    ECO -->|否| RC["replay_cases"]
+    TE -->|胜出| E((END))
+    TE -->|未胜出| ER["enter_react"]
+    ER -->|economy_route 为 react| RC
+    ER -->|否则| E
+    RC -->|胜出| E
+    RC -->|未胜出| SS["select_snapshot"]
+    SS -->|frontier 为空| E
+    SS -->|选到快照| LD["locate_defects"]
+    LD --> AD["analyze_defects"]
+    AD --> PS["plan_snapshot"]
+    PS -->|halt| E
+    PS -->|inspection_request| OP["observe_plan"]
+    OP --> PS
+    PS -->|有待执行动作| DP["dispatch_plan"]
+    DP -->|halt| E
+    DP --> ED["execute_dispatch"]
+    ED --> RF["return_feedback"]
+    RF -->|winner| E
+    RF -->|继续| SS
+    PS -->|无动作| SS

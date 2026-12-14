@@ -1,0 +1,24 @@
+sequenceDiagram
+    participant P as Planner LLM
+    participant C as 控制器 LangGraph
+    participant E as Executor LLM
+    participant M as MCP worker
+    participant V as 独立验收
+    P->>C: 计划：动作列表 / inspect / extension
+    opt 需要区域证据
+        C->>C: inspect_regions 只读观察（最多 8 个区域）
+        C-->>P: 区域观察
+    end
+    opt 提议扩展
+        C->>M: 隔离试跑（独立 MCP worker）
+        M-->>C: 输出快照或失败原因
+        C->>V: 诊断 + 保真度
+        V-->>C: 通过则注册 ext_*
+    end
+    C->>E: 计划 + proposed_tools
+    E-->>C: 选用一个动作，或退回计划
+    C->>M: call_tool(action, artifact)
+    M-->>C: 新快照 artifact
+    C->>V: 验收：档位 + 保真度
+    V-->>C: 新节点与实测缺陷差值
+    C-->>P: 反馈 + 剩余预算 + 当前最佳快照

@@ -65,201 +65,43 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 ## 架构
 
+图源为 [diagrams/src](diagrams/src) 下的 Mermaid 文件，README 引用预渲染的 SVG，避免 GitHub 等渲染器的差异；重新生成见 [diagrams/README.md](diagrams/README.md)。
+
 ### 修复流程
 
-```mermaid
-flowchart TD
-    I["输入网格<br/>meshio → 三角面"] --> S["内容寻址快照<br/>+ SQLite 审计"]
-    S --> D["诊断 + 局部证据<br/>inspect / localize"]
-    D --> Q{"economy?"}
-    Q -->|是| E["本地规则<br/>绕向修正 / 底面重剖分"]
-    Q -->|否| P["Planner（LLM）<br/>计划 / 观察 / 扩展"]
-    E -->|达标| V["独立验收<br/>档位 + 保真度"]
-    E -->|未达标| P
-    P -->|inspect_regions| O["只读观察"]
-    O --> P
-    P -->|extension 提议| X["隔离试跑<br/>独立 MCP worker"]
-    X -->|失败原因| P
-    X -->|通过 → 注册 ext_*| A["Executor（LLM）<br/>审批一个动作"]
-    P -->|计划内动作| A
-    A --> T["MCP 工具<br/>builtin / CGAL / Geogram<br/>OCCT / ext_*"]
-    T --> N["新快照<br/>实测缺陷变化"]
-    N --> V
-    N -->|未达标| P
-    V -->|达标| Z["导出 → 重读复验"]
-    V -->|未达标且无候选<br/>或预算耗尽| B["保留最佳快照<br/>needs_review"]
-```
+![修复流程](diagrams/01-repair-flow.svg)
 
 每次工具调用后都会重新诊断并写入新节点；分支搜索（LangGraph 状态机）可在旧快照上继续尝试其他候选。
 
 ### LangGraph 节点与路由
 
-```mermaid
-flowchart TD
-    S((START)) --> ECO{"economy?"}
-    ECO -->|是| TE["try_economy"]
-    ECO -->|否| RC["replay_cases"]
-    TE -->|胜出| E((END))
-    TE -->|未胜出| ER["enter_react"]
-    ER -->|economy_route 为 react| RC
-    ER -->|否则| E
-    RC -->|胜出| E
-    RC -->|未胜出| SS["select_snapshot"]
-    SS -->|frontier 为空| E
-    SS -->|选到快照| LD["locate_defects"]
-    LD --> AD["analyze_defects"]
-    AD --> PS["plan_snapshot"]
-    PS -->|halt| E
-    PS -->|inspection_request| OP["observe_plan"]
-    OP --> PS
-    PS -->|有待执行动作| DP["dispatch_plan"]
-    DP -->|halt| E
-    DP --> ED["execute_dispatch"]
-    ED --> RF["return_feedback"]
-    RF -->|winner| E
-    RF -->|继续| SS
-    PS -->|无动作| SS
-```
+![LangGraph 节点与路由](diagrams/02-langgraph-routes.svg)
 
 双模型模式经过 `dispatch_plan → execute_dispatch → return_feedback`；规则模式或只配置 Planner 时，`plan_snapshot` 产出有序动作，由 `execute_action` 逐个执行。`select_snapshot` 按优先级从前沿队列取快照，没有可用分支或预算耗尽即结束并保留最佳快照。
 
 ### 一轮修复的协作时序
 
-```mermaid
-sequenceDiagram
-    participant P as Planner LLM
-    participant C as 控制器 LangGraph
-    participant E as Executor LLM
-    participant M as MCP worker
-    participant V as 独立验收
-    P->>C: 计划：动作列表 / inspect / extension
-    opt 需要区域证据
-        C->>C: inspect_regions 只读观察（最多 8 个区域）
-        C-->>P: 区域观察
-    end
-    opt 提议扩展
-        C->>M: 隔离试跑（独立 MCP worker）
-        M-->>C: 输出快照或失败原因
-        C->>V: 诊断 + 保真度
-        V-->>C: 通过则注册 ext_*
-    end
-    C->>E: 计划 + proposed_tools
-    E-->>C: 选用一个动作，或退回计划
-    C->>M: call_tool(action, artifact)
-    M-->>C: 新快照 artifact
-    C->>V: 验收：档位 + 保真度
-    V-->>C: 新节点与实测缺陷差值
-    C-->>P: 反馈 + 剩余预算 + 当前最佳快照
-```
+![一轮修复的协作时序](diagrams/03-repair-sequence.svg)
 
 ### 验收与发布门槛
 
-```mermaid
-flowchart TD
-    N["候选快照"] --> D["inspect：拓扑缺陷计数"]
-    D --> T["档位<br/>0 有缺陷<br/>1 水密、<br/>无自交/反向/开边<br/>2 + 无非流形边<br/>3 + TetGen 校验"]
-    T -->|未达目标档| C["继续搜索"]
-    T -->|达到目标档| F{"保真度 agreement_max<br/>≤ 阈值<br/>（改写动作放宽到 5e-2）"}
-    F -->|超限| C
-    F -->|通过| W["胜出 → 导出"]
-    W --> R["重新读入文件 + 复验"]
-    R -->|超限| X["拒绝发布"]
-    R -->|通过| O["accepted"]
-```
+![验收与发布门槛](diagrams/04-acceptance-gates.svg)
 
 ### 进程与工具执行
 
-```mermaid
-flowchart LR
-    subgraph PROC["本机修复进程（Python）"]
-        RUN["RepairRun 控制器"]
-        EXEA["ExecutionAgent<br/>MCP 客户端"]
-        RUN --> EXEA
-    end
-    EXEA -->|"同一次运行复用<br/>一个 stdio 会话"| W["mcp_servers.worker<br/>内置工具 +<br/>discover_native 的算子"]
-    W -->|"subprocess / WSL"| NAT["CGAL · Geogram · OCCT<br/>可执行文件"]
-    EXEA -->|"每次试跑新起<br/>隔离 worker"| EW["mcp_servers.<br/>extension_worker<br/>配方 / 表面程序 / 源码"]
-    EW -->|"配方内的原生步骤"| NAT
-    EW -->|"源码工具：隔离容器"| SB["Docker 容器<br/>无网络 · 只读<br/>· 非 root · 限额"]
-```
+![进程与工具执行](diagrams/05-processes.svg)
 
 MCP 客户端只通过 stdio 与 worker 通信；正式执行复用同一次运行启动的 worker，传输失败才重建会话。扩展试跑每次新起 `extension_worker`，源码工具的容器在其中启动。
 
 ### 快照与分支搜索
 
-```mermaid
-flowchart TD
-    R["root 快照<br/>缺陷计数 · 轨迹为空"] --> N1["节点 2 · 动作 A<br/>新快照 · 实测差值"]
-    R --> N2["节点 3 · 动作 B<br/>新快照 · 实测差值"]
-    N1 --> N3["节点 4 · 动作 C<br/>新快照 · 实测差值"]
-    N2 -->|"同一（快照, 动作）<br/>已尝试或被拒"| SK["跳过，不重复执行"]
-    N1 -->|"未达标"| FR["前沿队列<br/>按 priority 排序"]
-    N2 --> FR
-    N3 --> FR
-    FR -->|"select_snapshot<br/>取最优"| N2
-    N1 -->|"达标"| WIN["winner → 导出"]
-    R -.-> STORE["objects/ 内容寻址快照<br/>文件名 = SHA-256"]
-    N1 -.-> STORE
-```
+![快照与分支搜索](diagrams/06-snapshot-search.svg)
 
 每个候选保存快照、父节点、动作、轨迹与验收结果；`priority` 依次比较档位、自交、非流形、开边、反向、退化+重复与轨迹长度。相同 `(快照, 动作)` 不重复执行；`--from-node` 可基于历史节点的快照另起一个运行（`runs.source_run/source_node`）。
 
 ### 审计与数据模型
 
-```mermaid
-erDiagram
-    runs ||--o{ nodes : "run_id"
-    runs ||--o{ plans : "run_id"
-    runs ||--o{ agent_events : "run_id"
-    runs ||--o| cases : "run_id"
-    runs ||--o| case_profiles : "run_id"
-    runs ||--o{ case_embeddings : "run_id"
-    runs ||--o| run_model_usage : "run_id"
-    nodes ||--o{ plans : "node_id"
-    nodes ||--o| analyses : "node_id"
-    tool_candidates ||--o{ tool_origins : "candidate"
-    tool_candidates ||--o{ tool_evaluations : "candidate"
-    tool_candidates ||--o{ tool_releases : "candidate"
-    tool_evaluations ||--o{ tool_holdouts : "evaluation"
-    tool_heads ||--|| tool_releases : "release"
-
-    runs {
-        TEXT id PK
-        TEXT status
-        INTEGER target
-        INTEGER winner
-    }
-    nodes {
-        INTEGER id PK
-        TEXT run_id
-        INTEGER parent
-        TEXT artifact
-        TEXT action
-        TEXT status
-    }
-    cases {
-        TEXT run_id PK
-        INTEGER tier
-        TEXT trace
-        TEXT validator
-    }
-    tool_candidates {
-        TEXT id PK
-        TEXT name
-        TEXT version
-        TEXT extension
-    }
-    tool_releases {
-        INTEGER id PK
-        TEXT candidate
-        INTEGER previous
-        INTEGER evaluation
-    }
-    tool_heads {
-        TEXT family PK
-        INTEGER release
-    }
-```
+![审计与数据模型](diagrams/07-audit-data-model.svg)
 
 `nodes.artifact` 指向 `.mesh-repair/objects/` 下按 SHA-256 命名的 NPZ 快照；`plans`/`analyses`/`agent_events` 按节点和运行记录审计；`cases`/`case_profiles`/`case_embeddings` 保存可检索的成功案例；`tool_*` 表管理候选工具、留出网格、评估、发布版本与回滚。
 
@@ -292,19 +134,7 @@ MCP 服务器（`mcp_servers/worker.py`）注册的工具不会把 schema 直接
 
 上下文还带有剩余工具调用、剩余模型调用、剩余观察次数和剩余扩展提议次数。`inspect` 观察请求接受 `kind` 与 `region_ids` 并用，拒绝时会说明具体原因（例如未知 kind 列出可用类型、观察预算已用尽），并进入下一轮的 `previous_request_error`。
 
-```mermaid
-flowchart LR
-    DEF["当前快照：<br/>缺陷 + 局部证据"] --> FIL["eligible_actions<br/>缺陷 / 前置条件<br/>已安装 / 未尝试"]
-    NAT["NATIVE_SPECS<br/>discover_native：<br/>二进制 +<br/>--capabilities"] --> FIL
-    EXT["本次注册的 ext_*"] --> FIL
-    FIL --> CTX["Planner 上下文<br/>candidate_tools /<br/>extension_operators"]
-    CTX --> P["Planner（LLM）"]
-    P --> ECTX["Executor 上下文<br/>proposed_tools"]
-    ECTX --> C["MCP 客户端<br/>session.call_tool"]
-    C --> W["MCP worker<br/>工具 schema<br/>只在 Python 侧"]
-    W --> NR["新快照 + 实测反馈"]
-    NR --> DEF
-```
+![可用工具如何下发给模型](diagrams/08-tool-dispatch.svg)
 
 ### 生成工具的评估和发布
 
@@ -325,18 +155,7 @@ python -m storage.tool_trials rollback <已发布候选ID>
 
 后续 Planner 仅收到对当前快照匹配且依赖版本兼容的已发布配方，跨运行案例提示也遵循这道门槛。Planner 重新提议配方时，仍会在新快照上通过 MCP 试跑，再交由 Executor 审阅。
 
-```mermaid
-flowchart LR
-    P["Planner 提议<br/>配方 / 表面程序 / 源码"] --> T["隔离试跑<br/>独立 MCP worker"]
-    T -->|缺陷改善且无新增| R["注册 ext_*<br/>绑定当前快照"]
-    T -->|失败原因| P
-    R --> CAT["SQLite 工具候选库<br/>版本 · 缺陷范围 · 指纹"]
-    CAT -->|至少 3 个独立留出网格| EV["配对评估<br/>候选 vs 基线 · 0 token"]
-    EV -->|有新达标且无退化| PRO["晋升为发布版本"]
-    EV -->|退化| RB["自动回滚"]
-    PRO --> CTX["跨运行上下文<br/>validated_tool_versions<br/>源码工具用 candidate_id"]
-    CTX --> P
-```
+![生成工具的评估和发布](diagrams/09-tool-evolution.svg)
 
 ### 批量节省调用与费用统计
 

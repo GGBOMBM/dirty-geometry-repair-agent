@@ -1,0 +1,11 @@
+flowchart LR
+    DEF["当前快照：<br/>缺陷 + 局部证据"] --> FIL["eligible_actions<br/>缺陷 / 前置条件<br/>已安装 / 未尝试"]
+    NAT["NATIVE_SPECS<br/>discover_native：<br/>二进制 +<br/>--capabilities"] --> FIL
+    EXT["本次注册的 ext_*"] --> FIL
+    FIL --> CTX["Planner 上下文<br/>candidate_tools /<br/>extension_operators"]
+    CTX --> P["Planner（LLM）"]
+    P --> ECTX["Executor 上下文<br/>proposed_tools"]
+    ECTX --> C["MCP 客户端<br/>session.call_tool"]
+    C --> W["MCP worker<br/>工具 schema<br/>只在 Python 侧"]
+    W --> NR["新快照 + 实测反馈"]
+    NR --> DEF

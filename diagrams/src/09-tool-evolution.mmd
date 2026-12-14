@@ -1,0 +1,10 @@
+flowchart LR
+    P["Planner 提议<br/>配方 / 表面程序 / 源码"] --> T["隔离试跑<br/>独立 MCP worker"]
+    T -->|缺陷改善且无新增| R["注册 ext_*<br/>绑定当前快照"]
+    T -->|失败原因| P
+    R --> CAT["SQLite 工具候选库<br/>版本 · 缺陷范围 · 指纹"]
+    CAT -->|至少 3 个独立留出网格| EV["配对评估<br/>候选 vs 基线 · 0 token"]
+    EV -->|有新达标且无退化| PRO["晋升为发布版本"]
+    EV -->|退化| RB["自动回滚"]
+    PRO --> CTX["跨运行上下文<br/>validated_tool_versions<br/>源码工具用 candidate_id"]
+    CTX --> P
