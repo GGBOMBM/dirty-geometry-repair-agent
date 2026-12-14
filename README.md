@@ -63,6 +63,35 @@ uv pip install -r requirements.txt --torch-backend cpu
 
 如 BGE-M3 的依赖已经安装在另一个环境，可通过 `[rag].python_executable` 指定该环境的 Python 路径。嵌入计算在独立本地进程运行。
 
+## 架构
+
+### 修复流程
+
+```mermaid
+flowchart TD
+    I["输入网格<br/>meshio → 三角面"] --> S["内容寻址快照 + SQLite 审计"]
+    S --> D["诊断 + 局部证据<br/>inspect / localize"]
+    D --> Q{"economy?"}
+    Q -->|是| E["本地规则<br/>绕向修正 / 底面重剖分"]
+    Q -->|否| P["Planner（LLM）<br/>计划 / 观察 / 扩展"]
+    E -->|达标| V["独立验收<br/>档位 + 保真度"]
+    E -->|未达标| P
+    P -->|inspect_regions| O["只读观察"]
+    O --> P
+    P -->|extension 提议| X["隔离试跑<br/>独立 MCP worker"]
+    X -->|失败原因| P
+    X -->|通过 → 注册 ext_*| A["Executor（LLM）<br/>审批一个动作"]
+    P -->|计划内动作| A
+    A --> T["MCP 工具<br/>builtin / CGAL / Geogram / OCCT / ext_*"]
+    T --> N["新快照<br/>实测缺陷变化"]
+    N --> V
+    N -->|未达标| P
+    V -->|达标| Z["导出 → 重读复验"]
+    V -->|未达标且无候选或预算耗尽| B["保留最佳快照<br/>needs_review"]
+```
+
+每次工具调用后都会重新诊断并写入新节点；分支搜索（LangGraph 状态机）可在旧快照上继续尝试其他候选。
+
 ## 模型规划
 
 在本地的 `config.local.toml` 中添加示例配置里的 `[repair_agent]` 表，也可以用 `--config` 指定文件。填写 `base_url`、`model`、`api_key` 后启用兼容 Chat Completions 的模型。配置模板中的三项均留空，默认使用本地规则。模型接收诊断指标、候选工具和近期执行摘要，用于排序修复动作；工具上下文只带当前快照可用的候选工具，已发布工具与案例配方中的源码工具用 `candidate_id` 引用、不重复携带源码。模型超时或返回无效计划时回退到本地规则。SQLite 的 `plans` 表记录动作顺序、来源和理由。
@@ -92,6 +121,20 @@ MCP 服务器（`mcp_servers/worker.py`）注册的工具不会把 schema 直接
 
 上下文还带有剩余工具调用、剩余模型调用、剩余观察次数和剩余扩展提议次数。`inspect` 观察请求接受 `kind` 与 `region_ids` 并用，拒绝时会说明具体原因（例如未知 kind 列出可用类型、观察预算已用尽），并进入下一轮的 `previous_request_error`。
 
+```mermaid
+flowchart LR
+    DEF["当前快照：缺陷 + 局部证据"] --> FIL["eligible_actions<br/>缺陷 / 前置条件 / 已安装 / 未尝试"]
+    NAT["NATIVE_SPECS<br/>discover_native：二进制 + --capabilities"] --> FIL
+    EXT["本次注册的 ext_*"] --> FIL
+    FIL --> CTX["Planner 上下文<br/>candidate_tools / extension_operators"]
+    CTX --> P["Planner（LLM）"]
+    P --> ECTX["Executor 上下文<br/>proposed_tools"]
+    ECTX --> C["MCP 客户端<br/>session.call_tool"]
+    C --> W["MCP worker<br/>工具 schema 只在 Python 侧"]
+    W --> NR["新快照 + 实测反馈"]
+    NR --> DEF
+```
+
 ### 生成工具的评估和发布
 
 「生成 → 试跑 → 留出评估 → 晋升/回滚」构成项目的工具自进化机制。
@@ -110,6 +153,19 @@ python -m storage.tool_trials rollback <已发布候选ID>
 `evaluate` 对每个输入使用同样的工具预算，分别跑候选优先与对照路线。对照优先使用同系列的已发布版本，无版本时使用规则搜索。两组都走真实 MCP、二档验收、表面保真度检查和导出复检，模型调用量为零。自动晋升要求候选工具参与并修复至少一个对照组未达标的网格，同时对照组已达标的网格全部继续达标。复验当前版本时，对照为上一发布版本或规则搜索，测出退化就自动回退。手动回滚同样保留审计记录。出现 MCP 执行异常时，本轮评估中止。历史会保存逐网格的结果、实际工具调用数、耗时、模型用量和验收指标。源码评估读取同样的 `[source_tools].image` 配置。
 
 后续 Planner 仅收到对当前快照匹配且依赖版本兼容的已发布配方，跨运行案例提示也遵循这道门槛。Planner 重新提议配方时，仍会在新快照上通过 MCP 试跑，再交由 Executor 审阅。
+
+```mermaid
+flowchart LR
+    P["Planner 提议<br/>配方 / 表面程序 / 源码"] --> T["隔离试跑<br/>独立 MCP worker"]
+    T -->|缺陷改善且无新增| R["注册 ext_*<br/>绑定当前快照"]
+    T -->|失败原因| P
+    R --> CAT["SQLite 工具候选库<br/>版本 · 缺陷范围 · 指纹"]
+    CAT -->|至少 3 个独立留出网格| EV["配对评估<br/>候选 vs 基线 · 0 token"]
+    EV -->|有新达标且无退化| PRO["晋升为发布版本"]
+    EV -->|退化| RB["自动回滚"]
+    PRO --> CTX["跨运行上下文<br/>validated_tool_versions<br/>源码工具用 candidate_id"]
+    CTX --> P
+```
 
 ### 批量节省调用与费用统计
 
