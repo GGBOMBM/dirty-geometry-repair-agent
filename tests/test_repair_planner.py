@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 import subprocess
@@ -8,14 +9,70 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from unittest.mock import patch
 
 import meshio
 from test_mesh_repair import FACES, POINTS
 
+from agents.executor import ChatExecutor
+from agents.planner import ChatPlanner, PlannerConfig, PlannerError
+from agents.workflow import RepairRun
+from geometry.mesh import Mesh
 from storage.cost_report import summarize_cost
+from storage.journal import Journal
+from storage.snapshots import Snapshots
 
 
 class PlannerTests(unittest.TestCase):
+    def test_invalid_planner_output_falls_back_and_executor_retries(self):
+        config = PlannerConfig("http://localhost:1/v1", "test-model", "test-key", max_calls=2)
+        planner, executor = ChatPlanner(config), ChatExecutor(config)
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            journal, snapshots = Journal(db), Snapshots(base / "snapshots")
+            run = RepairRun(journal, snapshots, 2, 3, 30, None, native_dir=base / "no-native",
+                            model_planner=planner, model_executor=executor)
+            artifact = snapshots.save(Mesh(POINTS, FACES[:-1]))
+            with patch.object(planner, "make_plan", side_effect=PlannerError("model returned an invalid plan")), patch.object(
+                executor, "dispatch", side_effect=[PlannerError("model connection failed"), ("fill_small_holes", "Close loop")]
+            ) as dispatch:
+                winner, _ = asyncio.run(run.search(artifact, "open tetrahedron"))
+            self.assertEqual(winner.tier, 2)
+            self.assertEqual((run.model_calls, run.executor_model_calls), (2, 2))
+            self.assertIn("fill_small_holes", dispatch.call_args.args[0])
+            audited = [(stage, json.loads(report)) for stage, report in db.execute(
+                "SELECT stage, report FROM agent_events WHERE stage IN ('planner', 'executor_dispatch') ORDER BY id"
+            )]
+            self.assertTrue(audited[0][1]["retrying"])
+            self.assertEqual(audited[2][1]["source"], "rules_fallback")
+            self.assertTrue(audited[3][1]["retrying"])
+
+    def test_model_outage_preserves_best_repair_snapshot(self):
+        config = PlannerConfig("http://localhost:1/v1", "test-model", "test-key", max_calls=2)
+        for failing_role in ("planner", "executor"):
+            with self.subTest(failing_role=failing_role), tempfile.TemporaryDirectory() as directory, closing(
+                sqlite3.connect(":memory:")
+            ) as db:
+                base = Path(directory)
+                journal, snapshots = Journal(db), Snapshots(base / "snapshots")
+                planner, executor = ChatPlanner(config), ChatExecutor(config)
+                run = RepairRun(journal, snapshots, 2, 3, 30, None, native_dir=base / "no-native",
+                                model_planner=planner, model_executor=executor)
+                artifact = snapshots.save(Mesh(POINTS, FACES[:-1]))
+                failing_model, method = (planner, "make_plan") if failing_role == "planner" else (executor, "dispatch")
+                with patch.object(planner, "complete", return_value={
+                    "actions": ["fill_small_holes"], "diagnosis": "Open loop", "reason": "Patch the missing face",
+                }), patch.object(failing_model, method, side_effect=PlannerError("model connection failed")) as failure:
+                    winner, best = asyncio.run(run.search(artifact, "open tetrahedron"))
+                self.assertIsNone(winner)
+                self.assertEqual(best.artifact, artifact)
+                self.assertEqual(failure.call_count, 2)
+                errors = [json.loads(report) for report, in db.execute(
+                    "SELECT report FROM agent_events WHERE json_extract(report, '$.source') = 'model_error' ORDER BY id"
+                )]
+                self.assertEqual([e["retrying"] for e in errors], [True, False])
+                self.assertTrue(errors[-1]["halted"])
+
     def test_dual_models_feedback_replans_after_unchanged_mcp_result(self):
         requests = []
         responses = [

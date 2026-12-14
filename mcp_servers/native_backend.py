@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
 from geometry.localize import MAX_CGAL_HOLE_EDGES, boundary_regions, is_cgal_hole
 from geometry.mesh import Mesh, edges
 
@@ -21,6 +22,7 @@ NATIVE_ACTIONS = {
     "cgal_remove_self_intersections": "cgal",
     "geogram_repair": "geogram",
     "occ_sew_faces": "occt",
+    "occ_shape_fix": "occt",
 }
 MAGIC = b"mesh-repair-v1"
 
@@ -110,7 +112,19 @@ class NativeTool:
         if not np.isfinite(restored).all():
             raise ValueError("Native mesh has non-finite output coordinates")
         candidate = Mesh(restored, triangles)
+        if self.action == "occ_shape_fix":
+            deviation = surface_deviation(mesh, candidate)
+            if deviation.get("status") != "measured" or deviation["symmetric_max"] > DEFAULT_TOLERANCE:
+                raise ValueError("OCCT ShapeFix tessellation exceeded the two-way surface deviation limit")
         return mesh if _only_reindexed(mesh, candidate) else candidate
+
+
+def _occt_supports_shape_fix(command) -> bool:
+    try:
+        result = subprocess.run([*command, "--capabilities"], stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and b"occ_shape_fix" in result.stdout.split()
 
 
 def discover_native(directory: Path, wsl_distribution: str | None, timeout: float) -> dict[str, NativeTool]:
@@ -135,5 +149,9 @@ def discover_native(directory: Path, wsl_distribution: str | None, timeout: floa
             with path.open("rb") as file:
                 digest = hashlib.file_digest(file, "sha256").hexdigest()
             backends[backend] = (command, f"1:{backend}:{digest}")
-    return {action: NativeTool(action, *backends[backend], timeout)
-            for action, backend in NATIVE_ACTIONS.items() if backend in backends}
+    tools = {action: NativeTool(action, *backends[backend], timeout)
+             for action, backend in NATIVE_ACTIONS.items() if backend in backends}
+    shape_fix = tools.get("occ_shape_fix")
+    if shape_fix and not _occt_supports_shape_fix(shape_fix.command):
+        del tools["occ_shape_fix"]
+    return tools

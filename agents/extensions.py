@@ -22,18 +22,19 @@ class StagedExtension:
         return {**self.recipe.payload(), "version": self.recipe.version, "verified_geometry": self.after.report()}
 
 
-def compatible_extension(action: dict) -> bool:
+def compatible_extension(action: dict, native: dict | None = None) -> bool:
     if not action["name"].startswith("ext_"):
         return False
     try:
-        recipe = Recipe.parse(action.get("extension"))
+        recipe = Recipe.parse(action.get("extension"), native)
     except ValueError:
         return False
     return (recipe.name, recipe.version) == (action["name"], action["version"])
 
 
-def check_improvement(before: Diagnostics, after: Diagnostics) -> None:
-    if not after.faces or after.faces < before.faces - before.duplicate_faces - before.degenerate_faces:
+def check_improvement(before: Diagnostics, after: Diagnostics, *, equivalent_surface: bool = False) -> None:
+    if not after.faces or (not equivalent_surface
+                           and after.faces < before.faces - before.duplicate_faces - before.degenerate_faces):
         raise ValueError("Extension removed surface triangles beyond the diagnosed duplicates and degenerates")
     worsening = [field for field in DEFECTS if getattr(after, field) > getattr(before, field)]
     if worsening:

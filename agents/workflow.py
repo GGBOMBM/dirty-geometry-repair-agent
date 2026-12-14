@@ -22,7 +22,7 @@ from geometry.mesh import Diagnostics, inspect
 from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
-from mcp_servers.extensions import MAX_TOLERANCE, OPERATORS, Recipe, boundary_matches
+from mcp_servers.extensions import MAX_STEPS, MAX_TOLERANCE, NATIVE_OPERATORS, OPERATORS, Recipe, boundary_matches
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, discover_native
 from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS
 from mcp_servers.tools import tool_versions
@@ -166,6 +166,7 @@ class RepairRun:
         self.program_plan_reviews: set[str] = set()
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
+        self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
         self.versions.update({name: tool.version for name, tool in self.native_tools.items()})
         self.diagnostics = {}
         self.intersection_pairs = {}
@@ -316,9 +317,11 @@ class RepairRun:
         native = []
         if d.tier < 2:
             if d.open_edges:
-                native.extend(("cgal_fill_holes", "occ_sew_faces"))
+                native.extend(("cgal_fill_holes", "occ_sew_faces", "occ_shape_fix"))
             if d.nonmanifold_edges:
                 native.append("cgal_duplicate_nonmanifold")
+                if not d.open_edges:
+                    native.append("occ_shape_fix")
             if d.self_intersections:
                 native.append("cgal_remove_self_intersections")
             native.extend(("cgal_repair_soup", "geogram_repair"))
@@ -424,13 +427,13 @@ class RepairRun:
         analysis = self.analyze_node(root, self.localize_node(root)) if self.semantic or self.dual_agents else None
         cases = self.journal.retrieve(
             root.diagnostics, self.target, self.versions, semantic=self.semantic, analysis=analysis,
-            compatible_extension=compatible_extension if self.dual_agents else None,
+            compatible_extension=self.is_compatible_extension if self.dual_agents else None,
         )
         if self.dual_agents:
             allowed = set(self.eligible_actions(root, analysis))
             hints = []
             for score, case_id, trace in cases:
-                if trace[0]["name"] not in allowed and not compatible_extension(trace[0]):
+                if trace[0]["name"] not in allowed and not self.is_compatible_extension(trace[0]):
                     continue
                 hint = {"run_id": case_id, "similarity": score,
                         "actions": [step["name"] for step in trace]}
@@ -502,6 +505,9 @@ class RepairRun:
         return {name: self.extensions[(artifact, name)].description() for name in actions
                 if (artifact, name) in self.extensions}
 
+    def is_compatible_extension(self, action: dict) -> bool:
+        return compatible_extension(action, self.native_registry)
+
     def find_extension_evidence(self, parent: Node, include_horizontal: bool = False) -> dict:
         diagnostics = parent.diagnostics
         if parent.artifact not in self.extension_evidence:
@@ -546,7 +552,7 @@ class RepairRun:
             if not automatic:
                 self.extension_proposals += 1
             details["attempt"] = self.extension_proposals
-            recipe = Recipe.parse(proposal)
+            recipe = Recipe.parse(proposal, self.native_registry)
             details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
             key = (parent.artifact, recipe.name)
             existing_version = self.versions.get(recipe.name)
@@ -567,7 +573,18 @@ class RepairRun:
             output = result["artifact"]
             after, _, _ = await asyncio.to_thread(self.validate, output)
             details["after"] = after.report()
-            check_improvement(parent.diagnostics, after)
+            equivalent_surface = False
+            if (isinstance(recipe, Recipe) and any(op == "occ_shape_fix" for op, _ in recipe.steps)
+                    and after.faces < parent.diagnostics.faces):
+                deviation = await asyncio.to_thread(
+                    surface_deviation, self.snapshots.load(parent.artifact), self.snapshots.load(output)
+                )
+                details["probe_fidelity"] = deviation
+                limit = DEFAULT_TOLERANCE if self.max_deviation is None else min(
+                    DEFAULT_TOLERANCE, self.max_deviation
+                )
+                equivalent_surface = deviation.get("status") == "measured" and deviation["symmetric_max"] <= limit
+            check_improvement(parent.diagnostics, after, equivalent_surface=equivalent_surface)
             probe_ms = round((perf_counter() - started) * 1000)
         except Exception as exc:
             reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
@@ -620,9 +637,24 @@ class RepairRun:
                     evidence = await asyncio.to_thread(self.find_extension_evidence, parent, True)
                 except Exception as exc:
                     evidence = {"status": "unavailable", "error": type(exc).__name__}
-                context.update(extension_operators=OPERATORS,
-                               extension_proposals_left=MAX_PROPOSALS - self.extension_proposals,
-                               extension_evidence=evidence)
+                evidence = dict(evidence)
+                d = parent.diagnostics
+                if self.native_tools and (d.open_edges or d.nonmanifold_edges or d.self_intersections):
+                    evidence["native_composition"] = {
+                        "blockers": [name for name in ("open_edges", "nonmanifold_edges", "reversed_edges",
+                                                      "duplicate_faces", "degenerate_faces") if getattr(d, name)],
+                        "boundary_loops": analysis["boundary_count"],
+                        "cgal_fillable_loops": analysis["cgal_fillable_boundary_count"],
+                        "same_component_intersection_samples": analysis["same_component_pairs"],
+                        "cross_component_intersection_samples": analysis["cross_component_pairs"],
+                    }
+                context.update(
+                    extension_operators={name: description for name, description in OPERATORS.items()
+                                         if name not in NATIVE_OPERATORS or name in self.native_registry},
+                    extension_max_steps=MAX_STEPS,
+                    extension_proposals_left=MAX_PROPOSALS - self.extension_proposals,
+                    extension_evidence=evidence,
+                )
                 if evidence.get('surface_program_patches'):
                     context['program_operators'] = PROGRAM_OPERATORS
             descriptions = self.extension_descriptions(parent.artifact, candidates)
@@ -641,9 +673,15 @@ class RepairRun:
                     retry = attempt == 0 and exc.retryable and self.model_calls < model.config.max_calls
                     self.journal.agent_event(self.id, parent.id, "planner", {
                         "source": "model_error", "error": str(exc), "retrying": retry,
+                        "halted": not retry and not exc.invalid_output,
                     })
                     if not retry:
-                        raise PlannerError(f"Planner model unavailable: {exc}") from exc
+                        if exc.invalid_output:
+                            actions = [name for name in candidates if not name.startswith("ext_")]
+                            reason, source = str(exc), "rules_fallback"
+                            diagnosis, proposal = "Use measured defects and eligible built-in tools.", None
+                            break
+                        return {"halt": True, "pending_actions": [], "inspection_request": None}
                     context["previous_request_error"] = str(exc)
                     await asyncio.sleep(0.5)
             if isinstance(proposal, InspectRegions):
@@ -661,7 +699,7 @@ class RepairRun:
                 if (not actions and evidence.get('horizontal_overlap_patches')
                         and parent.artifact not in self.horizontal_plan_reviews
                         and self.model_calls < model.config.max_calls):
-                    recipe = Recipe.parse({'steps': [{'op': 'retriangulate_horizontal_patch'}]})
+                    recipe = Recipe.parse({'steps': [{'op': 'retriangulate_horizontal_patch'}]}, self.native_registry)
                     if (parent.artifact, recipe.name) not in self.probed_extensions:
                         self.horizontal_plan_reviews.add(parent.artifact)
                         self.feedback.append({'snapshot_node': parent.id, 'status': 'untried_supported_extension',
@@ -701,22 +739,28 @@ class RepairRun:
                 "halted": True,
             })
             return {"halt": True, "dispatched_action": None}
-        self.executor_model_calls += 1
-        try:
-            extensions = self.extension_descriptions(parent.artifact, actions)
-            action, reason = await asyncio.to_thread(model.dispatch, actions, {
-                "snapshot_node": parent.id, "target_tier": self.target,
-                "geometry": parent.diagnostics.report(), "local_analysis": state["analysis"],
-                "plan": {"diagnosis": state["plan_diagnosis"], "reason": state["plan_reason"],
-                         "actions": actions},
-                "latest_feedback": self.feedback[-1] if self.feedback else None,
-                **({"extension_tools": extensions} if extensions else {}),
-            })
-        except PlannerError as exc:
-            self.journal.agent_event(self.id, parent.id, "executor_dispatch", {
-                "source": "model_error", "error": str(exc),
-            })
-            raise PlannerError(f"Executor model unavailable: {exc}") from exc
+        extensions = self.extension_descriptions(parent.artifact, actions)
+        context = {
+            "snapshot_node": parent.id, "target_tier": self.target,
+            "geometry": parent.diagnostics.report(), "local_analysis": state["analysis"],
+            "plan": {"diagnosis": state["plan_diagnosis"], "reason": state["plan_reason"], "actions": actions},
+            "latest_feedback": self.feedback[-1] if self.feedback else None,
+            **({"extension_tools": extensions} if extensions else {}),
+        }
+        for attempt in range(2):
+            self.executor_model_calls += 1
+            try:
+                action, reason = await asyncio.to_thread(model.dispatch, actions, context)
+                break
+            except PlannerError as exc:
+                retry = attempt == 0 and exc.retryable and self.executor_model_calls < model.config.max_calls
+                self.journal.agent_event(self.id, parent.id, "executor_dispatch", {
+                    "source": "model_error", "error": str(exc), "retrying": retry, "halted": not retry,
+                })
+                if not retry:
+                    return {"halt": True, "dispatched_action": None}
+                context["previous_request_error"] = str(exc)
+                await asyncio.sleep(0.5)
         self.executor_replies += 1
         self.journal.agent_event(self.id, parent.id, "executor_dispatch", {
             "source": "model", "action": action, "reason": reason,
@@ -864,9 +908,10 @@ class RepairRun:
             graph.add_node("execute_dispatch", self.execute_dispatch)
             graph.add_node("return_feedback", self.return_feedback)
             graph.add_conditional_edges(
-                "plan_snapshot", lambda state: ('observe_plan' if state.get('inspection_request') else
+                "plan_snapshot", lambda state: (END if state.get("halt") else
+                                                'observe_plan' if state.get('inspection_request') else
                                                 'dispatch_plan' if state['pending_actions'] else 'select_snapshot'),
-                ['observe_plan', 'dispatch_plan', 'select_snapshot'],
+                [END, 'observe_plan', 'dispatch_plan', 'select_snapshot'],
             )
             graph.add_conditional_edges(
                 "dispatch_plan",

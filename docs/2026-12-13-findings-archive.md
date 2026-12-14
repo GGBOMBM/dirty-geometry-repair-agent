@@ -748,6 +748,32 @@ PlannerError: Executor model call budget exhausted
 
 改为：预算耗尽时记录 `halted` 事件并返回 `halt: True`，图的 `dispatch_plan` 条件边直接走到 END，`search()` 返回最佳快照 → `needs_review`。API 失败（连接/鉴权）仍按原约定中止并记录错误。
 
+## 14. 原生算子组合复验与 OCCT 接缝修复
+
+### 14.1 Planner 自主组合
+
+扩展配方、隔离 MCP worker 和案例复用统一使用本次运行的原生算子配置。Planner 只收到已安装算子和当前快照上的前置条件证据。运行日志记录提议的步骤、试跑后的诊断，以及失败发生的步骤和原因。控制器独立验收，Executor 审阅通过试跑的扩展。
+
+用真实双模型重跑 Thingi10K 的 `68250`、`39370`、`112852`。三次都由 Planner 自主提出了 `cgal_duplicate_nonmanifold → cgal_fill_holes → cgal_remove_self_intersections`，三次都被试跑拒绝，无二档输出。用回归夹具验证真实 CGAL 与 OCCT worker 的两步配方能够注册、被 Executor 选中并达到二档。该回归固定模型回复以隔离模型波动。
+
+同一近重合缝夹具另用真实双模型运行。Planner 根据测得的间隙另选了 `cleanup → weld_boundary_vertices → orient`，配方注册后由真实 Executor 授权，验证达到二档，成功轨迹进入独立案例库。
+
+- `68250` 的非流形边由 12 降为 0，但拆分产生 48 条开边，自交从 139 增至 696。补洞需要独立、绕向一致且无重合缝的边界环，因此该配方在第二步中止。
+- `39370` 的配方跑完，开边由 4 增至 23，自交从 110 增至 265，试跑验收拒绝注册。
+- 限预算复跑 `112852` 时，真实 Planner 注册了 `align_t_junction_seams → cleanup → orient`，随后其原生 CGAL 配方在第二步因边界前置条件不满足而被拒绝。仍无二档输出。
+
+### 14.2 OCCT ShapeFix
+
+`occ_shape_fix` 对缝合后的 BRep 执行 ShapeFix、合并共面区域并重新三角化。独立验收仍检查缺陷，原生工具用两向距离限制表面变化。合并共面区域造成的面数减少仅在扩展试跑额外验证整个配方的两向偏差后放行。
+
+回归夹具上的 T 型接缝可修到二档。旧 `occ_sew_faces` 在该夹具上报告缝合改变了三角形拓扑。对历史剩余 10 个硬样本执行单次离线对照（先清理，再调用 ShapeFix），5 个返回候选、5 个拒绝，二档新增为 0。对 `68250` 的真实模型复跑中，Planner 提出的 `occ_shape_fix → cgal_remove_self_intersections` 因开边和自交增加而被拒绝。深层非共面自交与拆分后重合缝仍是几何能力缺口。
+
+### 14.3 调用失败与实验成本
+
+Planner 和 Executor 的可重试错误最多退避重试一次，并计入角色预算。Planner 的输出持续不合法时继续给 Executor 提供规则候选。连接失败或无合法授权时记录停止原因，保留最佳快照并返回 `needs_review`。
+
+真实模型的三次首轮共消耗 324,508 token。两次限预算复跑共消耗 111,675 token，仍为 0/2 达到二档。双模型接缝夹具消耗 14,308 token。配置缺少完整定价，金额未知。运行审计和离线诊断见本地 `logs/native-composition-20261214/`。
+
 ## 附录 A 提交清单
 
 | 提交 | 时间 | 内容 |

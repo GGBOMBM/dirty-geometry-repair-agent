@@ -207,11 +207,12 @@ class ExecutionAgent:
 
     async def probe_extension(self, recipe: Recipe | SurfaceProgram, artifact: str) -> dict:
         return await self._call_tool('mcp_servers.extension_worker', recipe.name, artifact,
-                                     [artifact, json.dumps(recipe.payload())],
-                                     error='Extension MCP worker did not return a mesh snapshot')
+                                     [artifact, json.dumps(recipe.payload()),
+                                      '--native-dir', str(self.native_dir),
+                                      '--native-timeout', str(self.native_timeout),
+                                      *(['--native-wsl', self.native_wsl] if self.native_wsl else [])])
 
-    async def _call_tool(self, module: str, action: str, artifact: str, options: list[str],
-                         *, error: str | None = None) -> dict:
+    async def _call_tool(self, module: str, action: str, artifact: str, options: list[str]) -> dict:
         parameters = StdioServerParameters(
             command=sys.executable,
             args=['-m', module, str(self.snapshots.root.resolve()), *options],
@@ -228,6 +229,9 @@ class ExecutionAgent:
             ):
                 await session.initialize()
                 response = await session.call_tool(action, {"artifact": artifact})
-        if response.isError or not response.structuredContent:
-            raise RuntimeError(error or str(response.content))
+        if response.isError:
+            message = " ".join(block.text for block in response.content if block.type == "text")
+            raise RuntimeError(message[:2000] or "Extension MCP worker reported an error")
+        if not response.structuredContent:
+            raise RuntimeError("Extension MCP worker did not return a mesh snapshot")
         return response.structuredContent

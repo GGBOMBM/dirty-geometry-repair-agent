@@ -40,6 +40,8 @@ TOOL_DESCRIPTIONS = {
     ),
     "geogram_repair": "Geogram topology repair, duplicate facets removal and close-vertex merging.",
     "occ_sew_faces": "OCCT sewing of triangular BRep faces across close coincident seams.",
+    "occ_shape_fix": ("Heal sewn BRep wires and tessellate changed face topology within a tight two-way fidelity bound. "
+                      "Use for seams that simple OCCT sewing cannot export as triangles."),
     "manifold_union_components": (
         "Boolean union of multiple closed outward-oriented components. Only use for "
         "overlapping component solids whose material should be combined."
@@ -95,7 +97,13 @@ Never repeat rejected or already attempted tools on the same unchanged snapshot.
 A failed tool reports the precondition it did not meet. Read that message and choose the
 prerequisite it implies instead of retrying the same tool on an unchanged snapshot.
 If no tool can address the remaining defect, return an empty actions list and
-explain what capability is missing. If extension_operators are supplied and can
+explain what capability is missing. If native_composition evidence is supplied,
+use its measured blockers, boundary evidence and previous attempts to decide
+whether new combinations of installed operators are appropriate. A multi-step
+recipe may address an intermediate blocker before running its final operation.
+Each step still checks its own preconditions, and the complete recipe must improve
+the original snapshot. Use distinct operators and respect extension_max_steps.
+If extension_operators are supplied and can
 address that gap, optionally include "extension":{"steps":[{"op":"weld_boundary_vertices",
 "tolerance":0.000001}]} in the same JSON object. Use only the supplied operators
 and parameter bounds. The controller will test the recipe and assign its tool
@@ -169,9 +177,13 @@ class PlannerConfig:
 
 class PlannerError(Exception):
     @property
+    def invalid_output(self) -> bool:
+        return str(self).startswith("model returned")
+
+    @property
     def retryable(self) -> bool:
         message = str(self)
-        return (message.startswith("model returned") or message == "model connection failed"
+        return (self.invalid_output or message == "model connection failed"
                 or re.match(r"HTTP (408|429|5\d\d)\b", message) is not None)
 
 
