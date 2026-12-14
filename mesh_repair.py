@@ -69,9 +69,11 @@ def main(argv=None) -> int:
     parser.add_argument("--native-dir", type=Path, default=DEFAULT_NATIVE_DIR)
     parser.add_argument("--native-wsl", help="WSL distribution for Linux native tools on Windows.")
     parser.add_argument("--from-node", type=int, help="Start a linked run from a saved snapshot node.")
+    parser.add_argument("--resume", metavar="RUN_ID",
+                        help="Continue a stopped run from its best saved snapshot.")
     args = parser.parse_args(argv)
-    if (args.input is None) == (args.from_node is None):
-        parser.error("Supply either an input mesh or --from-node.")
+    if sum(value is not None for value in (args.input, args.from_node, args.resume)) != 1:
+        parser.error("Supply exactly one of a mesh input, --from-node or --resume.")
     if args.budget < 1 or not 0 < args.timeout < float("inf"):
         parser.error("--budget and --timeout must be positive and finite.")
     if args.out.suffix.lower() not in {".obj", ".stl", ".ply", ".off", ".vtk", ".vtu", ".msh"}:
@@ -138,7 +140,8 @@ def main(argv=None) -> int:
         rag_warning = weights_missing(rag_config.model_path) if rag_config else None
         startup_warnings = [warning for warning in [*native_warnings, rag_warning, source_warning] if warning]
         report = {"run_id": engine.id, "target": args.target,
-                  "source": str(args.input.resolve()) if args.input else f"node:{args.from_node}",
+                  "source": (str(args.input.resolve()) if args.input else
+                             f"node:{args.from_node}" if args.from_node is not None else f"resume:{args.resume}"),
                   "requested_output": str(args.out.resolve()),
                   "journal": str(database), "run_log": str(log_path),
                   "started_at": datetime.now(UTC).isoformat(),
@@ -154,7 +157,17 @@ def main(argv=None) -> int:
                   "warnings": startup_warnings}
         try:
             origin, warnings = None, []
-            if args.from_node is not None:
+            if args.resume is not None:
+                if db.execute("SELECT 1 FROM runs WHERE id=?", (args.resume,)).fetchone() is None:
+                    raise ValueError(f"Unknown run {args.resume}")
+                chosen = journal.best_node(args.resume)
+                if chosen is None:
+                    raise ValueError(f"Run {args.resume} has no recoverable snapshot")
+                node_id, artifact = chosen
+                origin = (args.resume, node_id)
+                source = f"resume:{args.resume}"
+                report["resumed_from"] = {"run_id": args.resume, "node_id": node_id}
+            elif args.from_node is not None:
                 row = db.execute("SELECT run_id,artifact FROM nodes WHERE id=?",
                                  (args.from_node,)).fetchone()
                 if row is None or row[1] is None:

@@ -33,7 +33,10 @@ uv pip install -r requirements.txt
 
 ```powershell
 .\.venv\Scripts\python -m mesh_repair --from-node 12 --out alternative.obj
+.\.venv\Scripts\python -m mesh_repair --resume <run_id> --out repaired-again.obj
 ```
+
+`--resume RUN_ID` 用于一次没有完成目标或中途断开的运行（`needs_review`、`failed`、`interrupted`，或被强制终止留下的 `running`）：从该运行保存的最佳快照开始一个新运行，恢复它的动作轨迹（`trace`），并跳过这次运行已经尝试过的 `(快照, 动作)`（不计入新运行的工具预算）。模型与工具的预算按这次新运行的配置重新计算；`--store` 仍要指向该运行使用的存储。新建的运行在 `runs` 里记录 `source_run / source_node`，报告里带 `resumed_from`。
 
 快照按内容寻址保存在 `.mesh-repair/objects/`，一次运行的所有中间快照都会留下，批量运行会持续增长。`python -m storage.retention` 按窗口清理：`--keep-runs N` 保护最近 N 次运行引用到的全部快照，`--keep-days D` 保护在 D 天内启动的运行；两者可同时给出，任一窗口保护即不删。记录启动时间之前建立的旧库没有该字段，这些运行按"年龄未知"处理并一并保护。其余快照（含中断运行留下的、没有节点引用的孤儿文件）成为删除候选，按所属运行由旧到新排序；`--max-bytes` 可在此基础上继续删到指定字节数，达标即停。默认只输出报告，加 `--apply` 才真正删除。审计库中的行不会改动，被清理运行的历史记录仍然可查，但不能再从这些节点恢复网格。内容寻址让多次运行共用同一份快照，只要仍有被保留的运行引用它就不会删除。
 

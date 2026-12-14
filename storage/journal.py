@@ -104,6 +104,36 @@ class Journal:
             )
         return cursor.lastrowid
 
+    def best_node(self, run_id: str) -> tuple[int, str] | None:
+        """The run's best snapshot node, ordered like PlanningAgent.priority; export nodes excluded."""
+        best = None
+        for node_id, artifact, report in self.db.execute(
+                "SELECT id, artifact, report FROM nodes WHERE run_id=? AND artifact IS NOT NULL "
+                "AND COALESCE(action, '') != 'export'", (run_id,)):
+            data = json.loads(report or "{}")
+            geometry = data.get("geometry") or {}
+            tier = data.get("tier", geometry.get("tier", 0)) or 0
+            key = (-tier, geometry.get("self_intersections", 0) or 0,
+                   geometry.get("nonmanifold_edges", 0) or 0,
+                   geometry.get("nonmanifold_vertices", 0) or 0,
+                   geometry.get("open_edges", 0) or 0, geometry.get("reversed_edges", 0) or 0,
+                   (geometry.get("degenerate_faces", 0) or 0) + (geometry.get("duplicate_faces", 0) or 0))
+            if best is None or key < best[0]:
+                best = (key, node_id, artifact)
+        return (best[1], best[2]) if best else None
+
+    def trace_for(self, run_id: str, node_id: int) -> list[dict]:
+        """Reconstruct the action trace of a saved node from its ancestor chain."""
+        rows = {row[0]: row[1:] for row in self.db.execute(
+            "SELECT id, parent, action, report FROM nodes WHERE run_id=?", (run_id,))}
+        steps = []
+        while node_id in rows:
+            parent, action, report = rows[node_id]
+            if action is not None:
+                steps.append({"name": action, "version": json.loads(report or "{}").get("tool_version")})
+            node_id = parent
+        return list(reversed(steps))
+
     def finish_run(self, run: str, status: str, winner: int | None, candidate: CaseCandidate | None = None):
         with self.db:
             # Acquire the writer lock before looking for a representative so workers cannot admit the same case.

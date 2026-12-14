@@ -1222,7 +1222,10 @@ class RepairRun:
         binding = ACTIVE_USAGE.set(self.usage)
         try:
             self.root_artifact = artifact
-            root = self.record(None, artifact, None, "input", [])
+            # A continued run keeps the action trace of the node it starts from,
+            # so fidelity relaxation and the planner's current_trace stay truthful.
+            trace = self.journal.trace_for(origin[0], origin[1]) if origin is not None else []
+            root = self.record(None, artifact, None, "input", trace)
             self.budget_markers = {"planner": self.planner.priority(root),
                                    "executor": self.planner.priority(root)}
             if self.acceptable(root):
