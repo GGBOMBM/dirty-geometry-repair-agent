@@ -10,10 +10,15 @@ import tomllib
 from contextlib import closing
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 
+from meshio import ReadError
+
+from agents.diagnosis import analyze_causes, tool_profile
 from agents.workflow import Node, RepairRun
 from geometry.fidelity import DEFAULT_TOLERANCE
-from geometry.mesh import Mesh, read_mesh
+from geometry.localize import localize
+from geometry.mesh import Mesh, inspect, read_mesh
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
 from mcp_servers.source_tools import SourceSandbox
 from mesh_repair import publish
@@ -21,6 +26,8 @@ from storage import DEFAULT_LOG_DIR
 from storage.journal import VALIDATOR, Journal
 from storage.snapshots import Snapshots
 from storage.tool_catalog import MIN_HOLDOUTS, ToolCandidate, mesh_identity
+
+POOL_SUFFIXES = {".obj", ".stl", ".ply", ".off", ".vtk", ".vtu", ".msh"}
 
 
 def run_arm(mesh: Mesh, source: Path, candidate: ToolCandidate, action: dict | None, args, sandbox,
@@ -36,7 +43,8 @@ def run_arm(mesh: Mesh, source: Path, candidate: ToolCandidate, action: dict | N
             raise ValueError(f"Tool {action['name']} no longer matches the installed dependencies")
         artifact = snapshots.save(mesh)
         diagnostics, tier, _ = engine.validate(artifact)
-        if tier >= 2 or engine.tool_scope(Node(0, artifact, diagnostics, [], tier)) != candidate.scope:
+        if tier >= 2 or engine.tool_scope(Node(0, artifact, diagnostics, [], tier),
+                                         legacy=len(json.loads(candidate.scope)) == 2) != candidate.scope:
             raise ValueError(f"{source} must be dirty and match the candidate's defect scope")
         winner, root_or_best = asyncio.run(engine.search(artifact, str(source), tool_trial=action))
         failure = db.execute("SELECT report FROM nodes WHERE status='failed' LIMIT 1").fetchone()
@@ -109,6 +117,50 @@ def evaluate(catalog, args) -> dict:
     return catalog.record_evaluation(candidate, release, trials, policy=policy)
 
 
+def evaluate_pending(catalog, args) -> dict:
+    """Drain the durable candidate queue against a separately supplied holdout pool."""
+    if not args.pool.is_dir():
+        raise ValueError(f"Holdout pool is not a directory: {args.pool}")
+    pending = catalog.pending(VALIDATOR)
+    report = {"evaluations": [], "deferred": [], "unreadable": []}
+    if not pending:
+        return report
+    scopes = {candidate.scope for candidate in pending}
+    matching = {scope: {} for scope in scopes}
+    for path in sorted(args.pool.rglob("*")):
+        if path.suffix.lower() not in POOL_SUFFIXES or not path.is_file():
+            continue
+        try:
+            mesh, _ = read_mesh(path)
+            pairs = []
+            diagnostics = inspect(mesh, intersection_pairs=pairs)
+        except (OSError, ReadError, ValueError) as exc:
+            report["unreadable"].append({"mesh": str(path), "error": str(exc)})
+            continue
+        if diagnostics.tier >= 2:
+            continue
+        analysis = analyze_causes(localize(mesh, pairs, diagnostics.self_intersections))
+        for scope in (tool_profile(diagnostics, analysis), tool_profile(diagnostics, analysis, legacy=True)):
+            if scope in matching:
+                matching[scope].setdefault(mesh_identity(mesh), path)
+    attempted = 0
+    for candidate in pending:
+        if attempted >= args.limit:
+            break
+        used = catalog.used_meshes(candidate.family)
+        inputs = [path for mesh_id, path in matching[candidate.scope].items() if mesh_id not in used][:MIN_HOLDOUTS]
+        if len(inputs) < MIN_HOLDOUTS:
+            report["deferred"].append({"candidate": candidate.id, "matching_meshes": len(inputs)})
+            continue
+        attempted += 1
+        try:
+            options = SimpleNamespace(**{**vars(args), "candidate": candidate.id, "inputs": inputs})
+            report["evaluations"].append(evaluate(catalog, options))
+        except (OSError, ValueError, RuntimeError) as exc:
+            report["deferred"].append({"candidate": candidate.id, "error": str(exc)})
+    return report
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DEFAULT_LOG_DIR / "repair.sqlite3")
@@ -119,14 +171,20 @@ def main(argv=None) -> int:
     trial = commands.add_parser("evaluate", help="Compare a candidate against the active tool or rules")
     trial.add_argument("candidate")
     trial.add_argument("inputs", type=Path, nargs="+")
-    trial.add_argument("--budget", type=int, default=24)
-    trial.add_argument("--timeout", type=float, default=45)
-    trial.add_argument("--config", type=Path)
-    trial.add_argument("--native-dir", type=Path, default=DEFAULT_NATIVE_DIR)
-    trial.add_argument("--native-wsl")
+    drain = commands.add_parser("evaluate-pending", help="Evaluate queued candidates using a holdout directory")
+    drain.add_argument("--pool", type=Path, required=True)
+    drain.add_argument("--limit", type=int, default=10)
+    for command in (trial, drain):
+        command.add_argument("--budget", type=int, default=24)
+        command.add_argument("--timeout", type=float, default=45)
+        command.add_argument("--config", type=Path)
+        command.add_argument("--native-dir", type=Path, default=DEFAULT_NATIVE_DIR)
+        command.add_argument("--native-wsl")
     args = parser.parse_args(argv)
-    if args.command == "evaluate" and (args.budget < 1 or not 0 < args.timeout < math.inf):
+    if args.command in ("evaluate", "evaluate-pending") and (args.budget < 1 or not 0 < args.timeout < math.inf):
         parser.error("--budget and --timeout must be positive and finite")
+    if args.command == "evaluate-pending" and args.limit < 1:
+        parser.error("--limit must be positive")
     if not args.db.is_file():
         parser.error(f"Repair database not found: {args.db}")
     try:
@@ -134,6 +192,8 @@ def main(argv=None) -> int:
             catalog = Journal(db).tools
             if args.command == "evaluate":
                 result = evaluate(catalog, args)
+            elif args.command == "evaluate-pending":
+                result = evaluate_pending(catalog, args)
             elif args.command == "list":
                 result = catalog.list()
             else:

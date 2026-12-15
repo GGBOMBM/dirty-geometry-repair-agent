@@ -160,7 +160,7 @@ def main(argv=None) -> int:
             if args.resume is not None:
                 if db.execute("SELECT 1 FROM runs WHERE id=?", (args.resume,)).fetchone() is None:
                     raise ValueError(f"Unknown run {args.resume}")
-                chosen = journal.best_node(args.resume)
+                chosen = journal.best_node(args.resume, lambda artifact: (snapshots.root / f"{artifact}.npz").is_file())
                 if chosen is None:
                     raise ValueError(f"Run {args.resume} has no recoverable snapshot")
                 node_id, artifact = chosen
@@ -178,7 +178,9 @@ def main(argv=None) -> int:
                 source = str(args.input.resolve())
                 mesh, warnings = read_mesh(args.input)
                 artifact = snapshots.save(mesh)
-            winner, root_or_best = asyncio.run(engine.search(artifact, source, origin))
+            winner, root_or_best = asyncio.run(engine.search(
+                artifact, source, origin, restore_branches=args.resume is not None,
+            ))
             report["warnings"] = [*startup_warnings, *warnings]
             if winner is None:
                 _, tier, tetgen = engine.validate(root_or_best.artifact)
@@ -215,6 +217,7 @@ def main(argv=None) -> int:
                       agent_mode="dual_llm" if engine.dual_agents else "planner_llm" if config else "rules",
                       economy=engine.economy, economy_fallback=engine.economy_fallback,
                       case_admission=engine.case_admission,
+                      original_artifact=engine.root_artifact,
                       model_usage=engine.usage.report(), worker_log=str(worker_log) if worker_log.is_file() else None,
                       elapsed_ms=round((perf_counter() - started) * 1000))
         report["rag"] = engine.semantic.report() if engine.semantic else {"status": "disabled"}

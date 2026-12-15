@@ -51,8 +51,6 @@ class ReuseResolutionTests(unittest.TestCase):
             self.assertEqual(engine.resolve_reuse({"candidate_id": candidate_id}), RECIPE)
             self.assertEqual(engine.resolve_reuse({"steps": [{"op": "cleanup"}]}),
                              {"steps": [{"op": "cleanup"}]})
-            self.assertEqual(engine.candidate_id("ext_1", "recipe-v1:x"), candidate_id)
-            self.assertIsNone(engine.candidate_id("ext_1", "recipe-v1:y"))
 
     def test_an_unknown_candidate_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:

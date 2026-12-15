@@ -36,7 +36,7 @@ uv pip install -r requirements.txt
 .\.venv\Scripts\python -m mesh_repair --resume <run_id> --out repaired-again.obj
 ```
 
-`--resume RUN_ID` 用于一次没有完成目标或中途断开的运行（`needs_review`、`failed`、`interrupted`，或被强制终止留下的 `running`）：从该运行保存的最佳快照开始一个新运行，恢复它的动作轨迹（`trace`），并跳过这次运行已经尝试过的 `(快照, 动作)`（不计入新运行的工具预算）。模型与工具的预算按这次新运行的配置重新计算；`--store` 仍要指向该运行使用的存储。新建的运行在 `runs` 里记录 `source_run / source_node`，报告里带 `resumed_from`。
+`--resume RUN_ID` 可继续未达标、中止或崩溃的运行。从最近运行中仍存在的最佳快照开始，并重新纳入运行链上最多四个其他已保存快照。两个续跑入口都会恢复跨次动作轨迹和近期反馈。同版本工具已完成的试跑记录跨运行去重，工具异常可在新运行中重试。模型、修复深度和工具预算按新运行配置重新计算。`--store` 指向原存储，新运行记录 `source_run`、`source_node` 和 `original_artifact`。最终保真度始终以运行链的原始输入为基准，原始快照丢失时会停止并报告原因。
 
 ![续跑与恢复](diagrams/10-resume-run.svg)
 
@@ -154,6 +154,7 @@ Planner 生成的配方、补片程序和源码工具通过当前快照试跑后
 ```powershell
 python -m storage.tool_trials list
 python -m storage.tool_trials evaluate <候选ID> holdout-a.obj holdout-b.obj holdout-c.obj
+python -m storage.tool_trials evaluate-pending --pool path/to/holdouts --limit 10
 python -m storage.tool_trials history <候选ID>
 python -m storage.tool_trials rollback <已发布候选ID>
 ```
@@ -161,6 +162,10 @@ python -m storage.tool_trials rollback <已发布候选ID>
 `evaluate` 对每个输入使用同样的工具预算，分别跑候选优先与对照路线。对照优先使用同系列的已发布版本，无版本时使用规则搜索。两组都走真实 MCP、二档验收、表面保真度检查和导出复检，模型调用量为零。自动晋升要求候选工具参与并修复至少一个对照组未达标的网格，同时对照组已达标的网格全部继续达标。复验当前版本时，对照为上一发布版本或规则搜索，测出退化就自动回退。手动回滚同样保留审计记录。出现 MCP 执行异常时，本轮评估中止。历史会保存逐网格的结果、实际工具调用数、耗时、模型用量和验收指标。源码评估读取同样的 `[source_tools].image` 配置。
 
 后续 Planner 仅收到对当前快照匹配且依赖版本兼容的已发布配方，跨运行案例提示也遵循这道门槛。Planner 重新提议配方时，仍会在新快照上通过 MCP 试跑，再交由 Executor 审阅。
+
+`evaluate-pending` 处理 SQLite 中尚无评估记录的候选。从指定的独立留出目录按缺陷特征自动选样，包括交叠形态、共享顶点、非流形边入射面数和边界形态。重复几何及同系列的开发或评估样本会被排除。满足三个独立样本时运行同一套 MCP 配对评估，样本不足或运行异常的候选保留在队列中。队列可在修复任务之外单独运行。
+
+双模型 Planner 优先读取当前快照的反馈，并收到一个建议优先复核的缺陷区域。连续两次修复没有改善该快照时，下一轮会转向其他区域；前沿有其他分支时，控制器优先转向未停滞的快照。分支排序考虑自交、非流形等验收指标，仍可探索需要先改变拓扑再收口的中间结果。
 
 ![生成工具的评估和发布](diagrams/09-tool-evolution.svg)
 

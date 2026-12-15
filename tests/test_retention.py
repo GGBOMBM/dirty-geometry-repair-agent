@@ -49,6 +49,14 @@ class StoreFixture(unittest.TestCase):
 
 
 class RetentionTests(StoreFixture):
+    def test_kept_continuation_protects_its_original_input(self):
+        original = self.add_run("original", tetrahedron(0.0))
+        self.add_run("unrelated", tetrahedron(1.0))
+        revised = self.add_run("continuation", tetrahedron(2.0))
+        self.db.execute("UPDATE runs SET source_run='original' WHERE id='continuation'")
+        apply_prune(plan_prune(self.db, self.base / "objects", keep_runs=1), self.base / "objects")
+        self.assertEqual(self.stored(), {original, revised})
+
     def test_keeps_the_newest_run_and_drops_older_snapshots(self):
         self.add_run("old", tetrahedron(0.0))
         self.add_run("middle", tetrahedron(1.0))

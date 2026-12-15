@@ -29,11 +29,11 @@ from mcp_servers.source_tools import MAX_SOURCE, SourceRecipe, SourceSandbox
 from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS, SurfaceProgram
 from mcp_servers.tools import tool_versions
 from storage.embedding import BgeM3, diagnosis_text
-from storage.journal import VALIDATOR, CaseCandidate, Journal, case_profile
+from storage.journal import VALIDATOR, CaseCandidate, Journal
 from storage.snapshots import Snapshots
 from storage.tool_catalog import mesh_identity
 
-from .diagnosis import analyze_causes
+from .diagnosis import analyze_causes, tool_profile
 from .executor import ChatExecutor, ExecutionAgent
 from .extensions import (
     DEFECTS,
@@ -50,6 +50,8 @@ from .usage import ACTIVE_USAGE, ModelUsage
 
 FEEDBACK_BUDGET_BYTES = 24_000
 CASE_HINT_BUDGET_BYTES = 8_000
+RESUME_BRANCHES = 4
+REGION_ATTEMPTS = 2
 
 # Resolving a real overlap moves the surface where two sheets crossed, so an honest
 # self-intersection repair needs a looser bound than a tool that only reconnects what
@@ -84,6 +86,7 @@ class Node:
     diagnostics: Diagnostics
     trace: list[dict]
     tier: int
+    depth: int = 0
 
 
 class SearchState(TypedDict, total=False):
@@ -107,6 +110,8 @@ class SearchState(TypedDict, total=False):
     inspection_request: InspectRegions | None
     observations: list[dict]
     economy_route: str
+    resume_branches: list[Node]
+    focus_region: str | None
     halt: bool
 
 
@@ -177,8 +182,9 @@ class RepairRun:
         self.feedback = []
         self.rejections = {}
         self.attempts = {}
-        # (snapshot, action) pairs already tried by the run this one continues.
-        self.seen: set[tuple[str, str]] = set()
+        # Tool versions already tried by the lineage this run continues.
+        self.seen_versions: dict[tuple[str, str], set[str | None]] = {}
+        self.region_attempts: Counter[str] = Counter()
         self.extension_proposals = 0
         self.extensions: dict[tuple[str, str], StagedExtension] = {}
         self.probed_extensions: set[tuple[str, str]] = set()
@@ -251,19 +257,19 @@ class RepairRun:
             self.diagnostics[artifact] = diagnostics, tier, tetgen
         return self.diagnostics[artifact]
 
-    def record(self, parent, artifact, action, source, trace, **details) -> Node:
+    def record(self, parent, artifact, action, source, trace, *, depth=0, **details) -> Node:
         d, tier, tetgen = self.validate(artifact)
         fidelity = self.fidelity(artifact)
-        accepted = tier >= self.target and (
-            self.max_deviation is None or fidelity.get("status") != "measured"
-            or fidelity["agreement_max"] <= self.max_deviation)
+        node = Node(0, artifact, d, trace, tier, depth)
+        accepted = self.acceptable(node)
         status = "accepted" if accepted else "candidate"
         node_id = self.journal.node(self.id, parent, artifact, action, status,
                                     {"geometry": d.report(), "tetgen": tetgen, "tier": tier,
                                      "source": source, "validator": VALIDATOR,
                                      "fidelity": fidelity,
                                      "tool_version": trace[-1]["version"] if action else None, **details})
-        return Node(node_id, artifact, d, trace, tier)
+        node.id = node_id
+        return node
 
     async def step(self, parent: Node, action: str, source: str) -> Node | None:
         key = (parent.artifact, action)
@@ -272,9 +278,9 @@ class RepairRun:
             if cached and cached.id != parent.id:
                 new_trace = [*parent.trace, cached.trace[-1]]
                 return self.record(parent.id, cached.artifact, action, source, new_trace,
-                                   reused_node=cached.id)
+                                   depth=parent.depth + 1, reused_node=cached.id, trace_step=cached.trace[-1])
             return None
-        if key in self.seen:
+        if self.seen_tool(parent.artifact, action, self.versions.get(action)):
             return None
         if len(self.attempts) >= self.budget:
             return None
@@ -302,7 +308,8 @@ class RepairRun:
                 trace_step["extension"] = extension.recipe.payload()
             trace = [*parent.trace, trace_step]
             details = {"extension_probe_ms": extension.probe_ms} if extension else {}
-            node = self.record(parent.id, artifact, action, source, trace, tool_ms=elapsed_ms, **details)
+            node = self.record(parent.id, artifact, action, source, trace, depth=parent.depth + 1,
+                               trace_step=trace_step, tool_ms=elapsed_ms, **details)
         except Exception as exc:
             self.journal.node(self.id, parent.id, None, action, "failed",
                               {"source": source, "tool_version": self.versions.get(action),
@@ -325,27 +332,28 @@ class RepairRun:
         self.journal.analysis(self.id, node.id, analysis)
         return analysis
 
-    def tool_scope(self, node: Node, analysis: dict | None = None) -> str:
+    def tool_scope(self, node: Node, analysis: dict | None = None, *, legacy: bool = False) -> str:
         if analysis is None:
             analysis = analyze_causes(self.localize_node(node))
-        return json.dumps([case_profile(analysis), [bool(getattr(node.diagnostics, field)) for field in DEFECTS]],
-                          separators=(",", ":"))
+        return tool_profile(node.diagnostics, analysis, legacy=legacy)
 
     def released_tools(self, node: Node, analysis: dict | None = None):
-        return [candidate for candidate in self.journal.tools.active_for(self.tool_scope(node, analysis), VALIDATOR)
-                if self.is_compatible_extension(candidate.action())]
+        if analysis is None:
+            analysis = analyze_causes(self.localize_node(node))
+        scopes = [self.tool_scope(node, analysis), self.tool_scope(node, analysis, legacy=True)]
+        compatible = {}
+        for scope in scopes:
+            for candidate in self.journal.tools.active_for(scope, VALIDATOR):
+                if self.is_compatible_extension(candidate.action()):
+                    compatible.setdefault(candidate.name, candidate)
+        return list(compatible.values())
 
-    def candidate_id(self, name: str, version: str) -> str | None:
-        """The catalog id for a recipe previously registered as a tool candidate."""
-        for row in self.journal.tools.list():
-            if row.get("name") == name and row.get("version") == version:
-                return row["id"]
-        return None
-
-    def resolve_reuse(self, proposal: object) -> object:
+    def resolve_reuse(self, proposal: object, parent: Node | None = None) -> object:
         """Resolve the compact {"candidate_id": ...} form to the stored payload."""
         if isinstance(proposal, dict) and set(proposal) == {"candidate_id"}:
             candidate = self.journal.tools.get(str(proposal["candidate_id"]))
+            if parent is not None and not any(item.id == candidate.id for item in self.released_tools(parent)):
+                raise ValueError("Tool candidate is not released for this snapshot's defect profile")
             return candidate.action()["extension"]
         return proposal
 
@@ -506,7 +514,16 @@ class RepairRun:
         return actions, source
 
     async def try_economy(self, state: SearchState) -> SearchState:
-        root = state['root']
+        result = {}
+        for root in (state["root"], *state.get("resume_branches", [])):
+            if len(self.attempts) >= self.budget:
+                break
+            result.update(await self.economy_candidate({**state, **result}, root))
+            if "winner" in result:
+                break
+        return result
+
+    async def economy_candidate(self, state: SearchState, root: Node) -> SearchState:
         d = root.diagnostics
         if any((d.open_edges, d.nonmanifold_edges, d.nonmanifold_vertices, d.duplicate_faces, d.degenerate_faces)):
             self.journal.agent_event(self.id, root.id, 'economy', {
@@ -515,11 +532,11 @@ class RepairRun:
             })
             return {}
         current = root
-        if d.reversed_edges and len(current.trace) < self.max_depth:
+        if d.reversed_edges and current.depth < self.max_depth:
             current = await self.step(root, 'orient', 'economy') or root
         if (current.tier < self.target and current.diagnostics.self_intersections
                 and not current.diagnostics.reversed_edges and len(self.attempts) < self.budget
-                and len(current.trace) < self.max_depth):
+                and current.depth < self.max_depth):
             local = self.localize_node(current)
             evidence = {}
             if local['face_components'] == 1:
@@ -543,7 +560,7 @@ class RepairRun:
         if current.id != root.id:
             frontier = state['frontier'].copy()
             heapq.heappush(frontier, (self.planner.priority(current), current.id, current))
-            best = min((root, current), key=self.planner.priority)
+            best = min((state["best"], current), key=self.planner.priority)
             return {'frontier': frontier, 'best': best}
         return {}
 
@@ -607,7 +624,7 @@ class RepairRun:
                         continue
                     extension = step["extension"]
                     if compact_extension(extension) != extension:
-                        candidate_id = self.candidate_id(step["name"], step.get("version", ""))
+                        candidate_id = next((item.id for item in released if item.matches(step)), None)
                         if candidate_id is None:
                             continue
                         recipes[step["name"]] = {"candidate_id": candidate_id}
@@ -648,14 +665,27 @@ class RepairRun:
     async def select_snapshot(self, state: SearchState) -> SearchState:
         frontier = state["frontier"].copy()
         explored = state["explored"].copy()
+        deferred = []
+        parent = None
         while frontier and len(self.attempts) < self.budget:
-            _, _, parent = heapq.heappop(frontier)
-            depth = len(parent.trace)
+            item = heapq.heappop(frontier)
+            _, _, candidate = item
+            depth = candidate.depth
             if depth >= self.max_depth or (
-                not self.dual_agents and explored.get(parent.artifact, self.max_depth) <= depth
+                not self.dual_agents and explored.get(candidate.artifact, self.max_depth) <= depth
             ):
                 continue
-            explored[parent.artifact] = depth
+            if self.dual_agents and self.region_attempts[candidate.artifact] >= REGION_ATTEMPTS:
+                deferred.append(item)
+                continue
+            parent = candidate
+            break
+        if parent is None and deferred:
+            _, _, parent = deferred.pop(0)
+        for item in deferred:
+            heapq.heappush(frontier, item)
+        if parent is not None:
+            explored[parent.artifact] = parent.depth
             return {"frontier": frontier, "explored": explored, "parent": parent, "observations": []}
         return {"frontier": frontier, "parent": None}
 
@@ -675,15 +705,41 @@ class RepairRun:
         actions.extend(name for artifact, name in self.extensions if artifact == parent.artifact)
         return [name for name in actions
                 if name not in rejected and (parent.artifact, name) not in self.attempts
-                and (parent.artifact, name) not in self.seen]
+                and not self.seen_tool(parent.artifact, name, self.versions.get(name))]
 
     def seed_attempts(self, origin: tuple[str, int] | None) -> None:
-        """Skip attempts already made by the run that --from-node continues."""
         if origin is None:
             return
-        self.seen = set(self.journal.db.execute(
-            "SELECT p.artifact, n.action FROM nodes n JOIN nodes p ON n.parent = p.id "
-            "WHERE n.run_id = ? AND n.action IS NOT NULL", (origin[0],)))
+        lineage = json.dumps(self.journal.lineage(origin[0]))
+        for artifact, action, report in self.journal.db.execute(
+            "SELECT p.artifact,n.action,n.report FROM nodes n JOIN nodes p ON n.parent=p.id "
+            "WHERE n.run_id IN (SELECT value FROM json_each(?)) AND n.action IS NOT NULL "
+            "AND n.action!='export' AND n.status IN ('accepted','candidate','no_change')", (lineage,),
+        ):
+            key = (artifact, action)
+            self.seen_versions.setdefault(key, set()).add(json.loads(report).get("tool_version"))
+        history = list(self.journal.db.execute(
+            "SELECT n.artifact,e.report FROM agent_events e JOIN nodes n ON n.id=e.node_id "
+            "WHERE e.run_id IN (SELECT value FROM json_each(?)) AND e.stage IN "
+            "('executor_feedback','extension_rejected') ORDER BY e.id DESC LIMIT 24", (lineage,),
+        ))
+        for artifact, report in reversed(history):
+            feedback = json.loads(report)
+            if feedback.get("executor_feedback_conflict"):
+                feedback.pop("executor_feedback", None)
+            if "source_tool" in feedback:
+                feedback["source_tool"].pop("code", None)
+            self.feedback.append({**feedback, "snapshot_artifact": artifact})
+            if feedback.get("region_attempts") is not None:
+                self.region_attempts[artifact] = feedback["region_attempts"]
+            if feedback.get("status") == "extension_rejected" and (
+                feedback.get("after") or feedback.get("failure_code")
+            ):
+                self.seen_versions.setdefault((artifact, feedback["action"]), set()).add(feedback["version"])
+
+    def seen_tool(self, artifact: str, action: str, version: str | None) -> bool:
+        versions = self.seen_versions.get((artifact, action), ())
+        return version in versions or None in versions
 
     def extension_descriptions(self, artifact: str, actions: list[str]) -> dict:
         return {name: self.extensions[(artifact, name)].description() for name in actions
@@ -725,7 +781,8 @@ class RepairRun:
 
     async def stage_extension(self, parent: Node, proposal: object, *, automatic: bool = False) -> str | None:
         details = {"snapshot_node": parent.id, "attempt": self.extension_proposals,
-                   "source": "tool_trial" if self.tool_trial else "economy" if automatic else "planner"}
+                   "source": "tool_trial" if self.tool_trial else "economy" if automatic else "planner",
+                   "snapshot_artifact": parent.artifact}
         started = perf_counter()
         validated_output = False
         if not automatic and self.extension_proposals >= MAX_PROPOSALS:
@@ -738,7 +795,7 @@ class RepairRun:
             if not automatic:
                 self.extension_proposals += 1
             details["attempt"] = self.extension_proposals
-            proposal = self.resolve_reuse(proposal)
+            proposal = self.resolve_reuse(proposal, parent)
             recipe = Recipe.parse(proposal, self.native_registry, source_image=self.source_image)
             details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
             if isinstance(recipe, Recipe):
@@ -753,6 +810,8 @@ class RepairRun:
                 raise ValueError("Extension name conflicts with a registered tool")
             if key in self.probed_extensions:
                 raise ValueError("This recipe has already been proposed for the snapshot")
+            if self.seen_tool(*key, recipe.version):
+                raise ValueError("This version of the recipe was already used on the snapshot")
             self.probed_extensions.add(key)
             if isinstance(recipe, SourceRecipe):
                 result = await self.executor.probe_extension(recipe, parent.artifact, source_image=self.source_image)
@@ -841,6 +900,7 @@ class RepairRun:
         retry_extension = False
         observations = state.get('observations', [])
         regions = analysis['regions']
+        focus = regions[(self.region_attempts[parent.artifact] // REGION_ATTEMPTS) % len(regions)] if regions else None
         compact = {**analysis, 'regions': [{key: region[key] for key in ('region_id', 'kind', 'face_count')}
                                            for region in regions], 'findings': analysis['findings'][:6]}
         released = self.released_tools(parent, analysis)
@@ -851,6 +911,8 @@ class RepairRun:
             if self.stall_exceeded("planner", state):
                 return {"halt": True, "pending_actions": []}
             tetgen = self.validate(parent.artifact)[2]
+            related = [item for item in self.feedback if item.get("snapshot_artifact") == parent.artifact]
+            other = [item for item in self.feedback if item.get("snapshot_artifact") != parent.artifact]
             context = {
                 "target_tier": self.target, "snapshot_node": parent.id,
                 "geometry": parent.diagnostics.report(), "local_analysis": compact,
@@ -860,9 +922,17 @@ class RepairRun:
                 "observations_left": max(0, 2 - len(observations)),
                 "extension_proposals_left": max(0, MAX_PROPOSALS - self.extension_proposals),
                 "current_trace": [step["name"] for step in parent.trace],
-                "feedback": bounded_entries(self.feedback, FEEDBACK_BUDGET_BYTES, 8),
+                "feedback": bounded_entries([*other[-4:], *related[-6:]], FEEDBACK_BUDGET_BYTES, 8),
                 "case_hints": bounded_entries(state.get("case_hints", []), CASE_HINT_BUDGET_BYTES),
             }
+            if focus:
+                finding = next((item for item in analysis["findings"] if item["region_id"] == focus["region_id"]), {})
+                context["region_focus"] = {**finding, **focus}
+            if state["frontier"]:
+                context["alternative_snapshots"] = [
+                    {"node": node.id, "geometry": node.diagnostics.report()}
+                    for _, _, node in heapq.nsmallest(3, state["frontier"])
+                ]
             if self.economy_fallback is not None:
                 context['economy_result'] = self.economy_fallback
             if observations:
@@ -952,7 +1022,8 @@ class RepairRun:
                         and parent.artifact not in self.program_plan_reviews
                         and self.model_calls < self.call_limit("planner")):
                     self.program_plan_reviews.add(parent.artifact)
-                    review = {'snapshot_node': parent.id, 'status': 'untried_surface_program',
+                    review = {'snapshot_node': parent.id, 'snapshot_artifact': parent.artifact,
+                              'status': 'untried_surface_program',
                               'reason': 'Compose a program from the verified patch evidence and program_operators.'}
                     self.feedback.append(review)
                     self.journal.agent_event(self.id, parent.id, 'planner_review', review)
@@ -963,7 +1034,8 @@ class RepairRun:
                     recipe = Recipe.parse({'steps': [{'op': 'retriangulate_horizontal_patch'}]}, self.native_registry)
                     if (parent.artifact, recipe.name) not in self.probed_extensions:
                         self.horizontal_plan_reviews.add(parent.artifact)
-                        self.feedback.append({'snapshot_node': parent.id, 'status': 'untried_supported_extension',
+                        self.feedback.append({'snapshot_node': parent.id, 'snapshot_artifact': parent.artifact,
+                                              'status': 'untried_supported_extension',
                                               'operator': 'retriangulate_horizontal_patch',
                                               'reason': 'Review the verified horizontal patch before ending the plan.'})
                         self.journal.agent_event(self.id, parent.id, 'planner_review', self.feedback[-1])
@@ -981,7 +1053,8 @@ class RepairRun:
             "feedback_count": len(self.feedback),
         })
         return {"pending_actions": actions, "plan_source": source,
-                "plan_diagnosis": diagnosis, "plan_reason": reason, "inspection_request": None}
+                "plan_diagnosis": diagnosis, "plan_reason": reason, "inspection_request": None,
+                "focus_region": focus["region_id"] if focus else None}
 
     async def observe_plan(self, state: SearchState) -> SearchState:
         observation = await inspect_snapshot(state['inspection_request'], state['analysis'])
@@ -1066,7 +1139,15 @@ class RepairRun:
                 issue = "unchanged_snapshot"
             elif result is not None and result.tier < self.target:
                 issue = "target_not_met"
-        feedback = {"snapshot_node": parent.id, "action": action, "status": status,
+            elif result is not None and not self.acceptable(result):
+                issue = "fidelity_limit"
+                detail = (f"Deviation from the original input: {self.fidelity(result.artifact)['agreement_max']:.6g}; "
+                          f"limit: {self.fidelity_limit(result):.6g}")
+        improved = result is not None and self.planner.priority(result) < self.planner.priority(parent)
+        self.region_attempts[parent.artifact] = 0 if improved else self.region_attempts[parent.artifact] + 1
+        feedback = {"snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
+                    "action": action, "status": status,
+                    "focus_region": state.get("focus_region"), "region_attempts": self.region_attempts[parent.artifact],
                     "issue": issue, "reason": reason, "before": parent.diagnostics.report(),
                     "after": result.diagnostics.report() if result is not None else None,
                     "achieved_tier": result.tier if result is not None else parent.tier}
@@ -1210,18 +1291,20 @@ class RepairRun:
         return graph.compile()
 
     async def search(self, artifact: str, source: str, origin=None, *,
-                     tool_trial: dict | None = None) -> tuple[Node | None, Node]:
+                     tool_trial: dict | None = None, restore_branches: bool = False) -> tuple[Node | None, Node]:
         self.tool_trial = tool_trial
         self.seed_attempts(origin)
+        self.root_artifact = self.journal.original_artifact(origin[0]) if origin is not None else artifact
+        if not (self.snapshots.root / f"{self.root_artifact}.npz").is_file():
+            raise ValueError("Original input snapshot is missing; cannot verify cumulative fidelity")
         with self.journal.db:
             self.journal.db.execute(
-                "INSERT INTO runs (id, source, target, status, winner, source_run, source_node, started_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
+                "INSERT INTO runs (id, source, target, status, winner, source_run, source_node, started_at, "
+                "original_artifact) VALUES (?,?,?,?,?,?,?,?,?)",
                 (self.id, source, self.target, "running", None, *(origin or (None, None)),
-                 datetime.now(UTC).isoformat(timespec="seconds")))
+                 datetime.now(UTC).isoformat(timespec="seconds"), self.root_artifact))
         binding = ACTIVE_USAGE.set(self.usage)
         try:
-            self.root_artifact = artifact
             # A continued run keeps the action trace of the node it starts from,
             # so fidelity relaxation and the planner's current_trace stay truthful.
             trace = self.journal.trace_for(origin[0], origin[1]) if origin is not None else []
@@ -1230,9 +1313,25 @@ class RepairRun:
                                    "executor": self.planner.priority(root)}
             if self.acceptable(root):
                 return root, root
+            branches = [root]
+            if origin is not None and restore_branches:
+                restored = {artifact}
+                for node_id, alternate, run in self.journal.ranked_nodes(self.journal.lineage(origin[0])):
+                    if alternate in restored or not (self.snapshots.root / f"{alternate}.npz").is_file():
+                        continue
+                    trace = self.journal.trace_for(run, node_id)
+                    branch = self.record(None, alternate, None, "resumed_branch", trace, restored_from=(run, node_id))
+                    if self.acceptable(branch):
+                        return branch, root
+                    branches.append(branch)
+                    restored.add(alternate)
+                    if len(branches) >= 1 + RESUME_BRANCHES:
+                        break
+            frontier = [(self.planner.priority(node), node.id, node) for node in branches]
+            heapq.heapify(frontier)
             state = await self.build_graph().ainvoke(
-                {"root": root, "best": root, "explored": {},
-                 "frontier": [(self.planner.priority(root), root.id, root)]},
+                {"root": root, "best": min(branches, key=self.planner.priority), "explored": {},
+                 "frontier": frontier, "resume_branches": branches[1:]},
                 config={"recursion_limit": (len(self.versions) + 5) * (self.budget + 1) * self.max_depth + 8},
             )
             winner = state.get("winner")
@@ -1247,8 +1346,13 @@ class RepairRun:
     def finish(self, status: str, winner: Node | None = None, root: Node | None = None):
         candidate = None
         if status == 'accepted' and winner is not None and winner.trace:
-            analysis = self.analyze_node(root, self.localize_node(root))
-            candidate = CaseCandidate(root.diagnostics, winner.tier, winner.trace, analysis)
+            original = root
+            if root.artifact != self.root_artifact:
+                diagnostics, tier, _ = self.validate(self.root_artifact)
+                original = Node(root.id, self.root_artifact, diagnostics, [], tier)
+            localized = self.localize_node(original)
+            analysis = self.analyze_node(root, localized) if original is root else analyze_causes(localized)
+            candidate = CaseCandidate(original.diagnostics, winner.tier, winner.trace, analysis)
         self.case_admission = self.journal.finish_run(self.id, status, winner.id if winner else None, candidate)
         if self.semantic and self.case_admission and self.case_admission['status'] == 'new_case_saved':
             text = diagnosis_text(candidate.root.report(), candidate.analysis)

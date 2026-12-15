@@ -47,6 +47,44 @@ class JournalResumeHelpersTests(unittest.TestCase):
 
 
 class CliResumeTests(unittest.TestCase):
+    def test_resume_rejects_cumulative_drift_and_can_restore_a_sibling(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            store = base / "store"
+            snapshots = Snapshots(store / "objects")
+            original = Mesh(TETRA_POINTS, TETRA_FACES[:-1])
+            faithful = Mesh(TETRA_POINTS, TETRA_FACES)
+            drifted = Mesh(TETRA_POINTS + 2, TETRA_FACES)
+            reference = snapshots.save(original)
+            with closing(sqlite3.connect(store / "repair.sqlite3")) as db:
+                journal = Journal(db)
+                db.execute("INSERT INTO runs (id, source, target, status) VALUES (?,?,?,?)",
+                           ("old", "input.obj", 2, "needs_review"))
+                root = journal.node("old", None, reference, None, "candidate",
+                                    {"geometry": inspect(original).report()})
+                shifted = journal.node("old", root, snapshots.save(drifted), "cleanup", "candidate",
+                                       {"geometry": inspect(drifted).report()})
+                sibling = journal.node("old", root, snapshots.save(faithful), "fill_small_holes", "candidate",
+                                       {"geometry": inspect(faithful).report()})
+            config = base / "empty.toml"
+            config.write_text("", encoding="utf-8")
+            options = ["--store", str(store), "--config", str(config), "--log-dir", str(base / "logs"),
+                       "--native-dir", str(base / "native"), "--budget", "1"]
+            rejected = base / "shifted.obj"
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--from-node", str(shifted), "--out", str(rejected), *options]), 2)
+            self.assertFalse(rejected.exists())
+            output = base / "restored.obj"
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["--resume", "old", "--out", str(output), *options]), 0)
+            summary = json.loads(stdout.getvalue())
+            self.assertEqual(summary["tool_calls"], 0)
+            self.assertTrue(output.is_file())
+            with closing(sqlite3.connect(store / "repair.sqlite3")) as db:
+                report = db.execute("SELECT report FROM nodes WHERE id=?", (summary["winner_node"],)).fetchone()[0]
+                self.assertEqual(json.loads(report)["restored_from"], ["old", sibling])
+                self.assertEqual(Journal(db).original_artifact(summary["run_id"]), reference)
+
     def test_resume_continues_from_the_best_saved_node(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

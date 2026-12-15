@@ -1,5 +1,29 @@
 """Explain localized defects using observed evidence and qualified hypotheses."""
 
+import json
+
+from storage.journal import case_profile
+
+from .extensions import DEFECTS
+
+
+def tool_profile(diagnostics, analysis: dict, *, legacy: bool = False) -> str:
+    profile = [case_profile(analysis), [bool(getattr(diagnostics, field)) for field in DEFECTS]]
+    if not legacy:
+        patterns = set()
+        for region in analysis["regions"]:
+            kind = region["kind"]
+            if kind == "intersection":
+                patterns.add((kind, region.get("intersection_kind", "unknown"),
+                              region.get("shared_vertex_count", 0), bool(region.get("cross_component"))))
+            elif kind == "nonmanifold":
+                patterns.add((kind, region["face_count"]))
+            elif kind == "boundary":
+                patterns.add((kind, region["closed_loop"], region["consistent_winding"],
+                              bool(region["coincident_boundary_edges"]), min(5, region["vertex_count"])))
+        profile.append(sorted(patterns))
+    return json.dumps(profile, separators=(",", ":"))
+
 
 def analyze_causes(localization: dict) -> dict:
     findings = []

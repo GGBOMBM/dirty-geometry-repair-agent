@@ -60,6 +60,7 @@ class ToolCatalog:
             CREATE TABLE IF NOT EXISTS tool_evaluations (
                 id INTEGER PRIMARY KEY, candidate TEXT NOT NULL, decision TEXT NOT NULL, report TEXT NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS tool_evaluations_by_candidate ON tool_evaluations(candidate);
             CREATE TABLE IF NOT EXISTS tool_holdouts (
                 family TEXT NOT NULL, mesh_id TEXT NOT NULL, evaluation INTEGER NOT NULL,
                 PRIMARY KEY(family,mesh_id)
@@ -125,6 +126,13 @@ class ToolCatalog:
         return [{**asdict(self._decode(row[:-1])), "active": bool(row[-1])} for row in self.db.execute(
             "SELECT c.*,r.candidate=c.id FROM tool_candidates c LEFT JOIN tool_heads h ON h.family=c.family "
             "LEFT JOIN tool_releases r ON r.id=h.release ORDER BY c.rowid DESC"
+        )]
+
+    def pending(self, validator: str) -> list[ToolCandidate]:
+        return [self._decode(row) for row in self.db.execute(
+            "SELECT c.* FROM tool_candidates c WHERE c.validator=? AND NOT EXISTS "
+            "(SELECT 1 FROM tool_evaluations e WHERE e.candidate=c.id) ORDER BY c.rowid",
+            (validator,),
         )]
 
     def history(self, candidate_id: str) -> list[dict]:

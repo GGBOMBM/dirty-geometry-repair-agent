@@ -20,7 +20,7 @@ from geometry.planar_caps import horizontal_patch_replacements, planar_cap_repla
 from mcp_servers.extensions import Recipe, boundary_matches
 from storage.journal import Journal
 from storage.snapshots import Snapshots
-from storage.tool_trials import evaluate
+from storage.tool_trials import evaluate, evaluate_pending
 
 
 def split_seam() -> Mesh:
@@ -383,19 +383,23 @@ class ToolExtensionTests(unittest.TestCase):
                 candidate, = journal.tools.list()
                 self.assertFalse(candidate["active"])
                 inputs = []
+                pool = base / "held-out"
+                pool.mkdir()
                 for index in range(3):
                     points = mesh.points.copy()
                     points[4:] += (index + 1) * 3e-8
-                    path = base / f"holdout-{index}.ply"
+                    path = pool / f"holdout-{index}.ply"
                     meshio.write(path, meshio.Mesh(points, [("triangle", mesh.faces)]))
                     inputs.append(path)
                 config_path = base / "test.toml"
                 config_path.write_text("", encoding="utf-8")
                 options = SimpleNamespace(candidate=candidate["id"], inputs=inputs, config=config_path,
-                                          budget=1, timeout=30, native_dir=base / "no-native", native_wsl=None)
-                report = evaluate(journal.tools, options)
+                                          budget=1, timeout=30, native_dir=base / "no-native", native_wsl=None,
+                                          pool=pool, limit=1)
+                report, = evaluate_pending(journal.tools, options)["evaluations"]
                 self.assertEqual((report["decision"], report["gained"], report["lost"]), ("promoted", 3, 0))
                 self.assertTrue(journal.tools.list()[0]["active"])
+                self.assertEqual(journal.tools.pending(candidate["validator"]), [])
                 self.assertTrue(all(not row["trial"]["model_usage"]["requests"] for row in report["trials"]))
                 with self.assertRaisesRegex(ValueError, "duplicates"):
                     evaluate(journal.tools, options)

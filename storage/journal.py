@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -63,7 +64,7 @@ class Journal:
                 run_id TEXT PRIMARY KEY, tier INTEGER, vector TEXT, trace TEXT, validator TEXT
             );
             CREATE TABLE IF NOT EXISTS case_profiles (
-                run_id TEXT PRIMARY KEY, signature TEXT NOT NULL, trajectory TEXT NOT NULL
+                run_id TEXT PRIMARY KEY, signature TEXT NOT NULL, trajectory TEXT NOT NULL, summary TEXT
             );
             CREATE TABLE IF NOT EXISTS plans (
                 id INTEGER PRIMARY KEY, run_id TEXT, node_id INTEGER,
@@ -90,9 +91,16 @@ class Journal:
             );
             CREATE INDEX IF NOT EXISTS agent_events_by_run ON agent_events(run_id);
         """)
-        # Databases created before runs carried a timestamp gain the column in place.
-        if "started_at" not in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
-            db.execute("ALTER TABLE runs ADD COLUMN started_at TEXT")
+        with db:
+            # Serialize upgrades when several repair processes open the same older journal.
+            db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in db.execute("PRAGMA table_info(runs)")}
+            if "started_at" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN started_at TEXT")
+            if "original_artifact" not in columns:
+                db.execute("ALTER TABLE runs ADD COLUMN original_artifact TEXT")
+            if "summary" not in {row[1] for row in db.execute("PRAGMA table_info(case_profiles)")}:
+                db.execute("ALTER TABLE case_profiles ADD COLUMN summary TEXT")
         db.execute(f"CREATE INDEX IF NOT EXISTS cases_defects ON cases(validator, {', '.join(DEFECT_COLUMNS)}, tier)")
         self.tools = ToolCatalog(db)
 
@@ -104,12 +112,17 @@ class Journal:
             )
         return cursor.lastrowid
 
-    def best_node(self, run_id: str) -> tuple[int, str] | None:
+    def best_node(self, run_id: str, available: Callable[[str], bool] | None = None) -> tuple[int, str] | None:
         """The run's best snapshot node, ordered like PlanningAgent.priority; export nodes excluded."""
-        best = None
-        for node_id, artifact, report in self.db.execute(
-                "SELECT id, artifact, report FROM nodes WHERE run_id=? AND artifact IS NOT NULL "
-                "AND COALESCE(action, '') != 'export'", (run_id,)):
+        return next(((node, artifact) for node, artifact, _ in self.ranked_nodes([run_id])
+                     if available is None or available(artifact)), None)
+
+    def ranked_nodes(self, runs: list[str]) -> list[tuple[int, str, str]]:
+        ranked = []
+        for node_id, artifact, run_id, report in self.db.execute(
+                "SELECT id, artifact, run_id, report FROM nodes WHERE run_id IN (SELECT value FROM json_each(?)) "
+                "AND artifact IS NOT NULL AND COALESCE(action, '') != 'export' "
+                "AND status NOT IN ('no_change','failed')", (json.dumps(runs),)):
             data = json.loads(report or "{}")
             geometry = data.get("geometry") or {}
             tier = data.get("tier", geometry.get("tier", 0)) or 0
@@ -118,19 +131,58 @@ class Journal:
                    geometry.get("nonmanifold_vertices", 0) or 0,
                    geometry.get("open_edges", 0) or 0, geometry.get("reversed_edges", 0) or 0,
                    (geometry.get("degenerate_faces", 0) or 0) + (geometry.get("duplicate_faces", 0) or 0))
-            if best is None or key < best[0]:
-                best = (key, node_id, artifact)
-        return (best[1], best[2]) if best else None
+            ranked.append((key, node_id, artifact, run_id))
+        return [(node_id, artifact, run_id) for _, node_id, artifact, run_id in sorted(ranked)]
+
+    def lineage(self, run_id: str) -> list[str]:
+        return [row[0] for row in self.db.execute(
+            "WITH RECURSIVE lineage(id) AS (VALUES (?) UNION SELECT r.source_run FROM runs r "
+            "JOIN lineage l ON r.id=l.id WHERE r.source_run IS NOT NULL) SELECT id FROM lineage",
+            (run_id,),
+        )]
+
+    def original_artifact(self, run_id: str) -> str:
+        row = self.db.execute("SELECT original_artifact FROM runs WHERE id=?", (run_id,)).fetchone()
+        if row and row[0]:
+            return row[0]
+        oldest = self.lineage(run_id)[-1]
+        row = self.db.execute(
+            "SELECT artifact FROM nodes WHERE run_id=? AND parent IS NULL AND action IS NULL "
+            "AND artifact IS NOT NULL ORDER BY id LIMIT 1", (oldest,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Original input snapshot is unavailable for run {run_id}")
+        return row[0]
 
     def trace_for(self, run_id: str, node_id: int) -> list[dict]:
-        """Reconstruct the action trace of a saved node from its ancestor chain."""
-        rows = {row[0]: row[1:] for row in self.db.execute(
-            "SELECT id, parent, action, report FROM nodes WHERE run_id=?", (run_id,))}
+        """Follow parent nodes and continuation links without dropping earlier tool steps."""
         steps = []
-        while node_id in rows:
-            parent, action, report = rows[node_id]
+        while node_id is not None:
+            row = self.db.execute(
+                "SELECT n.parent,n.action,n.report,r.source_run,r.source_node FROM nodes n "
+                "LEFT JOIN runs r ON r.id=n.run_id WHERE n.run_id=? AND n.id=?", (run_id, node_id),
+            ).fetchone()
+            if row is None:
+                break
+            parent, action, payload, source_run, source_node = row
+            report = json.loads(payload or "{}")
             if action is not None:
-                steps.append({"name": action, "version": json.loads(report or "{}").get("tool_version")})
+                step = report.get("trace_step", {"name": action, "version": report.get("tool_version")})
+                if action.startswith("ext_") and "extension" not in step and parent is not None:
+                    event = self.db.execute(
+                        "SELECT report FROM agent_events WHERE run_id=? AND node_id=? "
+                        "AND stage='extension_registered' AND json_extract(report,'$.action')=? "
+                        "AND json_extract(report,'$.version')=? ORDER BY id DESC LIMIT 1",
+                        (run_id, parent, action, step["version"]),
+                    ).fetchone()
+                    if event:
+                        payload = json.loads(event[0])
+                        step["extension"] = {key: payload[key] for key in ("steps", "program", "source_tool")
+                                             if key in payload}
+                steps.append(step)
+            if parent is None and action is None:
+                source_run, source_node = report.get("restored_from", (source_run, source_node))
+                run_id, parent = source_run, source_node
             node_id = parent
         return list(reversed(steps))
 
@@ -173,7 +225,8 @@ class Journal:
             return {'status': 'similar_case_skipped', 'representative_run_id': best[1], 'similarity': -best[0]}
         self.db.execute('INSERT INTO cases VALUES (?,?,?,?,?)',
                         (run, candidate.tier, json.dumps(vector.tolist()), json.dumps(candidate.trace), VALIDATOR))
-        self.db.execute('INSERT INTO case_profiles VALUES (?,?,?)', (run, signature, trajectory))
+        self.db.execute('INSERT INTO case_profiles VALUES (?,?,?,?)',
+                        (run, signature, trajectory, diagnosis_text(candidate.root.report(), candidate.analysis)))
         return {'status': 'new_case_saved'}
 
     def retrieve(self, root, tier, versions, *, semantic: BgeM3 | None = None, analysis=None,
@@ -214,10 +267,11 @@ class Journal:
                 if np.isfinite(stored_vector).all():
                     vectors[run] = stored_vector
         missing_ids = [run for run in ids if run not in vectors]
-        missing = [(run, diagnosis_text(json.loads(report).get('geometry', {}),
-                                        json.loads(analysis) if analysis else None))
-                   for run, report, analysis in self.db.execute(
-                       'SELECT n.run_id,n.report,a.report FROM nodes n LEFT JOIN analyses a ON a.node_id=n.id '
+        missing = [(run, summary or diagnosis_text(json.loads(report).get('geometry', {}),
+                                                   json.loads(analysis) if analysis else None))
+                   for run, report, analysis, summary in self.db.execute(
+                       'SELECT n.run_id,n.report,a.report,p.summary FROM nodes n '
+                       'LEFT JOIN analyses a ON a.node_id=n.id LEFT JOIN case_profiles p ON p.run_id=n.run_id '
                        'WHERE n.id IN (SELECT (SELECT min(id) FROM nodes WHERE run_id=j.value AND parent IS NULL) '
                        'FROM json_each(?) j)', (json.dumps(missing_ids),))]
         if missing:

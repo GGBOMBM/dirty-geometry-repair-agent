@@ -58,6 +58,17 @@ def artifact_runs(db: sqlite3.Connection) -> dict[str, set[str]]:
     owners: dict[str, set[str]] = {}
     for run, artifact in db.execute("SELECT run_id, artifact FROM nodes WHERE artifact IS NOT NULL"):
         owners.setdefault(artifact, set()).add(run)
+    if "original_artifact" in {row[1] for row in db.execute("PRAGMA table_info(runs)")}:
+        for run, artifact in db.execute("SELECT id,original_artifact FROM runs WHERE original_artifact IS NOT NULL"):
+            owners.setdefault(artifact, set()).add(run)
+    for run, artifact in db.execute(
+        "WITH RECURSIVE ancestors(run, ancestor) AS (SELECT id,source_run FROM runs WHERE source_run IS NOT NULL "
+        "UNION SELECT a.run,r.source_run FROM ancestors a JOIN runs r ON r.id=a.ancestor "
+        "WHERE r.source_run IS NOT NULL) SELECT a.run,n.artifact FROM ancestors a "
+        "JOIN runs r ON r.id=a.ancestor AND r.source_run IS NULL JOIN nodes n ON n.id=("
+        "SELECT min(id) FROM nodes WHERE run_id=r.id AND parent IS NULL AND action IS NULL AND artifact IS NOT NULL)"
+    ):
+        owners.setdefault(artifact, set()).add(run)
     return owners
 
 
