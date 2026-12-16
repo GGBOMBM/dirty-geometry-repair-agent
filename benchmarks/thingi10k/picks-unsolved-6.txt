@@ -1,0 +1,7 @@
+# Six Thingi10K meshes still without a tier-2 result after the 2026-12-16 50-call reruns.
+42327
+52310
+68250
+85797
+112852
+138056
