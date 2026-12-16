@@ -20,6 +20,7 @@ from langgraph.graph import END, START, StateGraph
 from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
 from geometry.localize import localize
 from geometry.mesh import Diagnostics, inspect
+from geometry.neighborhood import verify_patch
 from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
@@ -191,6 +192,8 @@ class RepairRun:
         self.extension_evidence: dict[str, dict] = {}
         self.horizontal_plan_reviews: set[str] = set()
         self.program_plan_reviews: set[str] = set()
+        self.junction_reviews: set[str] = set()
+        self.observed_patches: dict[tuple[str, str], dict] = {}
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
@@ -306,6 +309,8 @@ class RepairRun:
             trace_step = {"name": action, "version": version}
             if extension:
                 trace_step["extension"] = extension.recipe.payload()
+                if extension.local_scope:
+                    trace_step["snapshot_scoped"] = True
             trace = [*parent.trace, trace_step]
             details = {"extension_probe_ms": extension.probe_ms} if extension else {}
             node = self.record(parent.id, artifact, action, source, trace, depth=parent.depth + 1,
@@ -795,6 +800,16 @@ class RepairRun:
             if not automatic:
                 self.extension_proposals += 1
             details["attempt"] = self.extension_proposals
+            local_scope = None
+            patch = None
+            if isinstance(proposal, dict) and "local_scope" in proposal:
+                local_scope = proposal["local_scope"]
+                if isinstance(local_scope, str):
+                    patch = self.observed_patches.get((parent.artifact, local_scope))
+                if patch is None:
+                    raise ValueError("Local scope must identify a neighborhood observed on this snapshot")
+                details["local_scope"] = local_scope
+                proposal = {key: value for key, value in proposal.items() if key != "local_scope"}
             proposal = self.resolve_reuse(proposal, parent)
             recipe = Recipe.parse(proposal, self.native_registry, source_image=self.source_image)
             details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
@@ -830,6 +845,9 @@ class RepairRun:
             after, _, _ = await asyncio.to_thread(self.validate, output)
             validated_output = True
             details["after"] = after.report()
+            if patch is not None:
+                await asyncio.to_thread(verify_patch, self.snapshots.load(parent.artifact),
+                                        self.snapshots.load(output), patch)
             face_losses = result.get("face_losses", {})
             if face_losses:
                 details["step_face_losses"] = face_losses
@@ -879,11 +897,11 @@ class RepairRun:
             self.feedback.append(feedback)
             self.journal.agent_event(self.id, parent.id, "extension_rejected", rejected)
             return None
-        if not automatic:
+        if not automatic and local_scope is None:
             candidate_id = self.remember_recipe(parent, recipe)
             if candidate_id:
                 details["tool_candidate_id"] = candidate_id
-        self.extensions[key] = StagedExtension(recipe, output, probe_ms, after)
+        self.extensions[key] = StagedExtension(recipe, output, probe_ms, after, local_scope)
         self.versions[recipe.name] = recipe.version
         self.journal.agent_event(self.id, parent.id, "extension_registered", {
             **details, "input_artifact": parent.artifact, "output_artifact": output,
@@ -938,7 +956,14 @@ class RepairRun:
             if observations:
                 context['observations'] = observations
             if regions and len(observations) < 2 and self.model_calls + 1 < self.call_limit("planner"):
-                context['inspection_available'] = sorted({region['kind'] for region in regions})
+                context['inspection_available'] = sorted(analysis.get("region_counts") or
+                                                         {region['kind'] for region in regions})
+            if parent.artifact in self.junction_reviews:
+                context["local_repair_review"] = {
+                    "junctions": analysis.get("junction_candidates", []),
+                    "reason": "Previous attempts did not improve this mixed-defect snapshot. "
+                              "Evaluate a bounded edit or state which geometric evidence is still missing.",
+                }
             evidence = {}
             if self.extension_proposals < MAX_PROPOSALS:
                 context["validated_tool_versions"] = bounded_entries(
@@ -1018,6 +1043,16 @@ class RepairRun:
             if isinstance(proposal, InspectRegions):
                 return {'inspection_request': proposal, 'pending_actions': []}
             if proposal is None:
+                d = parent.diagnostics
+                if (d.open_edges and d.self_intersections and (d.nonmanifold_edges or d.nonmanifold_vertices)
+                        and self.region_attempts[parent.artifact] > 0 and analysis.get("junction_candidates")
+                        and self.extension_proposals < MAX_PROPOSALS and parent.artifact not in self.junction_reviews
+                        and source == "model" and self.model_calls < self.call_limit("planner")):
+                    self.junction_reviews.add(parent.artifact)
+                    self.journal.agent_event(self.id, parent.id, "planner_review", {
+                        "status": "review_nonmanifold_junction", "proposed_actions": actions,
+                    })
+                    continue
                 if (not actions and evidence.get('surface_program_patches') and not retry_extension
                         and parent.artifact not in self.program_plan_reviews
                         and self.model_calls < self.call_limit("planner")):
@@ -1057,8 +1092,15 @@ class RepairRun:
                 "focus_region": focus["region_id"] if focus else None}
 
     async def observe_plan(self, state: SearchState) -> SearchState:
-        observation = await inspect_snapshot(state['inspection_request'], state['analysis'])
-        self.journal.agent_event(self.id, state['parent'].id, 'planner_observation', observation)
+        parent = state["parent"]
+        observation = await inspect_snapshot(state['inspection_request'], state['analysis'],
+                                             self.snapshots.load(parent.artifact),
+                                             self.intersection_pairs[parent.artifact])
+        if patch := observation.get("neighborhood"):
+            scope = f"patch_{uuid.uuid4().hex[:12]}"
+            self.observed_patches[(parent.artifact, scope)] = patch
+            observation["local_scope"] = scope
+        self.journal.agent_event(self.id, parent.id, 'planner_observation', observation)
         return {'observations': [*state.get('observations', []), observation], 'inspection_request': None}
 
     async def dispatch_plan(self, state: SearchState) -> SearchState:

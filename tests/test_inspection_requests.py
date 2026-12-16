@@ -15,7 +15,9 @@ from agents.extensions import MAX_PROPOSALS
 from agents.observations import inspect_snapshot
 from agents.planner import MAX_INSPECTED_REGIONS, ChatPlanner, InspectRegions, PlannerConfig, PlannerError
 from agents.workflow import RepairRun
+from geometry.localize import localize
 from geometry.mesh import Mesh
+from geometry.neighborhood import neighborhood, verify_patch
 from storage.journal import Journal
 from storage.snapshots import Snapshots
 
@@ -87,6 +89,37 @@ class InspectionRequestTests(unittest.TestCase):
 
 
 class ObservationToolTests(unittest.TestCase):
+    def test_snapshot_queries_reach_regions_beyond_the_preview(self):
+        points = np.array([[3 * i + x, y, 0.] for i in range(28) for x, y in ((0, 0), (1, 0), (0, 1))])
+        mesh = Mesh(points, np.arange(84).reshape(-1, 3))
+        pairs = [(0, 1)]
+        analysis = localize(mesh, pairs, 1)
+        self.assertEqual(analysis["regions"][-1]["region_id"], "R24")
+        request = InspectRegions(kind="intersection")
+        observation = asyncio.run(inspect_snapshot(request, analysis, mesh, pairs))
+        self.assertEqual([region["region_id"] for region in observation["regions"]], ["R29"])
+        request = InspectRegions(kind="boundary", offset=24)
+        observation = asyncio.run(inspect_snapshot(request, analysis, mesh, pairs))
+        self.assertEqual(observation["matching_regions"], 28)
+        self.assertEqual(len(observation["regions"]), 4)
+        self.assertIsNone(observation["next_offset"])
+
+    def test_patch_guard_rejects_outside_edits_and_accepts_local_edits(self):
+        points = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., -1., 0.], [0., 0., 1.],
+                           [3., 0., 0.], [4., 0., 0.], [3., 1., 0.]])
+        faces = np.array([[0, 1, 2], [1, 0, 3], [0, 1, 4], [5, 6, 7]])
+        mesh = Mesh(points, faces)
+        patch = neighborhood(mesh, [(0, 2)], [], [0, 1], 0)
+        self.assertEqual(patch["face_ids"], [0, 1, 2])
+        self.assertEqual(patch["sampled_intersections"], [[0, 2]])
+        verify_patch(mesh, Mesh(points, faces[[0, 1, 3]]), patch)
+        moved = points.copy()
+        moved[5, 0] += .1
+        with self.assertRaisesRegex(ValueError, "protected vertex"):
+            verify_patch(mesh, Mesh(moved, faces), patch)
+        with self.assertRaisesRegex(ValueError, "outside the observed neighborhood"):
+            verify_patch(mesh, Mesh(points, faces[:-1]), patch)
+
     def test_an_observation_returns_every_requested_region_up_to_the_cap(self):
         request = InspectRegions(kind="intersection")
         observation = asyncio.run(inspect_snapshot(request, {"regions": REGIONS}))

@@ -39,10 +39,13 @@ class StagedExtension:
     output: str
     probe_ms: int
     after: Diagnostics
+    local_scope: str | None = None
 
     def description(self) -> dict:
         recipe = self.recipe
         payload = recipe.description() if isinstance(recipe, SourceRecipe) else recipe.payload()
+        if self.local_scope:
+            payload = {**payload, "local_scope": self.local_scope}
         return {**payload, "version": recipe.version, "verified_geometry": self.after.report()}
 
 

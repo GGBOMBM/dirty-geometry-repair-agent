@@ -1,6 +1,7 @@
 """Locate repair evidence in snapshot-local face and vertex index space."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
+from heapq import nsmallest
 
 import numpy as np
 
@@ -130,13 +131,16 @@ def intersection_segment(points, first, second):
             a @ normal_b - height_b, b @ normal_a - height_a)
 
 
-def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
+def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
+             kind_filter: str | None = None, region_ids: tuple[str, ...] = (),
+             offset: int = 0, limit: int = 24) -> dict:
     if not len(mesh.faces):
         return {"regions": [], "total_regions": 0, "fillable_boundary_count": 0,
                 "boundary_count": 0, "cgal_fillable_boundary_count": 0,
                 "sampled_intersections": 0, "total_intersections": total_intersections,
                 "seam_split_count": 0, "face_components": 0, "cross_component_pairs": 0,
-                "same_component_pairs": 0}
+                "same_component_pairs": 0, "region_counts": {}, "matched_regions": 0,
+                "junction_candidates": []}
     points = mesh.normalized()
     degenerate = degenerate_mask(points, mesh.faces)
     incidence = surface_incidence(mesh.faces, points, degenerate=degenerate)
@@ -149,12 +153,20 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
         seam_starts[seam.start] += 3
     _, vertex_keys = np.unique(mesh.points, axis=0, return_inverse=True)
     regions, total, fillable, boundary_count, cgal_fillable = [], 0, 0, 0, 0
+    counts = Counter()
+    matched = 0
+    requested = set(region_ids)
 
     def add(kind, face_ids, **evidence):
-        nonlocal total
+        nonlocal total, matched
         total += 1
-        if len(regions) < 24:
-            regions.append(_region(points, mesh, kind, face_ids, region_id=f"R{total}", **evidence))
+        counts[kind] += 1
+        region_id = f"R{total}"
+        if (kind_filter is not None and kind != kind_filter) or (requested and region_id not in requested):
+            return
+        matched += 1
+        if matched > offset and len(regions) < limit:
+            regions.append(_region(points, mesh, kind, face_ids, region_id=region_id, **evidence))
 
     for seam in seams:
         add("t_junction_seam", [seam.face, *seam.opposing_faces],
@@ -168,6 +180,14 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
         boundary_count += 1
         add("boundary", ids, t_junction_edge_count=sum(seam_starts[v] for v in vertices), **evidence)
 
+    boundary_faces = {items[0][0] for items in incidence.values() if len(items) == 1}
+    crossing_faces = {face for pair in intersection_pairs for face in pair}
+    junctions = nsmallest(3, (
+        (-sum(face in boundary_faces for face, _ in adjacent),
+         -sum(face in crossing_faces for face, _ in adjacent), edge, adjacent)
+        for edge, adjacent in incidence.items()
+        if len(adjacent) > 2 and any(face in boundary_faces or face in crossing_faces for face, _ in adjacent)
+    ))
     for kind, match in (
         ("nonmanifold", lambda incident: len(incident) > 2),
         ("winding_conflict", lambda incident: len(incident) == 2 and incident[0][1] == incident[1][1]),
@@ -228,4 +248,8 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int) -> dict:
         "sampled_intersections": len(intersection_pairs), "total_intersections": total_intersections,
         "face_components": len(groups), "cross_component_pairs": cross,
         "same_component_pairs": len(intersection_pairs) - cross,
+        "region_counts": dict(counts), "matched_regions": matched,
+        "junction_candidates": [{"edge": list(edge), "incident_face_count": len(adjacent),
+                                 "faces_touching_open_edges": -boundary, "faces_in_sampled_intersections": -crossing}
+                                for boundary, crossing, edge, adjacent in junctions],
     }

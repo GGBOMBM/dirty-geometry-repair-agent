@@ -13,7 +13,7 @@ import numpy as np
 from test_mesh_repair import FACES, POINTS
 
 from agents.executor import ChatExecutor, ExecutionAgent
-from agents.planner import ChatPlanner, PlannerConfig, PlannerError
+from agents.planner import ChatPlanner, InspectRegions, PlannerConfig, PlannerError
 from agents.workflow import RepairRun
 from geometry.mesh import Mesh, inspect
 from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
@@ -39,6 +39,30 @@ def overlapping_base() -> Mesh:
 
 
 class ToolExtensionTests(unittest.TestCase):
+    def test_observed_scope_binds_a_real_mcp_trial_without_publishing_it(self):
+        mesh = Mesh(np.vstack((POINTS, POINTS[FACES[-1]])), np.vstack((FACES[:-1], [[4, 5, 6]])))
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / "snapshots")
+            run = RepairRun(Journal(db), snapshots, 2, 3, 30, None, native_dir=base / "no-native")
+
+            async def exercise():
+                parent = run.record(None, snapshots.save(mesh), None, "input", [])
+                analysis = run.analyze_node(parent, run.localize_node(parent))
+                state = await run.observe_plan({"parent": parent, "analysis": analysis,
+                                                "inspection_request": InspectRegions(face_ids=[0, 1, 2, 3], rings=0)})
+                scope = state["observations"][0]["local_scope"]
+                name = await run.stage_extension(parent, {
+                    "local_scope": scope, "steps": [{"op": "weld_boundary_vertices", "tolerance": 1e-6}],
+                })
+                self.assertIsNotNone(name, run.feedback)
+                node = await run.step(parent, name, "test")
+                self.assertEqual(node.tier, 2)
+                self.assertTrue(node.trace[-1]["snapshot_scoped"])
+                self.assertEqual(run.journal.tools.list(), [])
+
+            asyncio.run(exercise())
+
     def test_planner_composes_five_steps_with_flap_removal_and_manifold(self):
         faces = FACES[:-1].copy()
         faces[-1] = faces[-1, ::-1]

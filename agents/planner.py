@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APIStatusError, OpenAIError
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from mcp_servers.native_backend import NATIVE_DESCRIPTIONS
 
@@ -139,7 +139,13 @@ tools. Return one JSON object, for example:
 "reason":"Split the long boundary edge before attempting to close any holes."}
 If you need region-level evidence before choosing a repair, use the supplied
 read-only ReAct action and wait for its observation: {"inspect":{"kind":"intersection"}}.
-Omit kind to inspect all types, or give region_ids (up to eight IDs from local_analysis.regions).
+Use offset to page within a kind, or give up to eight snapshot region_ids. The
+region_counts directory includes kinds absent from the preview. For junctions,
+inspect {"edge":[36,264],"rings":1}, or {"face_ids":[313],"rings":1}.
+When testing an edit to an observed neighborhood, add its local_scope ID to
+the extension object. Preserve exterior vertex indices and protected edges.
+When local_repair_review is present, use this call to inspect the targeted
+neighborhood, propose a scoped trial, or explicitly describe the missing evidence.
 The context reports observations_left and remaining_model_calls. When observations_left is 0 no
 observation is accepted for this snapshot; plan from the evidence you already have.
 Use region_focus as a starting point. Its face ids and observations belong to the current
@@ -308,6 +314,18 @@ class InspectRegions(BaseModel):
     model_config = ConfigDict(strict=True, extra='forbid')
     kind: str | None = None
     region_ids: list[RegionId] = Field(default_factory=list, max_length=MAX_INSPECTED_REGIONS)
+    offset: int = Field(default=0, ge=0)
+    face_ids: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=4)
+    edge: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=2)
+    rings: int = Field(default=1, ge=0, le=2)
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if self.edge and (len(self.edge) != 2 or self.edge[0] == self.edge[1] or self.face_ids):
+            raise ValueError("Select two distinct edge vertices or up to four seed faces")
+        if (self.edge or self.face_ids) and (self.kind or self.region_ids or self.offset):
+            raise ValueError("Neighborhood selectors cannot be combined with region pagination")
+        return self
 
 
 class ChatPlanner(ChatModel):
@@ -327,7 +345,7 @@ class ChatPlanner(ChatModel):
                 raise PlannerError(
                     'model returned an invalid inspection request: expected '
                     '{"inspect":{"kind":"..."}} or {"inspect":{"region_ids":["R1", ...]}} '
-                    f'with at most {MAX_INSPECTED_REGIONS} ids from local_analysis.regions'
+                    f'with at most {MAX_INSPECTED_REGIONS} region ids, or one neighborhood selector'
                 ) from exc
             available = context.get('inspection_available')
             if available is None:

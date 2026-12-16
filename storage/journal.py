@@ -240,8 +240,10 @@ class Journal:
         ):
             actions = json.loads(trace)
             if not actions or any(
-                versions.get(action["name"]) != action["version"]
-                and not (compatible_extension and compatible_extension(action))
+                action.get("snapshot_scoped") or (
+                    versions.get(action["name"]) != action["version"]
+                    and not (compatible_extension and compatible_extension(action))
+                )
                 for action in actions
             ):
                 continue
