@@ -231,7 +231,7 @@ docker build -f mcp_servers/source_sandbox/Dockerfile -t mesh-repair-source:loca
 image = "mesh-repair-source:local"
 ```
 
-带 `local_scope` 的局部试跑还要求通过邻域校验：外部面不动、固定顶点不变、受保护边的入射关系保持、新增几何在范围内，并检查缺陷计数与表面保真度；试跑失败时 Planner 会收到 `probe_fidelity`（两个方向相对输入表面的偏差）与上下文中的 `probe_surface_deviation_limit`，可按实际限额评估修改。源码校验错误会给出具体字段与要求（源码 12,000 字符、用途 250 字符），不回显源码内容。
+带 `local_scope` 的局部试跑还要求通过邻域校验：外部面不动、固定顶点不变、受保护边的入射关系保持、新增几何在范围内，并检查缺陷计数与表面保真度；试跑失败时 Planner 会收到 `probe_fidelity`（两个方向相对输入表面的偏差）与上下文中的 `probe_surface_deviation_limit`，可按实际限额评估修改。带 `local_scope` 的试跑即使缺陷计数还没有变好（甚至个别上升）也会登记为中间候选：工具描述标 `intermediate: true`，搜索结果优先从该中间快照继续规划；最终导出仍按二档、保真度与保护边严格验收。不带 scope 的提议仍要求至少一项缺陷下降且没有任何一项上升。源码校验错误会给出具体字段与要求（源码 12,000 字符、用途 250 字符），不回显源码内容。
 
 Windows 已编译的原生 worker 继续用 MSVC 和 vcpkg。源码扩展使用本地 Docker 默认 context 和带版本协议标签的 Linux 镜像。扩展 worker 沿用 MCP 注册流程，以 `ext_*` 名称对外提供绑定当前快照的工具，并在收到 MCP 调用后把源码和快照交给容器。容器使用断网、只读根文件系统、非特权用户及临时工作目录，并限制时间、内存、进程数和输出量。生成工具的版本绑定源码和镜像 ID，成功的源码与原配方一并记录。候选还要通过缺陷计数和表面保真度检查，Executor 授权后才被采用。运行摘要中的 `source_tools` 会记录可用状态。容器不可用时，Planner 仍可使用已注册的几何算子。 [Docker 容器参数](https://docs.docker.com/reference/cli/docker/container/run/)
 

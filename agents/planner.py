@@ -146,10 +146,14 @@ observed crossing or junction can be repaired locally with protected exterior fa
 and edges. On intersecting sheets, subdivision alone can leave multiple incident
 faces on the cut and fail validation. Combine subdivision, selection of the faces
 to retain, and reconnection in one scoped trial when local evidence supports them.
-The completed probe must improve a defect count without increasing any other
-defect count. If feedback rejects face removal, compare both directions of
-probe_fidelity against probe_surface_deviation_limit and consider preserving
-coverage via retriangulation within the observed patch.
+A scoped probe (local_scope) is accepted as an intermediate candidate snapshot
+even when a defect count does not improve or rises; it is then marked
+"intermediate": true in extension_tools. Treat such a trade-off as a step in a
+longer plan: execute it, continue from the resulting snapshot and repair the
+remaining counts there. Unscoped proposals must still improve a defect count
+without increasing any other one. If feedback rejects face removal, compare both
+directions of probe_fidelity against probe_surface_deviation_limit and consider
+preserving coverage via retriangulation within the observed patch.
 Explain how the scope and independent measurements justify the proposed edit.
 If you need region-level evidence before choosing a repair, use the supplied
 read-only ReAct action and wait for its observation: {"inspect":{"kind":"intersection"}}.

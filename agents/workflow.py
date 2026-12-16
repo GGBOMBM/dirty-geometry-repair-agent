@@ -885,8 +885,17 @@ class RepairRun:
                     # must remain on the old surface and qualify as a closed valid mesh.
                     if after.tier == 2 and deviation["repaired_to_source_max"] <= limit:
                         explained_face_loss += union_loss
+            # A scoped local trial may be a planned intermediate step: its picture
+            # of the defects is reported to the planner, not rejected here. The
+            # final export still has to pass the ordinary acceptance gate.
+            scoped = patch is not None
             check_improvement(parent.diagnostics, after, equivalent_surface=equivalent_surface,
-                              explained_face_loss=explained_face_loss)
+                              explained_face_loss=explained_face_loss, allow_regression=scoped)
+            worsened = any(getattr(after, field) > getattr(parent.diagnostics, field) for field in DEFECTS)
+            improved = any(getattr(after, field) < getattr(parent.diagnostics, field) for field in DEFECTS)
+            intermediate = scoped and (worsened or not improved)
+            if intermediate:
+                details["intermediate"] = True
             probe_ms = round((perf_counter() - started) * 1000)
         except Exception as exc:
             if self.tool_trial and (not validated_output or not isinstance(exc, ValueError)):
@@ -903,7 +912,7 @@ class RepairRun:
             candidate_id = self.remember_recipe(parent, recipe)
             if candidate_id:
                 details["tool_candidate_id"] = candidate_id
-        self.extensions[key] = StagedExtension(recipe, output, probe_ms, after, local_scope)
+        self.extensions[key] = StagedExtension(recipe, output, probe_ms, after, local_scope, intermediate)
         self.versions[recipe.name] = recipe.version
         self.journal.agent_event(self.id, parent.id, "extension_registered", {
             **details, "input_artifact": parent.artifact, "output_artifact": output,
@@ -1234,7 +1243,13 @@ class RepairRun:
         frontier, best = state["frontier"].copy(), state["best"]
         if result is not None:
             rank = self.planner.priority(result)
-            heapq.heappush(frontier, (rank, result.id, result))
+            staged = self.extensions.get((parent.artifact, action)) if action is not None else None
+            if staged is not None and staged.intermediate:
+                # The planner deliberately accepted an intermediate scoped snapshot.
+                # Continue from it rather than re-planning the better-looking parent.
+                heapq.heappush(frontier, ((-4,), result.id, result))
+            else:
+                heapq.heappush(frontier, (rank, result.id, result))
             if rank < self.planner.priority(best):
                 best = result
         if self.remaining_actions(parent, state["analysis"]) or self.extension_proposals < self.extension_budget:
