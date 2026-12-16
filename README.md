@@ -120,7 +120,7 @@ MCP 客户端只通过 stdio 与 worker 通信；正式执行复用同一次运�
 
 Planner 可用内置几何算子和当前安装的原生算子编写最多五步的 MCP 扩展配方。可组合的内置算子包括小孔填补、挂片移除、Manifold 转换和相交封闭分量并集。边界环、可填边界环、同壳和跨壳的相交样本数以及拓扑前置条件会随当前快照提供。分量并集会在它实际接收的中间网格上检查跨壳相交证据，仍要求各分量闭合、绕向一致且朝外。隔离 worker 试跑整个配方，任一步出错时把算子名称和错误返回给 Planner。只有独立验收显示缺陷有改善且没有新增缺陷，配方才注册到当前快照的工具列表，供 Executor 审阅。
 
-双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议三次，配方内的算子须互不相同。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。面片数量检查会记录各步骤的减面量，经验证的挂片移除可计入允许的减面量。布尔并集的减面还要求输出拓扑达到二档，且新外表面与输入表面符合距离限制。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程和失败原因。MCP 注册绑定本次试跑所用的快照。跨运行推荐由工具晋升流程控制。
+双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议 `[repair_policy].extension_budget` 次（默认 3；被拒绝的提议也计入），配方内的算子须互不相同。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。面片数量检查会记录各步骤的减面量，经验证的挂片移除可计入允许的减面量。布尔并集的减面还要求输出拓扑达到二档，且新外表面与输入表面符合距离限制。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程和失败原因。MCP 注册绑定本次试跑所用的快照。跨运行推荐由工具晋升流程控制。
 
 对于绕向一致、边界环唯一的重叠水平底面，Planner 可依据 `planar_base_caps` 提议 `retriangulate_planar_base`。该算子保留边界边、顶点坐标及面片总数，候选仍按原验收标准检查。规划时以工具运行前后的几何计数为准。Planner 遇到无效 JSON、模型连接失败或临时 HTTP 错误时，在调用预算内重试一次，并记录异常和重试决定。
 
@@ -139,7 +139,7 @@ MCP 服务器（`mcp_servers/worker.py`）注册的工具不会把 schema 直接
 - 来源包括内置工具的 `TOOL_DESCRIPTIONS`、`NATIVE_SPECS` 中声明并在本机发现的算子（部分算子还要求 worker 在 `--capabilities` 中声明）、本次试跑通过注册的扩展，以及工具库中已发布的 `validated_tool_versions`（最多 3 条；源码工具只给元数据，用 `candidate_id` 复用）。
 - `extension_operators` 列出可写进配方的已安装算子；模型仍可自由提议新扩展。
 
-上下文还带有剩余工具调用、剩余模型调用、剩余观察次数和剩余扩展提议次数。`inspect` 观察请求接受 `kind` 与 `region_ids` 并用，拒绝时会说明具体原因（例如未知 kind 列出可用类型、观察预算已用尽），并进入下一轮的 `previous_request_error`。
+上下文还带有剩余工具调用、剩余模型调用、剩余观察次数和剩余扩展提议次数。`inspect` 观察请求接受 `kind`、`region_ids`、`offset`，或 `face_ids`/`edge` + `rings` 的局部邻域查询；拒绝时会说明具体原因（例如未知 kind 列出可用类型、观察预算已用尽），并进入下一轮的 `previous_request_error`。
 
 ![可用工具如何下发给模型](diagrams/08-tool-dispatch.svg)
 
@@ -173,11 +173,11 @@ python -m storage.tool_trials rollback <已发布候选ID>
 
 有大量同类建筑时，可加 `--economy`，也可在批跑配置中设置 `[repair_policy] economy = true`。该模式先试几何证据明确的绕向修正，以及单壳重叠底面的重剖分。候选通过原验收后可直接输出。若未达到目标，唯一的后续修复路线是 ReAct。Planner 会收到本地尝试记录和几何检测结果，历史案例作为提示，Executor 继续审阅工具调用。仅配置 `[repair_agent]` 时，Executor 复用 Planner 的模型连接。没有配置 Planner 或已用完修复工具预算时，保留最佳快照并返回 `needs_review`，原因记录在 `economy_fallback`。省钱模式的模型分支用实测缺陷差值反馈，省去专门复述验收结果的模型调用。
 
-双模型 Planner 采用 LangGraph 的 ReAct 循环。先发送精简诊断。需要明细时，LangGraph `ToolNode` 执行只读 `inspect_regions`，一次取回当前快照至多八个局部区域，再由 Planner 规划。每次快照规划最多两次观察，并计入同一 Planner 模型调用预算。修复动作由 Executor 审阅，执行后由几何验收器检查。
+双模型 Planner 采用 LangGraph 的 ReAct 循环。先发送精简诊断。需要明细时，LangGraph `ToolNode` 执行只读 `inspect_regions`：可按 `kind`、`region_ids` 筛选或按 `offset` 翻页，每页至多八个区域；也可给 `face_ids` 或 `edge` 并带 `rings`（0–2）查看该处的局部邻域（至多 48 个面），观察结果带入射面、沿流形边连通的面组、受保护边与绑定当前快照的 `local_scope`。每次快照规划最多两次观察，并计入同一 Planner 模型调用预算。修复动作由 Executor 审阅，执行后由几何验收器检查。
 
 运行 JSON 的 `model_usage` 和 SQLite 的 `run_model_usage` 表记录按角色、模型及单次请求统计的输入、缓存命中、输出和推理 token。按实际套餐填写 `[repair_agent.pricing]` 和 `[execution_agent.pricing]`，单位为每百万 token 的美元价格。`cost_usd` 是按配置估算的总额。定价或服务端用量缺失时，该字段为 `null`，`known_cost_usd` 保留有依据的部分。历史日志无法补出当时未记录的 token。使用 `python -m storage.cost_report` 逐行汇总默认库，或用 `--store <批跑目录>` 汇总指定库。
 
-规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。自交区域还附带相交线段端点与长度、两个面顶点到对侧平面的有符号距离、共享顶点、最近顶点对，以及接触类别 `crossing` / `point` / `coplanar`；一次只读观察最多返回 8 个区域，每个快照最多 2 次。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
+规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。自交区域还附带相交线段端点与长度、两个面顶点到对侧平面的有符号距离、共享顶点、最近顶点对，以及接触类别 `crossing` / `point` / `coplanar` / `unresolved`（求交无法分类时）；`local_analysis.intersection_groups` 按共享相交三角面把采样对归组并按最长交线排序（最多 8 组）。一次只读观察最多返回 8 个区域（可按 `offset` 翻页），每个快照最多 2 次。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
 
 ## CGAL、Geogram 和 OCCT
 
@@ -230,6 +230,8 @@ docker build -f mcp_servers/source_sandbox/Dockerfile -t mesh-repair-source:loca
 [source_tools]
 image = "mesh-repair-source:local"
 ```
+
+带 `local_scope` 的局部试跑还要求通过邻域校验：外部面不动、固定顶点不变、受保护边的入射关系保持、新增几何在范围内，并检查缺陷计数与表面保真度；试跑失败时 Planner 会收到 `probe_fidelity`（两个方向相对输入表面的偏差）与上下文中的 `probe_surface_deviation_limit`，可按实际限额评估修改。源码校验错误会给出具体字段与要求（源码 12,000 字符、用途 250 字符），不回显源码内容。
 
 Windows 已编译的原生 worker 继续用 MSVC 和 vcpkg。源码扩展使用本地 Docker 默认 context 和带版本协议标签的 Linux 镜像。扩展 worker 沿用 MCP 注册流程，以 `ext_*` 名称对外提供绑定当前快照的工具，并在收到 MCP 调用后把源码和快照交给容器。容器使用断网、只读根文件系统、非特权用户及临时工作目录，并限制时间、内存、进程数和输出量。生成工具的版本绑定源码和镜像 ID，成功的源码与原配方一并记录。候选还要通过缺陷计数和表面保真度检查，Executor 授权后才被采用。运行摘要中的 `source_tools` 会记录可用状态。容器不可用时，Planner 仍可使用已注册的几何算子。 [Docker 容器参数](https://docs.docker.com/reference/cli/docker/container/run/)
 
