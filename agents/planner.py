@@ -57,13 +57,17 @@ likely cause, what is uncertain, and how it changes the next plan. Identify affe
 regions using their supplied IDs if applicable. Treat historical cases as suggestions.
 Never treat a same-shell self-intersection as an overlap between distinct shells.
 Each intersection region reports its kind: "crossing" (the faces cut along
-segment_normalized), "point" (they meet at one point, often two vertices a few ulps
-apart or a shared vertex) or "coplanar" (overlap in one plane). A point contact is
+segment_normalized), "point" (a point or very short segment), "coplanar" or
+"unresolved" (the segment test could not classify a reported pair). A point contact is
 not cleared by cutting the surface; use the plane offsets, shared_vertex_count and
 segment_length_normalized to decide whether welding or a local snap fits better.
 The region also carries a_vertex_ids/b_vertex_ids, shared_vertex_ids and
 nearest_vertex_pair with full-precision positions: use them to tell a contact at a
 shared vertex from a nonincident vertex that merely lies very close to the other face.
+local_analysis.intersection_groups summarizes sampled pairs across distinct neighborhoods,
+ordered by longest measured segment. Use its region IDs and representative faces to
+inspect consequential intersections directly instead of inferring their cause from
+the first page of pairs. Separate substantial crossings, short contacts and coplanar overlap.
 Use measured before/after defect counts as authoritative over model commentary.
 Zero open edges rules out boundary filling as a response to residual intersections.
 Orient can clear winding conflicts while leaving self-intersections unchanged.
@@ -137,6 +141,16 @@ passed back as the extension. Use action names from current candidate
 tools. Return one JSON object, for example:
 {"diagnosis":"R1 is a supported T-junction seam","actions":["align_t_junction_seams"],
 "reason":"Split the long boundary edge before attempting to close any holes."}
+If whole-mesh tools are blocked by open or nonmanifold regions, assess whether one
+observed crossing or junction can be repaired locally with protected exterior faces
+and edges. On intersecting sheets, subdivision alone can leave multiple incident
+faces on the cut and fail validation. Combine subdivision, selection of the faces
+to retain, and reconnection in one scoped trial when local evidence supports them.
+The completed probe must improve a defect count without increasing any other
+defect count. If feedback rejects face removal, compare both directions of
+probe_fidelity against probe_surface_deviation_limit and consider preserving
+coverage via retriangulation within the observed patch.
+Explain how the scope and independent measurements justify the proposed edit.
 If you need region-level evidence before choosing a repair, use the supplied
 read-only ReAct action and wait for its observation: {"inspect":{"kind":"intersection"}}.
 Use offset to page within a kind, or give up to eight snapshot region_ids. The

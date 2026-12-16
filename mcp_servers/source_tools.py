@@ -12,11 +12,12 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from geometry.mesh import Mesh
 
 MAX_SOURCE = 12_000
+MAX_SOURCE_PURPOSE = 250
 MAX_WIRE = 32 * 1024 * 1024
 MAX_ITEMS = 500_000
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
@@ -27,7 +28,7 @@ class SourceBody(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     language: Literal["python", "cpp"]
     code: Annotated[str, Field(min_length=1, max_length=MAX_SOURCE)]
-    purpose: Annotated[str, Field(min_length=1, max_length=250)]
+    purpose: Annotated[str, Field(min_length=1, max_length=MAX_SOURCE_PURPOSE)]
 
 
 class SourceProposal(BaseModel):
@@ -49,8 +50,11 @@ class SourceRecipe:
             raise ValueError("Compiled source extensions require a configured local sandbox image")
         try:
             body = SourceProposal.model_validate(proposal).source_tool
-        except ValueError as exc:
-            raise ValueError("Source extension needs a language, bounded code and a short purpose") from exc
+        except ValidationError as exc:
+            issues = exc.errors(include_url=False, include_context=False, include_input=False)
+            details = [f"{'.'.join(map(str, issue['loc']))[:80] or 'extension'}: {issue['msg']}"
+                       for issue in issues[:3]]
+            raise ValueError("Invalid source extension. " + ". ".join(details)) from exc
         if not body.code.strip() or "\0" in body.code:
             raise ValueError("Source extension code is empty or invalid")
         fingerprint = sha256(json.dumps([1, image_id, body.language, body.code]).encode()).hexdigest()

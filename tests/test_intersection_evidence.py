@@ -4,7 +4,7 @@ import unittest
 
 import numpy as np
 
-from geometry.localize import intersection_segment, localize
+from geometry.localize import intersection_geometry, localize
 from geometry.mesh import Mesh, inspect
 
 # A lies in z = 0.5; B stands vertically through it. Both fit in the unit cube, so
@@ -17,7 +17,9 @@ class IntersectionSegmentTests(unittest.TestCase):
     def test_a_crossing_pair_yields_its_segment_and_side_offsets(self):
         points = np.vstack((PLANE_A, CROSSING_B))
         faces = np.array([[0, 1, 2], [3, 4, 5]])
-        start, end, a_offsets, b_offsets = intersection_segment(points, faces[0], faces[1])
+        kind, segment = intersection_geometry(points, faces[0], faces[1])
+        self.assertEqual(kind, "crossing")
+        start, end, a_offsets, b_offsets = segment
         expected = np.array([[.2, .2, .5], [.7, .1, .5]])
         np.testing.assert_allclose(np.sort([start, end], axis=0), np.sort(expected, axis=0), atol=1e-12)
         self.assertAlmostEqual(float(np.linalg.norm(end - start)), 0.5099, places=3)
@@ -28,7 +30,12 @@ class IntersectionSegmentTests(unittest.TestCase):
         points = np.array([[0., 0, 0], [1., 0, 0], [0., 1, 0],
                            [.2, .2, 0], [.7, .1, 0], [.2, .7, 0]])
         faces = np.array([[0, 1, 2], [3, 4, 5]])
-        self.assertIsNone(intersection_segment(points, faces[0], faces[1]))
+        self.assertEqual(intersection_geometry(points, faces[0], faces[1]), ("coplanar", None))
+
+    def test_a_disjoint_pair_is_not_classified_as_coplanar_overlap(self):
+        points = np.vstack((PLANE_A, PLANE_A + [0., 0., 1.]))
+        kind, segment = intersection_geometry(points, [0, 1, 2], [3, 4, 5])
+        self.assertEqual((kind, segment), ("unresolved", None))
 
 
 class LocalizedIntersectionTests(unittest.TestCase):
@@ -77,6 +84,16 @@ class LocalizedIntersectionTests(unittest.TestCase):
         self.assertEqual(region["intersection_kind"], "coplanar")
         self.assertTrue(region["exact_coincidence"])
         self.assertNotIn("segment_normalized", region)
+
+    def test_preview_identifies_a_crossing_after_the_region_limit(self):
+        mesh = Mesh(np.vstack((PLANE_A, CROSSING_B)), np.array([[0, 1, 2], [3, 4, 5]]))
+        analysis = localize(mesh, [(0, 1)], 1, limit=1)
+        self.assertEqual(analysis["regions"][0]["kind"], "boundary")
+        group, = analysis["intersection_groups"]
+        self.assertEqual(group["face_ids"], [0, 1])
+        self.assertEqual(group["kinds"], {"crossing": 1})
+        observed = localize(mesh, [(0, 1)], 1, region_ids=(group["region_id"],))
+        self.assertEqual(observed["regions"][0]["face_ids"], [0, 1])
 
 
 if __name__ == "__main__":

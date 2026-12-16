@@ -26,7 +26,7 @@ from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
 from mcp_servers.extensions import MAX_STEPS, MAX_TOLERANCE, NATIVE_OPERATORS, OPERATORS, Recipe, boundary_matches
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, PATCH_REBUILD, PATCH_SEED_FACE, discover_native
-from mcp_servers.source_tools import MAX_SOURCE, SourceRecipe, SourceSandbox
+from mcp_servers.source_tools import MAX_SOURCE, MAX_SOURCE_PURPOSE, SourceRecipe, SourceSandbox
 from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS, SurfaceProgram
 from mcp_servers.tools import tool_versions
 from storage.embedding import BgeM3, diagnosis_text
@@ -148,7 +148,8 @@ class RepairRun:
                  *, model_planner: ChatPlanner | None = None, native_dir: Path = DEFAULT_NATIVE_DIR,
                  native_wsl: str | None = None, semantic: BgeM3 | None = None,
                  model_executor: ChatExecutor | None = None, economy: bool = False,
-                 max_deviation: float | None = DEFAULT_TOLERANCE, source_sandbox: SourceSandbox | None = None):
+                 max_deviation: float | None = DEFAULT_TOLERANCE, source_sandbox: SourceSandbox | None = None,
+                 extension_budget: int = MAX_PROPOSALS):
         self.journal = journal
         self.snapshots = snapshots
         self.target = target
@@ -187,6 +188,7 @@ class RepairRun:
         self.seen_versions: dict[tuple[str, str], set[str | None]] = {}
         self.region_attempts: Counter[str] = Counter()
         self.extension_proposals = 0
+        self.extension_budget = extension_budget
         self.extensions: dict[tuple[str, str], StagedExtension] = {}
         self.probed_extensions: set[tuple[str, str]] = set()
         self.extension_evidence: dict[str, dict] = {}
@@ -790,7 +792,7 @@ class RepairRun:
                    "snapshot_artifact": parent.artifact}
         started = perf_counter()
         validated_output = False
-        if not automatic and self.extension_proposals >= MAX_PROPOSALS:
+        if not automatic and self.extension_proposals >= self.extension_budget:
             # Nothing was attempted, so this is not a recipe failure and must not
             # be reported back to the planner as one.
             self.journal.agent_event(self.id, parent.id, "extension_skipped", {
@@ -922,7 +924,7 @@ class RepairRun:
         compact = {**analysis, 'regions': [{key: region[key] for key in ('region_id', 'kind', 'face_count')}
                                            for region in regions], 'findings': analysis['findings'][:6]}
         released = self.released_tools(parent, analysis)
-        while candidates or self.extension_proposals < MAX_PROPOSALS or retry_extension or observations:
+        while candidates or self.extension_proposals < self.extension_budget or retry_extension or observations:
             if self.model_calls >= self.call_limit("planner") and not self.grant_budget("planner", state):
                 reason = "Planner model call budget exhausted"
                 break
@@ -938,7 +940,7 @@ class RepairRun:
                 "remaining_tool_calls": self.budget - len(self.attempts),
                 "remaining_model_calls": self.call_limit("planner") - self.model_calls,
                 "observations_left": max(0, 2 - len(observations)),
-                "extension_proposals_left": max(0, MAX_PROPOSALS - self.extension_proposals),
+                "extension_proposals_left": max(0, self.extension_budget - self.extension_proposals),
                 "current_trace": [step["name"] for step in parent.trace],
                 "feedback": bounded_entries([*other[-4:], *related[-6:]], FEEDBACK_BUDGET_BYTES, 8),
                 "case_hints": bounded_entries(state.get("case_hints", []), CASE_HINT_BUDGET_BYTES),
@@ -965,7 +967,7 @@ class RepairRun:
                               "Evaluate a bounded edit or state which geometric evidence is still missing.",
                 }
             evidence = {}
-            if self.extension_proposals < MAX_PROPOSALS:
+            if self.extension_proposals < self.extension_budget:
                 context["validated_tool_versions"] = bounded_entries(
                     [released_entry(item) for item in reversed(released)
                      if (parent.artifact, item.name) not in self.probed_extensions],
@@ -1010,7 +1012,11 @@ class RepairRun:
                 if self.source_sandbox:
                     context['source_tool_environment'] = {
                         'languages': ['python', 'cpp'], 'max_code_characters': MAX_SOURCE,
+                        'max_purpose_characters': MAX_SOURCE_PURPOSE,
                         'libraries': self.source_sandbox.libraries,
+                        'probe_surface_deviation_limit': (
+                            self.max_deviation if self.max_deviation is not None else DEFAULT_TOLERANCE
+                        ),
                     }
             descriptions = self.extension_descriptions(parent.artifact, candidates)
             if descriptions:
@@ -1046,7 +1052,7 @@ class RepairRun:
                 d = parent.diagnostics
                 if (d.open_edges and d.self_intersections and (d.nonmanifold_edges or d.nonmanifold_vertices)
                         and self.region_attempts[parent.artifact] > 0 and analysis.get("junction_candidates")
-                        and self.extension_proposals < MAX_PROPOSALS and parent.artifact not in self.junction_reviews
+                        and self.extension_proposals < self.extension_budget and parent.artifact not in self.junction_reviews
                         and source == "model" and self.model_calls < self.call_limit("planner")):
                     self.junction_reviews.add(parent.artifact)
                     self.journal.agent_event(self.id, parent.id, "planner_review", {
@@ -1076,11 +1082,10 @@ class RepairRun:
                         self.journal.agent_event(self.id, parent.id, 'planner_review', self.feedback[-1])
                         continue
                 break
-            can_propose = self.extension_proposals < MAX_PROPOSALS
             name = await self.stage_extension(parent, proposal)
             if name is not None:
                 actions.insert(0, name)
-            if name is not None or actions or not can_propose:
+            if name is not None or self.extension_proposals >= self.extension_budget or (actions and retry_extension):
                 break
             retry_extension = True
         self.journal.plan(self.id, parent.id, source, actions, reason, planner_event={
@@ -1232,7 +1237,7 @@ class RepairRun:
             heapq.heappush(frontier, (rank, result.id, result))
             if rank < self.planner.priority(best):
                 best = result
-        if self.remaining_actions(parent, state["analysis"]) or self.extension_proposals < MAX_PROPOSALS:
+        if self.remaining_actions(parent, state["analysis"]) or self.extension_proposals < self.extension_budget:
             heapq.heappush(frontier, (self.planner.priority(parent), parent.id, parent))
         return {"frontier": frontier, "best": best}
 

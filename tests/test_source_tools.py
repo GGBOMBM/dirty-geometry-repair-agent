@@ -46,6 +46,16 @@ class SourceToolTests(unittest.TestCase):
         self.assertNotIn("code", recipe.description()["source_tool"])
         self.assertNotEqual(recipe.name, Recipe.parse(proposal, source_image="sha256:" + "b" * 64).name)
 
+    def test_invalid_proposal_names_the_fields_and_limits_without_echoing_source(self):
+        proposal = {"source_tool": {**SOURCE, "language": "C++", "code": "marker" * 2100,
+                                    "purpose": "a" * 251}}
+        with self.assertRaises(ValueError) as caught:
+            Recipe.parse(proposal, source_image=IMAGE)
+        message = str(caught.exception)
+        for expected in ("source_tool.language", "source_tool.code", "12000", "source_tool.purpose", "250"):
+            self.assertIn(expected, message)
+        self.assertNotIn("marker", message)
+
     def test_python_runner_can_use_unregistered_dependency_functions(self):
         request = {**SOURCE, "points": POINTS.tolist(), "faces": FACES[:-1].tolist()}
         response = subprocess.run([sys.executable, "-m", "mcp_servers.source_sandbox.runner"],

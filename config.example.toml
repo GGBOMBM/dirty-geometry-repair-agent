@@ -45,6 +45,8 @@ python_executable = ''
 [repair_policy]
 # Opt in for batches. Validated winding and planar-base repairs can run without a model call.
 economy = false
+# Maximum Planner extension probes per run, including rejected proposals.
+extension_budget = 3
 
 [source_tools]
 # Set this to a trusted, locally built Linux image to enable Planner-generated Python/C++ tools.

@@ -15,6 +15,7 @@ from time import perf_counter
 import meshio
 
 from agents.executor import ChatExecutor
+from agents.extensions import MAX_PROPOSALS
 from agents.planner import ChatPlanner, PlannerConfig
 from agents.workflow import RepairRun
 from geometry.fidelity import DEFAULT_TOLERANCE
@@ -99,6 +100,9 @@ def main(argv=None) -> int:
         if (type(max_deviation) not in (int, float) or not math.isfinite(max_deviation)
                 or max_deviation < 0):
             raise ValueError('[repair_policy].max_deviation must be a nonnegative number')
+        extension_budget = policy.get("extension_budget", MAX_PROPOSALS)
+        if type(extension_budget) is not int or extension_budget < 0:
+            raise ValueError("[repair_policy].extension_budget must be a nonnegative integer")
         source_config = settings.get('source_tools', {})
         if not isinstance(source_config, dict) or not isinstance(source_config.get('image', ''), str):
             raise ValueError('[source_tools].image must be a string')
@@ -124,7 +128,8 @@ def main(argv=None) -> int:
                            native_dir=args.native_dir, native_wsl=args.native_wsl,
                            semantic=BgeM3(rag_config) if rag_config else None,
                            economy=args.economy or policy.get('economy', False),
-                           max_deviation=float(max_deviation), source_sandbox=source_sandbox)
+                           max_deviation=float(max_deviation), source_sandbox=source_sandbox,
+                           extension_budget=extension_budget)
         started = perf_counter()
         log_path = logs / 'runs' / f'{engine.id}.json'
         worker_log = logs / 'workers' / f'{engine.id}.stderr.log'
@@ -206,7 +211,7 @@ def main(argv=None) -> int:
             report.update(status="failed", error=f"{type(exc).__name__}: {exc}")
             exit_code = 1
         report.update(tool_calls=len(engine.attempts), model_calls=engine.model_calls,
-                      extension_proposals=engine.extension_proposals,
+                      extension_proposals=engine.extension_proposals, extension_budget=extension_budget,
                       budget_grants={"planner": engine.planner_grants,
                                      "executor": engine.executor_grants},
                       planner_model_replies=engine.planner_replies,
