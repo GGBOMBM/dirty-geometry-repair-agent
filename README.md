@@ -135,7 +135,7 @@ Planner 可用内置几何算子和当前安装的原生算子编写最多五步
 MCP 服务器（`mcp_servers/worker.py`）注册的工具不会把 schema 直接交给 LLM：它们只由 Python 侧的 MCP 客户端通过 `session.call_tool` 调用。每次请求里，控制器按当前快照把可用工具写进上下文：
 
 - Planner 的 `candidate_tools`：按当前缺陷和局部证据、工具自身前置条件、本机已安装且声明的原生算子、本次已注册扩展筛出，并去掉本快照上已尝试或被拒绝的动作。例如有开边才给 `fill_small_holes`、`cgal_fill_holes`、`occ_sew_faces`；有自交才给 `cgal_remove_self_intersections` 与 `cgal_rebuild_intersection_patch`（后者要求同壳相交证据）；有非流形边才给 `cgal_duplicate_nonmanifold`；有 T 型接缝才给 `align_t_junction_seams`。
-- Executor 的 `proposed_tools`：只包含计划里列出的动作；带 `intermediate: true` 的 scoped 工具也会在 `intermediate_actions` 中单独列出，并提示 Executor 按局部范围与实测证据授权，而不是仅因某项计数暂时变差就拒绝。
+- Executor 的 `proposed_tools`：只包含计划里列出的动作；带 `intermediate: true` 的工具也会在 `intermediate_actions` 中单独列出，并提示 Executor 按作用范围与实测证据授权，而不是仅因某项计数暂时变差就拒绝。
 - 来源包括内置工具的 `TOOL_DESCRIPTIONS`、`NATIVE_SPECS` 中声明并在本机发现的算子（部分算子还要求 worker 在 `--capabilities` 中声明）、本次试跑通过注册的扩展，以及工具库中已发布的 `validated_tool_versions`（最多 3 条；源码工具只给元数据，用 `candidate_id` 复用）。
 - `extension_operators` 列出可写进配方的已安装算子；模型仍可自由提议新扩展。
 
@@ -197,10 +197,10 @@ python -m storage.tool_trials rollback <已发布候选ID>
 | `cgal_repair_soup` | 清理面片汤、统一朝向和缝合重合边界。 |
 | `cgal_orient_soup` | 单独调用 CGAL 统一面片汤绕向。保留三角面数量，非流形连接处可能复制顶点。可作为后续缝合的前置步骤。 |
 | `cgal_stitch_borders` | 单独调用 CGAL 缝合几何位置完全重合、方向相反的边界。输入须能构成绕向一致的多边形网格，输出保留三角面数量。 |
-| `cgal_fill_holes` | 对方向一致且没有重合接缝的独立闭环补面。`PMP::triangulate_hole` 本身不限环长，代码只保留 4096 条边的兜底上限——此前 64 条边的限制是本项目自己加的，会把真实模型的洞全部跳过。 |
+| `cgal_fill_holes` | 对方向一致且没有重合接缝的独立闭环补面。`PMP::triangulate_hole` 本身不限环长，代码只保留 4096 条边的兜底上限——此前 64 条边的限制是本项目自己加的，会把真实模型的洞全部跳过。工具描述写明前置条件（独立环、同向、≤4096 边、无重合接缝，分叉/共享顶点环会被拒），并要求先比较 `native_composition.boundary_loops` 与 `cgal_fillable_loops`。 |
 | `cgal_duplicate_nonmanifold` | 复制被两个以上面共享的边与顶点，让每片面各自的拓扑独立，从而把非流形曲面拆成多张流形片。保留原始顶点坐标，拆分处会出现边界边。 |
 | `cgal_remove_self_intersections` | 沿自交曲线切开曲面并重建受影响的面片，包括非共面自交。优先用于闭合、边流形且朝向一致的网格。CGAL 将其标为 experimental，可能改变曲面几何并留下自交。 |
-| `cgal_rebuild_intersection_patch` | 由独立 C++ worker 按检测到的相交面对局部选区，用 CGAL 重建选区内的交叠。要求输入能构成绕向一致的边流形网格。逐项校验原开边、补片边界、锐边和选区之外的面。与已测相交面相邻的近 180° 折返可作为缺陷处理。 |
+| `cgal_rebuild_intersection_patch` | 由独立 C++ worker 按检测到的相交面对局部选区，用 CGAL 重建选区内的交叠。要求输入能构成绕向一致的边流形网格。逐项校验原开边、补片边界、锐边和选区之外的面。与已测相交面相邻的近 180° 折返可作为缺陷处理。工具描述写明前置条件（无反向/非流形/重复/退化面；整网模式拒绝超过 4096 对相交；种子面须在采样相交面中；重建未减少相交对或改动受保护边会被拒）；上下文用 `local_rebuild_seeds` 给出可选种子面，条件不满足时改用 `local_rebuild_blockers` 直接列出阻塞项。 |
 | `geogram_repair` | 近重合点焊接、移除重复面和修复局部拓扑。合并容差为包围盒最大跨度的 `1e-7`。 |
 | `occ_sew_faces` | 将三角面构造成平面 BRep 面并缝合近重合边。缝合容差为包围盒最大跨度的 `2e-6`。 |
 | `occ_shape_fix` | 修复缝合后的 BRep、合并共面区域并重新三角化，允许边界缝合改变原有三角形分割。验证 BRep 和两向表面偏差，可在扩展配方中使用。 |
@@ -231,7 +231,7 @@ docker build -f mcp_servers/source_sandbox/Dockerfile -t mesh-repair-source:loca
 image = "mesh-repair-source:local"
 ```
 
-带 `local_scope` 的局部试跑还要求通过邻域校验：外部面不动、固定顶点不变、受保护边的入射关系保持、新增几何在范围内，并检查缺陷计数与表面保真度；试跑失败时 Planner 会收到 `probe_fidelity`（两个方向相对输入表面的偏差）与上下文中的 `probe_surface_deviation_limit`，可按实际限额评估修改。带 `local_scope` 的试跑即使缺陷计数还没有变好（甚至个别上升）也会登记为中间候选：工具描述标 `intermediate: true`，搜索结果优先从该中间快照继续规划；最终导出仍按二档、保真度与保护边严格验收。不带 scope 的提议仍要求至少一项缺陷下降且没有任何一项上升。源码校验错误会给出具体字段与要求（源码 12,000 字符、用途 250 字符），不回显源码内容。
+带 `local_scope` 的局部试跑还要求通过邻域校验：外部面不动、固定顶点不变、受保护边的入射关系保持、新增几何在范围内，并检查缺陷计数与表面保真度；试跑失败时 Planner 会收到 `probe_fidelity`（两个方向相对输入表面的偏差）与上下文中的 `probe_surface_deviation_limit`，可按实际限额评估修改。任何试跑只要缺陷计数没有变好（甚至个别上升）也会登记为中间候选：工具描述标 `intermediate: true`，搜索结果优先从该中间快照继续规划；最终导出仍按二档、保真度与保护边严格验收。返回与输入完全相同网格的提议会被拒绝。源码校验错误会给出具体字段与要求（源码 12,000 字符、用途 250 字符），不回显源码内容。
 
 Windows 已编译的原生 worker 继续用 MSVC 和 vcpkg。源码扩展使用本地 Docker 默认 context 和带版本协议标签的 Linux 镜像。扩展 worker 沿用 MCP 注册流程，以 `ext_*` 名称对外提供绑定当前快照的工具，并在收到 MCP 调用后把源码和快照交给容器。容器使用断网、只读根文件系统、非特权用户及临时工作目录，并限制时间、内存、进程数和输出量。生成工具的版本绑定源码和镜像 ID，成功的源码与原配方一并记录。候选还要通过缺陷计数和表面保真度检查，Executor 授权后才被采用。运行摘要中的 `source_tools` 会记录可用状态。容器不可用时，Planner 仍可使用已注册的几何算子。 [Docker 容器参数](https://docs.docker.com/reference/cli/docker/container/run/)
 

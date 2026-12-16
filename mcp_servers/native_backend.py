@@ -39,11 +39,15 @@ NATIVE_SPECS = {
     "cgal_stitch_borders": NativeAction(
         "cgal",
         "Stitch exactly coincident opposing borders in a consistently oriented polygon mesh. "
-        "Preserve positions and faces. Leaves genuine holes and near-but-distinct borders alone.",
+        "Preserve positions and faces. Leaves genuine holes and near-but-distinct borders alone. "
+        "Fails when border pairs contradict each other's orientation.",
         requires_advertisement=True,
     ),
     "cgal_fill_holes": NativeAction(
-        "cgal", "Triangulate separate, consistently wound boundary loops without coincident seams.",
+        "cgal", "Triangulate separate, consistently wound boundary loops without coincident seams. "
+        "Rejects branched or shared-vertex boundaries, loops longer than 4096 edges and "
+        "boundaries with coincident seams; compare native_composition.boundary_loops against "
+        "cgal_fillable_loops before proposing it.",
     ),
     "cgal_duplicate_nonmanifold": NativeAction(
         "cgal", "Split shared edges and vertices so each sheet owns a copy. Preserves coordinates and may create openings.",
@@ -55,7 +59,12 @@ NATIVE_SPECS = {
     PATCH_REBUILD: NativeAction(
         "cgal_patch", "Rebuild a bounded neighborhood of intersecting faces in an oriented edge-manifold mesh. "
         "Checks sharp edges and the patch perimeter and rejects changes outside the region. "
-        "A recipe can set rings (0–3, default 2) and sharp_angle (20–80 degrees, default 60).",
+        "A recipe can set rings (0–3, default 2) and sharp_angle (20–80 degrees, default 60). "
+        "Requires a consistently oriented edge-manifold input without reversed, nonmanifold, "
+        "duplicate or degenerate faces. Without seed_face it rejects more than 4096 intersection "
+        "pairs; a seed_face must be a sampled intersecting face (see local_rebuild_seeds), and "
+        "the step is rejected unless reconstruction reduces the intersection count and leaves "
+        "protected borders and sharp edges unchanged.",
         requires_advertisement=True,
     ),
     "geogram_repair": NativeAction("geogram", "Weld close vertices, remove duplicate facets and repair local topology."),

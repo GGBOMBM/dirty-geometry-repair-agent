@@ -52,10 +52,11 @@ OPERATORS = {
     ),
     "align_t_junction_seams": "Split boundary edges at existing vertices to match opposing edges.",
     "cleanup": "Merge exactly coincident vertices and remove duplicate and degenerate triangles.",
-    "orient": "Correct winding across edges shared by two triangles.",
+    "orient": "Correct winding across edges shared by two triangles. Rejects contradictory orientation constraints.",
     "fill_small_holes": "Fill isolated, consistently directed triangular or quadrilateral boundary loops.",
     "remove_flaps": "Remove a face with two open edges attached to an edge shared by more than two faces.",
-    "manifold_merge": "Convert a candidate to a Manifold solid after resolving blockers with other steps.",
+    "manifold_merge": "Convert a candidate to a Manifold solid after resolving blockers with other steps. "
+    "The step input must be a manifold the Manifold library accepts; nonmanifold junctions are rejected.",
     "manifold_union_components": (
         "Boolean union of overlapping closed, outward-oriented components. Requires observed intersections "
         "between distinct components and evidence that they should represent the same solid."

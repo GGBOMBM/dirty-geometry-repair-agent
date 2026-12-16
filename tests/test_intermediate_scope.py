@@ -93,21 +93,39 @@ class IntermediateScopeTests(unittest.TestCase):
             self.assertIs(described.get("intermediate"), True)
             self.assertIs(described.get("local_scope"), scope)
 
-    def test_an_unscoped_worse_probe_is_still_rejected(self):
+    def test_an_unscoped_worse_probe_also_registers_as_intermediate(self):
         with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
             base = Path(directory)
             run = self.engine(base, db)
             parent = run.record(None, self.snapshots.save(Mesh(self.points, self.faces)), None, "input", [])
             worse = self.snapshots.save(Mesh(self.points, np.vstack((self.faces, self.faces[0]))))
+            proposal = {"steps": [{"op": "weld_boundary_vertices", "tolerance": 1e-6}]}
+            recipe = Recipe.parse(proposal, {})
 
             async def probe(recipe_, artifact, source_image=None):
                 return {"artifact": worse, "version": recipe_.version}
 
             run.executor.probe_extension = probe
+            name = asyncio.run(run.stage_extension(parent, proposal))
+            self.assertIsNotNone(name, run.feedback)
+            extension = run.extensions[(parent.artifact, recipe.name)]
+            self.assertTrue(extension.intermediate)
+            self.assertIsNone(extension.local_scope)
+
+    def test_an_unchanged_probe_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            run = self.engine(base, db)
+            parent = run.record(None, self.snapshots.save(Mesh(self.points, self.faces)), None, "input", [])
+
+            async def probe(recipe_, artifact, source_image=None):
+                return {"artifact": parent.artifact, "version": recipe_.version}
+
+            run.executor.probe_extension = probe
             name = asyncio.run(run.stage_extension(
                 parent, {"steps": [{"op": "weld_boundary_vertices", "tolerance": 1e-6}]}))
             self.assertIsNone(name)
-            self.assertIn("increased defects", run.feedback[-1]["reason"])
+            self.assertIn("did not change the snapshot", run.feedback[-1]["reason"])
 
     def test_the_intermediate_child_is_explored_before_the_better_parent(self):
         class StubPlanner:

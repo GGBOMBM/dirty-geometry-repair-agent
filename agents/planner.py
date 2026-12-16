@@ -112,6 +112,13 @@ When extension_evidence supplies local_rebuild_seeds, try a seed_face from that
 list if a whole-neighborhood rebuild was too broad or the intersections are
 dispersed. A seed is valid only at the first step on the current snapshot.
 After any topology-changing action, select a seed again from the new evidence.
+When local_rebuild_blockers is present, address those blockers (or use another
+operator) before retrying a local rebuild; a whole-neighborhood rebuild also
+fails when more than 4096 intersection pairs are measured or when it cannot
+reduce the intersection count. Before proposing cgal_fill_holes, compare
+native_composition.boundary_loops with cgal_fillable_loops; the step fails unless
+every loop is separate, consistently wound, has at most 4096 edges and no
+coincident seams.
 Other eligible recipe operators include flap removal, small-hole filling and
 Manifold conversion. Use component union only when distinct outward closed shells
 intersect and the evidence supports treating them as one solid. Conditions inside a
@@ -146,14 +153,14 @@ observed crossing or junction can be repaired locally with protected exterior fa
 and edges. On intersecting sheets, subdivision alone can leave multiple incident
 faces on the cut and fail validation. Combine subdivision, selection of the faces
 to retain, and reconnection in one scoped trial when local evidence supports them.
-A scoped probe (local_scope) is accepted as an intermediate candidate snapshot
-even when a defect count does not improve or rises; it is then marked
-"intermediate": true in extension_tools. Treat such a trade-off as a step in a
-longer plan: execute it, continue from the resulting snapshot and repair the
-remaining counts there. Unscoped proposals must still improve a defect count
-without increasing any other one. If feedback rejects face removal, compare both
-directions of probe_fidelity against probe_surface_deviation_limit and consider
-preserving coverage via retriangulation within the observed patch.
+A probe is accepted as an intermediate candidate snapshot even when a defect
+count does not improve or rises; it is then marked "intermediate": true in
+extension_tools. Treat such a trade-off as a step in a longer plan: execute it,
+continue from the resulting snapshot and repair the remaining counts there. A
+recipe that returns the unchanged snapshot is rejected. If feedback rejects face
+removal, compare both directions of probe_fidelity against
+probe_surface_deviation_limit and consider preserving coverage via
+retriangulation within the observed patch.
 Explain how the scope and independent measurements justify the proposed edit.
 If you need region-level evidence before choosing a repair, use the supplied
 read-only ReAct action and wait for its observation: {"inspect":{"kind":"intersection"}}.

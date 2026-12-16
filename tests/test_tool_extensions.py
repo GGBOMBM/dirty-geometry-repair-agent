@@ -377,7 +377,7 @@ class ToolExtensionTests(unittest.TestCase):
                     artifact = snapshots.save(mesh)
                     winner, root = asyncio.run(run.search(artifact, "split seam"))
                 self.assertEqual(calls[0]["extension_evidence"]["opposite_near_boundary_edges"], 6)
-                self.assertIn("did not improve", calls[1]["feedback"][-1]["reason"])
+                self.assertIn("did not change the snapshot", calls[1]["feedback"][-1]["reason"])
                 self.assertEqual((run.extension_proposals, len(run.attempts)), (2, 1))
                 self.assertEqual(winner.tier, 2)
                 self.assertEqual(winner.trace, [{"name": recipe.name, "version": recipe.version, "extension": good}])

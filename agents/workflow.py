@@ -889,15 +889,16 @@ class RepairRun:
                     # must remain on the old surface and qualify as a closed valid mesh.
                     if after.tier == 2 and deviation["repaired_to_source_max"] <= limit:
                         explained_face_loss += union_loss
-            # A scoped local trial may be a planned intermediate step: its picture
-            # of the defects is reported to the planner, not rejected here. The
-            # final export still has to pass the ordinary acceptance gate.
-            scoped = patch is not None
+            # A trial may be a planned intermediate step: its picture of the defects
+            # is reported to the planner, not rejected here. The final export still
+            # has to pass the ordinary acceptance gate.
+            if output == parent.artifact:
+                raise ValueError("Extension did not change the snapshot")
             check_improvement(parent.diagnostics, after, equivalent_surface=equivalent_surface,
-                              explained_face_loss=explained_face_loss, allow_regression=scoped)
+                              explained_face_loss=explained_face_loss, allow_regression=True)
             worsened = any(getattr(after, field) > getattr(parent.diagnostics, field) for field in DEFECTS)
             improved = any(getattr(after, field) < getattr(parent.diagnostics, field) for field in DEFECTS)
-            intermediate = scoped and (worsened or not improved)
+            intermediate = worsened or not improved
             if intermediate:
                 details["intermediate"] = True
             probe_ms = round((perf_counter() - started) * 1000)
@@ -1004,16 +1005,22 @@ class RepairRun:
                         "cross_component_intersection_samples": analysis["cross_component_pairs"],
                     }
                 patch_tool = self.native_tools.get(PATCH_REBUILD)
-                if (patch_tool and PATCH_SEED_FACE in patch_tool.capabilities
-                        and not (d.nonmanifold_edges or d.nonmanifold_vertices or d.reversed_edges
-                                 or d.duplicate_faces or d.degenerate_faces)):
-                    pairs = self.intersection_pairs[parent.artifact]
-                    incidence = Counter(face for pair in pairs for face in pair)
-                    seed_faces = sorted(incidence, key=lambda face: (incidence[face], face))[:8]
-                    if seed_faces:
-                        evidence["local_rebuild_seeds"] = [
-                            {"seed_face": face, "sampled_intersection_pairs": incidence[face]} for face in seed_faces
-                        ]
+                if patch_tool and PATCH_SEED_FACE in patch_tool.capabilities:
+                    blockers = [name for name in ("nonmanifold_edges", "nonmanifold_vertices", "reversed_edges",
+                                                  "duplicate_faces", "degenerate_faces") if getattr(d, name)]
+                    if blockers:
+                        evidence["local_rebuild_blockers"] = blockers
+                    else:
+                        pairs = self.intersection_pairs[parent.artifact]
+                        incidence = Counter(face for pair in pairs for face in pair)
+                        seed_faces = sorted(incidence, key=lambda face: (incidence[face], face))[:8]
+                        if seed_faces:
+                            evidence["local_rebuild_seeds"] = [
+                                {"seed_face": face, "sampled_intersection_pairs": incidence[face]}
+                                for face in seed_faces
+                            ]
+                        else:
+                            evidence["local_rebuild_blockers"] = ["no sampled intersection pairs"]
                 context.update(
                     extension_operators={name: description for name, description in OPERATORS.items()
                                          if name not in NATIVE_OPERATORS or name in self.native_registry},
