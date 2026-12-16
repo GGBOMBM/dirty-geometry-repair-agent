@@ -1,6 +1,7 @@
 """Scoped local probes may register intermediate snapshots that are not yet better."""
 
 import asyncio
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -126,6 +127,41 @@ class IntermediateScopeTests(unittest.TestCase):
                 parent, {"steps": [{"op": "weld_boundary_vertices", "tolerance": 1e-6}]}))
             self.assertIsNone(name)
             self.assertIn("did not change the snapshot", run.feedback[-1]["reason"])
+
+    def test_a_bounded_cut_is_accepted_as_an_intermediate_trial(self):
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            run = self.engine(base, db)
+            parent = run.record(None, self.snapshots.save(Mesh(self.points, self.faces)), None, "input", [])
+            cut = self.snapshots.save(Mesh(self.points, self.faces[:-1]))
+
+            async def probe(recipe_, artifact, source_image=None):
+                return {"artifact": cut, "version": recipe_.version}
+
+            run.executor.probe_extension = probe
+            name = asyncio.run(run.stage_extension(
+                parent, {"steps": [{"op": "weld_boundary_vertices", "tolerance": 1e-6}]}))
+            self.assertIsNotNone(name, run.feedback)
+            self.assertEqual(run.extensions[(parent.artifact, name)].after.faces, len(self.faces) - 1)
+            reports = [json.loads(report) for (report,) in run.journal.db.execute(
+                "SELECT report FROM agent_events WHERE stage='extension_registered'")]
+            self.assertEqual(reports[-1]["face_loss"], 1)
+
+    def test_a_cut_beyond_the_face_loss_allowance_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            run = self.engine(base, db)
+            parent = run.record(None, self.snapshots.save(Mesh(self.points, self.faces)), None, "input", [])
+            cut = self.snapshots.save(Mesh(self.points, self.faces[:9]))
+
+            async def probe(recipe_, artifact, source_image=None):
+                return {"artifact": cut, "version": recipe_.version}
+
+            run.executor.probe_extension = probe
+            name = asyncio.run(run.stage_extension(
+                parent, {"steps": [{"op": "weld_boundary_vertices", "tolerance": 1e-6}]}))
+            self.assertIsNone(name)
+            self.assertIn("removed surface triangles", run.feedback[-1]["reason"])
 
     def test_the_intermediate_child_is_explored_before_the_better_parent(self):
         class StubPlanner:

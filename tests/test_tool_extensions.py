@@ -339,6 +339,12 @@ class ToolExtensionTests(unittest.TestCase):
                          np.vstack((mesh.faces, [[7, 8, 9]])))
         self.assertEqual(boundary_matches(ambiguous, 1e-6)[1], 0)
 
+    def test_a_recipe_may_repeat_an_operator_twice_but_not_three_times(self):
+        recipe = Recipe.parse({"steps": [{"op": "cleanup"}, {"op": "cleanup"}]}, {})
+        self.assertEqual([op for op, _ in recipe.steps], ["cleanup", "cleanup"])
+        with self.assertRaisesRegex(ValueError, "at most twice"):
+            Recipe.parse({"steps": [{"op": "cleanup"}] * 3}, {})
+
     def test_validation_feedback_registers_real_mcp_tool_and_executor_adopts_it(self):
         mesh = split_seam()
         self.assertEqual(inspect(mesh).open_edges, 6)

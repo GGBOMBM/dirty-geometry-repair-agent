@@ -87,6 +87,11 @@ class InspectionRequestTests(unittest.TestCase):
             plan_request({"inspect": {"region_ids": ["not-an-id"]}})
         self.assertIn('{"inspect"', str(caught.exception))
 
+    def test_a_malformed_inspection_names_the_rejected_field(self):
+        with self.assertRaises(PlannerError) as caught:
+            plan_request({"inspect": {"face_ids": [1, 2, 3, 4, 5]}})
+        self.assertIn("face_ids:", str(caught.exception))
+
 
 class ObservationToolTests(unittest.TestCase):
     def test_snapshot_queries_reach_regions_beyond_the_preview(self):

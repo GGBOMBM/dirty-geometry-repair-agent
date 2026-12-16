@@ -1,6 +1,7 @@
 """Validated recipes composed from a fixed set of surface repair operators."""
 
 import json
+from collections import Counter
 from dataclasses import dataclass
 from hashlib import sha256
 from importlib.metadata import version
@@ -185,8 +186,9 @@ class Recipe:
                         raise ValueError("A seed face is scoped to the input snapshot and requires the first recipe step")
                     value = (step.rings, step.sharp_angle, step.seed_face)
             parsed.append((step.op, value))
-        if len({op for op, _ in parsed}) != len(parsed):
-            raise ValueError('Each step must use a distinct supported operator')
+        counts = Counter(op for op, _ in parsed)
+        if any(count > 2 for count in counts.values()):
+            raise ValueError('Each operator may appear at most twice in a recipe')
         needs_native = any(op in NATIVE_OPERATORS for op, _ in parsed)
         registry = (native_registry() if needs_native else {}) if native is None else native
         if len(parsed) == 1 and parsed[0][1] is None and (parsed[0][0] in TOOLS or parsed[0][0] in registry):

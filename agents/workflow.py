@@ -61,6 +61,11 @@ REGION_ATTEMPTS = 2
 RESHAPING_ACTIONS = frozenset({"cgal_remove_self_intersections"})
 RESHAPING_TOLERANCE = 5e-2
 
+# A trial probe may discard at most this fraction of the snapshot's triangles.
+# A bounded cut is a legitimate repair step; the final export still checks the
+# cumulative surface against the original input.
+MAX_PROBE_FACE_LOSS = 0.2
+
 
 def bounded_entries(entries: list[dict], limit: int, max_items: int | None = None) -> list[dict]:
     """Keep the newest entries that fit a serialized byte budget.
@@ -139,8 +144,15 @@ class PlanningAgent:
 
     def priority(self, node: Node) -> tuple:
         d = node.diagnostics
-        return (-node.tier, d.self_intersections, d.nonmanifold_edges, d.nonmanifold_vertices, d.open_edges,
-                d.reversed_edges, d.degenerate_faces + d.duplicate_faces, len(node.trace))
+        # Watertight, oriented, and manifold everywhere except for self-intersections:
+        # the state cgal_remove_self_intersections is designed to finish. Explore it
+        # before another tier-0 snapshot that merely has fewer crossings.
+        finishable = (not (d.open_edges or d.nonmanifold_edges or d.nonmanifold_vertices
+                           or d.reversed_edges or d.degenerate_faces or d.duplicate_faces)
+                      and bool(d.self_intersections))
+        return (-node.tier, 0 if finishable else 1, d.self_intersections, d.nonmanifold_edges,
+                d.nonmanifold_vertices, d.open_edges, d.reversed_edges,
+                d.degenerate_faces + d.duplicate_faces, len(node.trace))
 
 
 class RepairRun:
@@ -179,6 +191,10 @@ class RepairRun:
         self.planner_grants = 0
         self.executor_grants = 0
         self.budget_markers: dict[str, tuple | None] = {"planner": None, "executor": None}
+        # Accepted intermediate snapshots are progress too: they let a multi-step
+        # plan earn another grant without the reported best snapshot changing.
+        self.intermediate_progress = 0
+        self.progress_marks: dict[str, int] = {"planner": 0, "executor": 0}
         # (priority of the best snapshot at this role's previous model call, consecutive calls without improvement)
         self.stall: dict[str, tuple] = {"planner": (None, 0), "executor": (None, 0)}
         self.feedback = []
@@ -426,11 +442,12 @@ class RepairRun:
         return model.config.max_calls + grants * getattr(model.config, "extra_calls", 0)
 
     def grant_budget(self, role: str, state: SearchState) -> bool:
-        """Grant more model calls when the budget just spent produced a better result.
+        """Grant more model calls when the budget just spent made progress.
 
-        The latest result is the best snapshot now, compared with the best snapshot at
-        this role's previous grant (or at the start of the run). A strictly better
-        priority earns one grant of extra_calls calls, at most extra_grants times.
+        Progress is either a strictly better best snapshot than at this role's
+        previous grant, or a newly accepted intermediate snapshot: the latter is a
+        deliberate step of a longer plan even though best itself does not move.
+        Each grant adds extra_calls calls, at most extra_grants times.
         """
         model = self.model_planner if role == "planner" else self.model_executor
         if model is None:
@@ -442,18 +459,23 @@ class RepairRun:
         best = state.get("best")
         if extra_calls <= 0 or grants >= extra_grants or marker is None or best is None:
             return False
+        progressed = self.intermediate_progress > self.progress_marks.get(role, 0)
         priority = self.planner.priority(best)
-        if priority >= marker:
+        better = priority < marker
+        if not (better or progressed):
             return False
         if role == "planner":
             self.planner_grants += 1
         else:
             self.executor_grants += 1
-        self.budget_markers[role] = priority
+        if better:
+            self.budget_markers[role] = priority
+        self.progress_marks[role] = self.intermediate_progress
         self.journal.agent_event(self.id, best.id, "budget_grant", {
             "role": role, "grant": grants + 1, "grants_allowed": extra_grants,
             "extra_calls": extra_calls, "limit": self.call_limit(role),
             "baseline_priority": list(marker), "best_priority": list(priority),
+            "intermediate_progress": self.intermediate_progress,
         })
         return True
 
@@ -890,12 +912,16 @@ class RepairRun:
                     if after.tier == 2 and deviation["repaired_to_source_max"] <= limit:
                         explained_face_loss += union_loss
             # A trial may be a planned intermediate step: its picture of the defects
-            # is reported to the planner, not rejected here. The final export still
-            # has to pass the ordinary acceptance gate.
+            # is reported to the planner, not rejected here. A bounded cut is allowed
+            # as well; the final export still has to pass the ordinary acceptance gate.
             if output == parent.artifact:
                 raise ValueError("Extension did not change the snapshot")
+            allowed_face_loss = int(parent.diagnostics.faces * MAX_PROBE_FACE_LOSS)
+            if after.faces < parent.diagnostics.faces:
+                details["face_loss"] = parent.diagnostics.faces - after.faces
             check_improvement(parent.diagnostics, after, equivalent_surface=equivalent_surface,
-                              explained_face_loss=explained_face_loss, allow_regression=True)
+                              explained_face_loss=explained_face_loss + allowed_face_loss,
+                              allow_regression=True)
             worsened = any(getattr(after, field) > getattr(parent.diagnostics, field) for field in DEFECTS)
             improved = any(getattr(after, field) < getattr(parent.diagnostics, field) for field in DEFECTS)
             intermediate = worsened or not improved
@@ -1258,8 +1284,9 @@ class RepairRun:
             rank = self.planner.priority(result)
             staged = self.extensions.get((parent.artifact, action)) if action is not None else None
             if staged is not None and staged.intermediate:
-                # The planner deliberately accepted an intermediate scoped snapshot.
+                # The planner deliberately accepted an intermediate snapshot.
                 # Continue from it rather than re-planning the better-looking parent.
+                self.intermediate_progress += 1
                 heapq.heappush(frontier, ((-4,), result.id, result))
             else:
                 heapq.heappush(frontier, (rank, result.id, result))

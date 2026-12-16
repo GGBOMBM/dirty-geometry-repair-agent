@@ -100,7 +100,10 @@ use its measured blockers, boundary evidence and previous attempts to decide
 whether new combinations of installed operators are appropriate. A multi-step
 recipe may address an intermediate blocker before running its final operation.
 Each step still checks its own preconditions, and the complete recipe must improve
-the original snapshot. Use distinct operators and respect extension_max_steps.
+the original snapshot. Respect extension_max_steps; an operator may appear at most
+twice in one recipe. A probe may discard at most 20% of the snapshot's triangles:
+a bounded cut is allowed, but the final export must still match the original
+surface within the fidelity limit.
 If you diagnose a need for local, feature-preserving reconstruction and
 cgal_rebuild_intersection_patch is listed, decide whether the intermediate mesh
 can meet its oriented edge-manifold precondition. The tool selects a region from
@@ -367,10 +370,12 @@ class ChatPlanner(ChatModel):
             try:
                 request = InspectRegions.model_validate(plan['inspect'])
             except ValueError as exc:
+                detail = self._inspection_error_detail(exc)
                 raise PlannerError(
                     'model returned an invalid inspection request: expected '
                     '{"inspect":{"kind":"..."}} or {"inspect":{"region_ids":["R1", ...]}} '
                     f'with at most {MAX_INSPECTED_REGIONS} region ids, or one neighborhood selector'
+                    + (f'; {detail}' if detail else '')
                 ) from exc
             available = context.get('inspection_available')
             if available is None:
@@ -398,6 +403,20 @@ class ChatPlanner(ChatModel):
         except ValueError as exc:
             raise PlannerError("model returned an invalid plan") from exc
         return actions, self.clean_text(reply.reason), self.clean_text(reply.diagnosis), reply.extension
+
+    @staticmethod
+    def _inspection_error_detail(exc: ValueError) -> str:
+        """Field-level constraint text from a validation error, without echoing values."""
+        try:
+            errors = exc.errors() if hasattr(exc, "errors") else []
+        except Exception:
+            errors = []
+        parts = []
+        for error in errors[:3]:
+            location = ".".join(str(part) for part in error.get("loc", ())) or "inspect"
+            message = str(error.get("msg", "invalid value"))[:120]
+            parts.append(f"{location}: {message}")
+        return "; ".join(parts)
 
     def rank(self, candidates: list[str], context: dict) -> tuple[list[str], str]:
         actions, reason, _, _ = self._plan(candidates, context, dual=False)

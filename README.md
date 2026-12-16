@@ -102,7 +102,7 @@ MCP 客户端只通过 stdio 与 worker 通信；正式执行复用同一次运�
 
 ![快照与分支搜索](diagrams/06-snapshot-search.svg)
 
-每个候选保存快照、父节点、动作、轨迹与验收结果；`priority` 依次比较档位、自交、非流形边、非流形顶点、开边、反向、退化+重复与轨迹长度。相同 `(快照, 动作)` 不重复执行；`--from-node` 可基于历史节点的快照另起一个运行（`runs.source_run/source_node`），并跳过该运行已尝试过的 `(快照, 动作)`（不计入新运行的工具预算）。
+每个候选保存快照、父节点、动作、轨迹与验收结果；`priority` 依次比较档位、是否“结构已干净只剩自交”（水密、绕向一致、无开边/反向/非流形边/非流形顶点/退化/重复面，仅有自交的候选优先，这是 `cgal_remove_self_intersections` 可以收尾的状态）、自交、非流形边、非流形顶点、开边、反向、退化+重复与轨迹长度。相同 `(快照, 动作)` 不重复执行；`--from-node` 可基于历史节点的快照另起一个运行（`runs.source_run/source_node`），并跳过该运行已尝试过的 `(快照, 动作)`（不计入新运行的工具预算）。
 
 ### 审计与数据模型
 
@@ -114,13 +114,13 @@ MCP 客户端只通过 stdio 与 worker 通信；正式执行复用同一次运�
 
 在本地的 `config.local.toml` 中添加示例配置里的 `[repair_agent]` 表，也可以用 `--config` 指定文件。填写 `base_url`、`model`、`api_key` 后启用兼容 Chat Completions 的模型。配置模板中的三项均留空，默认使用本地规则。模型接收诊断指标、候选工具和近期执行摘要，用于排序修复动作；工具上下文只带当前快照可用的候选工具，已发布工具与案例配方中的源码工具用 `candidate_id` 引用、不重复携带源码。模型超时或返回无效计划时回退到本地规则。SQLite 的 `plans` 表记录动作顺序、来源和理由。
 
-同时配置 `[repair_agent]` 和 `[execution_agent]` 会启用双模型模式。两个角色都通过 LangChain 的 `ChatOpenAI` 接入兼容 Chat Completions 的服务。两者可以分别设置 `provider = "deepseek"`，也可以让从 Agent 设置 `provider = "repair_agent"` 复用 Planner 的连接和令牌，并按需覆盖模型。Planner 基于当前快照的诊断证据给出原因和修复计划。从 Agent 审阅并选择一个计划内工具，通过 MCP 执行后，把实际结果和剩余问题反馈给 Planner。未达标时继续规划，直到通过验收、无适用工具或用完预算。预算用尽时，如果该角色的最佳快照自上次续批（或运行开始）以来按优先级严格变好（档位提高或同档缺陷数下降），可按 `extra_calls` 再批一组调用、最多 `extra_grants` 次；两个角色各自计数。`stall_calls` 大于 0 时，某角色连续这么多轮调用没有让最佳快照变好就提前结束，不等预算耗尽（默认 0 关闭）。历史案例在此模式下只作为建议提供给 Planner。模型连接错误和其他可重试错误会在角色预算内退避重试一次。Planner 输出持续不合法时，使用现有规则列出候选工具，仍由 Executor 授权。若 API 持续不可用，或 Executor 无法给出合法授权，运行保留最佳快照并返回 `needs_review`。运行日志的 `agent_events` 记录诊断、计划、执行决策与反馈，模型调用计数和有效回复计数分别显示，续批记为 `budget_grant` 事件，提前结束记为 `stall`，每次模型请求的上下文字段大小记为 `context_size`（可直接用来找压缩目标）。
+同时配置 `[repair_agent]` 和 `[execution_agent]` 会启用双模型模式。两个角色都通过 LangChain 的 `ChatOpenAI` 接入兼容 Chat Completions 的服务。两者可以分别设置 `provider = "deepseek"`，也可以让从 Agent 设置 `provider = "repair_agent"` 复用 Planner 的连接和令牌，并按需覆盖模型。Planner 基于当前快照的诊断证据给出原因和修复计划。从 Agent 审阅并选择一个计划内工具，通过 MCP 执行后，把实际结果和剩余问题反馈给 Planner。未达标时继续规划，直到通过验收、无适用工具或用完预算。预算用尽时，如果该角色的最佳快照自上次续批（或运行开始）以来按优先级严格变好（档位提高或同档缺陷数下降），**或期间有新的中间态快照被接受**（长计划里的中间步骤虽然不改善 best），可按 `extra_calls` 再批一组调用、最多 `extra_grants` 次；两个角色各自计数。`stall_calls` 大于 0 时，某角色连续这么多轮调用没有让最佳快照变好就提前结束，不等预算耗尽（默认 0 关闭）。历史案例在此模式下只作为建议提供给 Planner。模型连接错误和其他可重试错误会在角色预算内退避重试一次。Planner 输出持续不合法时，使用现有规则列出候选工具，仍由 Executor 授权。若 API 持续不可用，或 Executor 无法给出合法授权，运行保留最佳快照并返回 `needs_review`。运行日志的 `agent_events` 记录诊断、计划、执行决策与反馈，模型调用计数和有效回复计数分别显示，续批记为 `budget_grant` 事件，提前结束记为 `stall`，每次模型请求的上下文字段大小记为 `context_size`（可直接用来找压缩目标）。
 
 ![调用预算与停止条件](diagrams/11-budget-gates.svg)
 
 Planner 可用内置几何算子和当前安装的原生算子编写最多五步的 MCP 扩展配方。可组合的内置算子包括小孔填补、挂片移除、Manifold 转换和相交封闭分量并集。边界环、可填边界环、同壳和跨壳的相交样本数以及拓扑前置条件会随当前快照提供。分量并集会在它实际接收的中间网格上检查跨壳相交证据，仍要求各分量闭合、绕向一致且朝外。隔离 worker 试跑整个配方，任一步出错时把算子名称和错误返回给 Planner。只有独立验收显示缺陷有改善且没有新增缺陷，配方才注册到当前快照的工具列表，供 Executor 审阅。
 
-双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议 `[repair_policy].extension_budget` 次（默认 3；被拒绝的提议也计入），配方内的算子须互不相同。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。面片数量检查会记录各步骤的减面量，经验证的挂片移除可计入允许的减面量。布尔并集的减面还要求输出拓扑达到二档，且新外表面与输入表面符合距离限制。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程和失败原因。MCP 注册绑定本次试跑所用的快照。跨运行推荐由工具晋升流程控制。
+双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议 `[repair_policy].extension_budget` 次（默认 3；被拒绝的提议也计入），配方内同一个算子最多出现两次（仍受 5 步上限约束），允许把同一操作连续重复以推进多轮修复。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。面片数量检查会记录各步骤的减面量，经验证的挂片移除可计入允许的减面量。布尔并集的减面还要求输出拓扑达到二档，且新外表面与输入表面符合距离限制。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程和失败原因。MCP 注册绑定本次试跑所用的快照。跨运行推荐由工具晋升流程控制。
 
 对于绕向一致、边界环唯一的重叠水平底面，Planner 可依据 `planar_base_caps` 提议 `retriangulate_planar_base`。该算子保留边界边、顶点坐标及面片总数，候选仍按原验收标准检查。规划时以工具运行前后的几何计数为准。Planner 遇到无效 JSON、模型连接失败或临时 HTTP 错误时，在调用预算内重试一次，并记录异常和重试决定。
 
@@ -231,7 +231,7 @@ docker build -f mcp_servers/source_sandbox/Dockerfile -t mesh-repair-source:loca
 image = "mesh-repair-source:local"
 ```
 
-带 `local_scope` 的局部试跑还要求通过邻域校验：外部面不动、固定顶点不变、受保护边的入射关系保持、新增几何在范围内，并检查缺陷计数与表面保真度；试跑失败时 Planner 会收到 `probe_fidelity`（两个方向相对输入表面的偏差）与上下文中的 `probe_surface_deviation_limit`，可按实际限额评估修改。任何试跑只要缺陷计数没有变好（甚至个别上升）也会登记为中间候选：工具描述标 `intermediate: true`，搜索结果优先从该中间快照继续规划；最终导出仍按二档、保真度与保护边严格验收。返回与输入完全相同网格的提议会被拒绝。源码校验错误会给出具体字段与要求（源码 12,000 字符、用途 250 字符），不回显源码内容。
+带 `local_scope` 的局部试跑还要求通过邻域校验：外部面不动、固定顶点不变、受保护边的入射关系保持、新增几何在范围内，并检查缺陷计数与表面保真度；试跑失败时 Planner 会收到 `probe_fidelity`（两个方向相对输入表面的偏差）与上下文中的 `probe_surface_deviation_limit`，可按实际限额评估修改。任何试跑只要缺陷计数没有变好（甚至个别上升）也会登记为中间候选：工具描述标 `intermediate: true`，搜索结果优先从该中间快照继续规划；最终导出仍按二档、保真度与保护边严格验收。试跑允许最多删掉输入面数的 20%（有界切分，`agent_events` 记录 `face_loss`），超出则拒绝；返回与输入完全相同网格的提议会被拒绝。源码校验错误会给出具体字段与要求（源码 12,000 字符、用途 250 字符），不回显源码内容。
 
 Windows 已编译的原生 worker 继续用 MSVC 和 vcpkg。源码扩展使用本地 Docker 默认 context 和带版本协议标签的 Linux 镜像。扩展 worker 沿用 MCP 注册流程，以 `ext_*` 名称对外提供绑定当前快照的工具，并在收到 MCP 调用后把源码和快照交给容器。容器使用断网、只读根文件系统、非特权用户及临时工作目录，并限制时间、内存、进程数和输出量。生成工具的版本绑定源码和镜像 ID，成功的源码与原配方一并记录。候选还要通过缺陷计数和表面保真度检查，Executor 授权后才被采用。运行摘要中的 `source_tools` 会记录可用状态。容器不可用时，Planner 仍可使用已注册的几何算子。 [Docker 容器参数](https://docs.docker.com/reference/cli/docker/container/run/)
 

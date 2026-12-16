@@ -126,11 +126,18 @@ class Journal:
             data = json.loads(report or "{}")
             geometry = data.get("geometry") or {}
             tier = data.get("tier", geometry.get("tier", 0)) or 0
-            key = (-tier, geometry.get("self_intersections", 0) or 0,
-                   geometry.get("nonmanifold_edges", 0) or 0,
-                   geometry.get("nonmanifold_vertices", 0) or 0,
-                   geometry.get("open_edges", 0) or 0, geometry.get("reversed_edges", 0) or 0,
-                   (geometry.get("degenerate_faces", 0) or 0) + (geometry.get("duplicate_faces", 0) or 0))
+            self_intersections = geometry.get("self_intersections", 0) or 0
+            open_edges = geometry.get("open_edges", 0) or 0
+            reversed_edges = geometry.get("reversed_edges", 0) or 0
+            nonmanifold_edges = geometry.get("nonmanifold_edges", 0) or 0
+            nonmanifold_vertices = geometry.get("nonmanifold_vertices", 0) or 0
+            degenerate = geometry.get("degenerate_faces", 0) or 0
+            duplicate = geometry.get("duplicate_faces", 0) or 0
+            finishable = (not (open_edges or reversed_edges or nonmanifold_edges
+                               or nonmanifold_vertices or degenerate or duplicate)
+                          and bool(self_intersections))
+            key = (-tier, 0 if finishable else 1, self_intersections, nonmanifold_edges,
+                   nonmanifold_vertices, open_edges, reversed_edges, degenerate + duplicate)
             ranked.append((key, node_id, artifact, run_id))
         return [(node_id, artifact, run_id) for _, node_id, artifact, run_id in sorted(ranked)]
 

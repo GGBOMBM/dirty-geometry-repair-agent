@@ -104,6 +104,24 @@ class BudgetGrantTests(unittest.TestCase):
         stages = [stage for (stage,) in self.db.execute("SELECT stage FROM agent_events")]
         self.assertEqual(stages.count("budget_grant"), 2)
 
+    def test_an_accepted_intermediate_snapshot_also_earns_a_grant(self):
+        engine = self.engine(max_calls=1, extra_calls=2, extra_grants=1)
+        state = {"best": make_node(2, 12)}
+        engine.intermediate_progress = 1
+        self.assertTrue(engine.grant_budget("planner", state))
+        self.assertEqual(engine.planner_grants, 1)
+        self.assertFalse(engine.grant_budget("planner", state))
+
+    def test_clean_selfintersection_only_snapshot_ranks_before_messier_one(self):
+        engine = self.engine()
+        clean = Node(1, "clean", Diagnostics(vertices=4, faces=4, degenerate_faces=0, duplicate_faces=0,
+                                             open_edges=0, reversed_edges=0, nonmanifold_edges=0,
+                                             self_intersections=77, nonmanifold_vertices=0), [], 0)
+        messy = Node(2, "messy", Diagnostics(vertices=4, faces=4, degenerate_faces=0, duplicate_faces=0,
+                                             open_edges=4, reversed_edges=0, nonmanifold_edges=4,
+                                             self_intersections=5, nonmanifold_vertices=6), [], 0)
+        self.assertLess(engine.planner.priority(clean), engine.planner.priority(messy))
+
     def test_the_executor_has_its_own_grant_counter(self):
         engine = self.engine(max_calls=1, extra_calls=1, extra_grants=1)
         self.assertTrue(engine.grant_budget("executor", {"best": make_node(2, 6)}))
