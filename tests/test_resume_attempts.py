@@ -85,6 +85,22 @@ class ResumeAttemptTests(unittest.TestCase):
             engine.seed_attempts(None)
             self.assertEqual(engine.seen_versions, {})
 
+    def test_resuming_clears_the_old_region_attempts_for_the_start_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            snapshots = Snapshots(base / "objects")
+            journal = Journal(db)
+            artifact = snapshots.save(crossing_mesh(1))
+            run_id = "prior-run"
+            root_id = journal.node(run_id, None, artifact, None, "input", {"geometry": {}})
+            journal.agent_event(run_id, root_id, "executor_feedback",
+                                {"status": "candidate", "region_attempts": 2})
+            engine = RepairRun(journal, snapshots, 2, 4, 5, "tetgen", native_dir=base / "no-native")
+            engine.seed_attempts((run_id, root_id))
+            self.assertEqual(engine.region_attempts[artifact], 2)
+            engine.seed_attempts((run_id, root_id), artifact)
+            self.assertNotIn(artifact, engine.region_attempts)
+
 
 if __name__ == "__main__":
     unittest.main()

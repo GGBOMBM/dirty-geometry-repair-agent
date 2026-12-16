@@ -135,7 +135,7 @@ Planner 可用内置几何算子和当前安装的原生算子编写最多五步
 MCP 服务器（`mcp_servers/worker.py`）注册的工具不会把 schema 直接交给 LLM：它们只由 Python 侧的 MCP 客户端通过 `session.call_tool` 调用。每次请求里，控制器按当前快照把可用工具写进上下文：
 
 - Planner 的 `candidate_tools`：按当前缺陷和局部证据、工具自身前置条件、本机已安装且声明的原生算子、本次已注册扩展筛出，并去掉本快照上已尝试或被拒绝的动作。例如有开边才给 `fill_small_holes`、`cgal_fill_holes`、`occ_sew_faces`；有自交才给 `cgal_remove_self_intersections` 与 `cgal_rebuild_intersection_patch`（后者要求同壳相交证据）；有非流形边才给 `cgal_duplicate_nonmanifold`；有 T 型接缝才给 `align_t_junction_seams`。
-- Executor 的 `proposed_tools`：只包含计划里列出的动作。
+- Executor 的 `proposed_tools`：只包含计划里列出的动作；带 `intermediate: true` 的 scoped 工具也会在 `intermediate_actions` 中单独列出，并提示 Executor 按局部范围与实测证据授权，而不是仅因某项计数暂时变差就拒绝。
 - 来源包括内置工具的 `TOOL_DESCRIPTIONS`、`NATIVE_SPECS` 中声明并在本机发现的算子（部分算子还要求 worker 在 `--capabilities` 中声明）、本次试跑通过注册的扩展，以及工具库中已发布的 `validated_tool_versions`（最多 3 条；源码工具只给元数据，用 `candidate_id` 复用）。
 - `extension_operators` 列出可写进配方的已安装算子；模型仍可自由提议新扩展。
 

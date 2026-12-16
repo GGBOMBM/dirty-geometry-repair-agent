@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from agents.executor import EXECUTOR_PROMPT
 from agents.extensions import Recipe, StagedExtension, check_improvement
 from agents.planner import InspectRegions, PlannerConfig
 from agents.workflow import RepairRun
@@ -147,6 +148,45 @@ class IntermediateScopeTests(unittest.TestCase):
             ranks = {candidate.id: rank for rank, _, candidate in result["frontier"]}
             self.assertEqual(ranks[node.id], (-4,))
             self.assertEqual(result["best"].id, parent.id)
+
+    def test_executor_context_marks_intermediate_actions(self):
+        class StubPlanner:
+            config = PlannerConfig("http://localhost:1/v1", "m", "k", max_calls=4)
+
+        class StubExecutor:
+            def __init__(self):
+                self.config = PlannerConfig("http://localhost:1/v1", "m", "k", max_calls=4)
+                self.context = None
+
+            def dispatch(self, actions, context):
+                self.context = context
+                return actions[0], "ok"
+
+            def assess(self, feedback):
+                return ""
+
+            def clean_text(self, text):
+                return text
+
+        self.assertIn("intermediate", EXECUTOR_PROMPT)
+        with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
+            base = Path(directory)
+            executor = StubExecutor()
+            run = self.engine(base, db, model_planner=StubPlanner(), model_executor=executor)
+            parent = run.record(None, self.snapshots.save(Mesh(self.points, self.faces)), None, "input", [])
+            worse_artifact = self.snapshots.save(Mesh(self.points, np.vstack((self.faces, self.faces[0]))))
+            proposal = {"steps": [{"op": "weld_boundary_vertices", "tolerance": 1e-6}]}
+            recipe = Recipe.parse(proposal, {})
+            after, _, _ = run.validate(worse_artifact)
+            run.extensions[(parent.artifact, recipe.name)] = StagedExtension(
+                recipe, worse_artifact, 1, after, "scope", True)
+            analysis = run.analyze_node(parent, run.localize_node(parent))
+            state = {"parent": parent, "pending_actions": [recipe.name], "analysis": analysis,
+                     "plan_diagnosis": "cut", "plan_reason": "intermediate step", "best": parent}
+            result = asyncio.run(run.dispatch_plan(state))
+            self.assertEqual(result["dispatched_action"], recipe.name)
+            self.assertEqual(executor.context["intermediate_actions"], [recipe.name])
+            self.assertIs(executor.context["extension_tools"][recipe.name]["intermediate"], True)
 
 
 if __name__ == "__main__":

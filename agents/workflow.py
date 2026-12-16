@@ -714,7 +714,7 @@ class RepairRun:
                 if name not in rejected and (parent.artifact, name) not in self.attempts
                 and not self.seen_tool(parent.artifact, name, self.versions.get(name))]
 
-    def seed_attempts(self, origin: tuple[str, int] | None) -> None:
+    def seed_attempts(self, origin: tuple[str, int] | None, resume_artifact: str | None = None) -> None:
         if origin is None:
             return
         lineage = json.dumps(self.journal.lineage(origin[0]))
@@ -743,6 +743,10 @@ class RepairRun:
                 feedback.get("after") or feedback.get("failure_code")
             ):
                 self.seen_versions.setdefault((artifact, feedback["action"]), set()).add(feedback["version"])
+        if resume_artifact is not None:
+            # The caller (--from-node / --resume) picked this snapshot as the start;
+            # do not let the old run's region-attempt counter defer it again.
+            self.region_attempts.pop(resume_artifact, None)
 
     def seen_tool(self, artifact: str, action: str, version: str | None) -> bool:
         versions = self.seen_versions.get((artifact, action), ())
@@ -1135,12 +1139,14 @@ class RepairRun:
             })
             return {"halt": True, "dispatched_action": None}
         extensions = self.extension_descriptions(parent.artifact, actions)
+        intermediates = [name for name in actions if extensions.get(name, {}).get("intermediate")]
         context = {
             "snapshot_node": parent.id, "target_tier": self.target,
             "geometry": parent.diagnostics.report(), "local_analysis": state["analysis"],
             "plan": {"diagnosis": state["plan_diagnosis"], "reason": state["plan_reason"], "actions": actions},
             "latest_feedback": self.feedback[-1] if self.feedback else None,
             **({"extension_tools": extensions} if extensions else {}),
+            **({"intermediate_actions": intermediates} if intermediates else {}),
         }
         self.record_context(parent, "executor", context)
         for attempt in range(2):
@@ -1355,7 +1361,7 @@ class RepairRun:
     async def search(self, artifact: str, source: str, origin=None, *,
                      tool_trial: dict | None = None, restore_branches: bool = False) -> tuple[Node | None, Node]:
         self.tool_trial = tool_trial
-        self.seed_attempts(origin)
+        self.seed_attempts(origin, artifact)
         self.root_artifact = self.journal.original_artifact(origin[0]) if origin is not None else artifact
         if not (self.snapshots.root / f"{self.root_artifact}.npz").is_file():
             raise ValueError("Original input snapshot is missing; cannot verify cumulative fidelity")
