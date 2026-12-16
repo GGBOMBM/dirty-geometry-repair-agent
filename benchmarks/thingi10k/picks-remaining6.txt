@@ -1,0 +1,8 @@
+# The six meshes from picks-unsolved-9.txt left after 42291 and 94737 reached tier 2.
+# 138056 was rerun separately at a 50-call Planner budget and remained at tier 1.
+39150
+42327
+52310
+68250
+85797
+112852
