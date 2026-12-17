@@ -60,6 +60,8 @@ uv pip install -r requirements.txt
 
 只有通过目标档并成功导出的修复轨迹才有资格入库。若同一 SQLite 案例库中已有验收档位相同或更高、修复步骤和版本相同、根因和拓扑特征相同，且几何指纹余弦相似度至少为 0.995 的案例，本次只保留审计，并在 `case_admission` 中记录代表案例。相似案例不会新增向量。检索按目标档和工具版本筛选，修复结果由当前输入重新验收。退出码 `0` 表示通过并已导出，`2` 表示搜索未达到目标，`1` 表示读写或执行错误。
 
+默认案例库是 `logs/repair.sqlite3`。每次用 `--store` 单独起批时，成功案例留在各自 store 的数据库里；`python -m storage.case_library import <源 store 目录或 repair.sqlite3 ...> [--target logs/repair.sqlite3]` 会把符合当前验收器的成功案例（连同检索需要的根节点、分析和画像，以及已有向量）合并进目标库，旧验收器案例不会导入；再次导入同一案例只记为已有。`python -m storage.case_library list` 可查看库中的案例、步骤数与绑定快照的步骤数。合并后，默认库运行或 `--resume`/`--from-node` 指向该库时，`case_hints` 会带上历史动作序列、`portable_actions`、`snapshot_scoped_steps` 与可重提议的 `extension_recipes`；完全没有可移植动作或配方的案例不会作为提示给出。
+
 `[rag].enabled = true` 会启用 BGE-M3。Agent 通过 Sentence Transformers 将诊断和根因摘要编码成 1024 维向量，并保存到 SQLite 的 `case_embeddings` 表。检索按验收版本、档位、工具版本和几何缺陷筛选，再批量读取向量并用 `semantic_weight` 混合余弦分数。兼容案例缺少当前版向量时会补算。模型目录相对于配置文件解析，权重只从本地读取；把配置复制到别处而模型仍留在原仓库时，相对路径会失效。使用 `[rag].python_executable` 时，该解释器也需要安装 Sentence Transformers。缺少依赖或模型加载失败时会退回几何检索，原因写入运行日志的 `rag` 字段；报告的 `rag_weights_missing` 与 `warnings` 会在运行前就指出权重缺失，不必等到第一次编码。
 
 ```powershell
@@ -124,7 +126,7 @@ Planner 可用内置几何算子和当前安装的原生算子编写最多五步
 
 双模型模式下，Planner 发现能力缺口时可在计划中添加 `extension`，例如 `{"steps":[{"op":"weld_boundary_vertices","tolerance":0.000001}]}`。每次运行最多提议 `[repair_policy].extension_budget` 次（默认 3；被拒绝的提议也计入），配方内同一个算子最多出现两次（仍受 5 步上限约束），允许把同一操作连续重复以推进多轮修复。距离容差按网格包围盒最长边归一化。系统给配方分配带版本的 `ext_*` 工具名，在独立 MCP 进程中试跑。面片数量检查会记录各步骤的减面量，经验证的挂片移除可计入允许的减面量。布尔并集的减面还要求输出拓扑达到二档，且新外表面与输入表面符合距离限制。执行 Agent 授权后，搜索图使用已验证的输出继续修复和验收。`extension_registered` 和 `extension_rejected` 事件记录配方校验过程和失败原因。MCP 注册绑定本次试跑所用的快照。跨运行推荐由工具晋升流程控制。
 
-Planner 可用 `{"extension":{"reuse":"ext_…"}}` 在当前快照重试本轮已执行的无作用域扩展。重试仍需独立 MCP 试跑和 Executor 授权。多组件网格的分析会列出主要边连通组件的拓扑缺陷、采样交叉及共享顶点。`orient_components` 尝试逐组件修复绕向，保留绕向约束冲突的组件。对明显超限的快照，Planner 会看到局部重建的阻塞原因；直接复用请求同样先检查输入条件。可设 `[repair_policy].executor_assess = false` 保留模型派发授权，并用实测缺陷变化反馈 Planner。
+Planner 可用 `{"extension":{"reuse":"ext_…"}}` 在当前快照重试本轮已执行的无作用域扩展。重试仍需独立 MCP 试跑和 Executor 授权。多组件网格的分析会列出主要边连通组件的拓扑缺陷、采样交叉及共享顶点。`orient_components` 尝试逐组件修复绕向，保留绕向约束冲突的组件；`orient_min_conflict` 在存在绕向矛盾时仍会返回结果：用确定性奇偶约束求解加局部翻转搜索减少冲突共享边（不改拓扑、顶点和面数），剩余冲突就是待检查的接缝候选。对明显超限的快照，Planner 会看到局部重建的阻塞原因；直接复用请求同样先检查输入条件。可设 `[repair_policy].executor_assess = false` 保留模型派发授权，并用实测缺陷变化反馈 Planner。
 
 密集自交的首轮分析会按空间统计完整的相交对。Planner 可选择一个分区用 `{"inspect":{"zone_id":"Z12","rings":2}}` 查看有限邻域，再自行决定是否编写带 `local_scope` 的源码工具。观察提供分区内部和跨界的相交对、可纳入的邻面、保护边、可移动的内点及代表性几何证据。绕向矛盾会给出共享边上的翻转约束冲突环。每个源码补片仍由 MCP 沙箱试跑，外围几何和整个输出网格独立复验。用 `--require-source-tools` 可在源码沙箱不可用时于模型请求前终止运行。
 
@@ -169,7 +171,7 @@ python -m storage.tool_trials rollback <已发布候选ID>
 
 `evaluate` 对每个输入使用同样的工具预算，分别跑候选优先与对照路线。对照优先使用同系列的已发布版本，无版本时使用规则搜索。两组都走真实 MCP、二档验收、表面保真度检查和导出复检，模型调用量为零。自动晋升要求候选工具参与并修复至少一个对照组未达标的网格，同时对照组已达标的网格全部继续达标。复验当前版本时，对照为上一发布版本或规则搜索，测出退化就自动回退。手动回滚同样保留审计记录。出现 MCP 执行异常时，本轮评估中止。历史会保存逐网格的结果、实际工具调用数、耗时、模型用量和验收指标。源码评估读取同样的 `[source_tools].image` 配置。
 
-后续 Planner 仅收到对当前快照匹配且依赖版本兼容的已发布配方，跨运行案例提示也遵循这道门槛。Planner 重新提议配方时，仍会在新快照上通过 MCP 试跑，再交由 Executor 审阅。
+后续 Planner 仅收到对当前快照匹配且依赖版本兼容的已发布配方；跨运行案例提示中只有 `portable_actions`（当前候选动作）与可重提议的 `extension_recipes` 进入可调用范围，历史序列与 `snapshot_scoped_steps` 仅作策略参考。Planner 重新提议配方时，仍会在新快照上通过 MCP 试跑，再交由 Executor 审阅。
 
 `evaluate-pending` 处理 SQLite 中尚无评估记录的候选。从指定的独立留出目录按缺陷特征自动选样，包括交叠形态、共享顶点、非流形边入射面数和边界形态。重复几何及同系列的开发或评估样本会被排除。满足三个独立样本时运行同一套 MCP 配对评估，样本不足或运行异常的候选保留在队列中。队列可在修复任务之外单独运行。
 
@@ -207,11 +209,15 @@ python -m storage.tool_trials rollback <已发布候选ID>
 | `cgal_stitch_borders` | 单独调用 CGAL 缝合几何位置完全重合、方向相反的边界。输入须能构成绕向一致的多边形网格，输出保留三角面数量。 |
 | `cgal_fill_holes` | 对方向一致且没有重合接缝的独立闭环补面。`PMP::triangulate_hole` 本身不限环长，代码只保留 4096 条边的兜底上限——此前 64 条边的限制是本项目自己加的，会把真实模型的洞全部跳过。工具描述写明前置条件（独立环、同向、≤4096 边、无重合接缝，分叉/共享顶点环会被拒），并要求先比较 `native_composition.boundary_loops` 与 `cgal_fillable_loops`。 |
 | `cgal_duplicate_nonmanifold` | 复制被两个以上面共享的边与顶点，让每片面各自的拓扑独立，从而把非流形曲面拆成多张流形片。保留原始顶点坐标，拆分处会出现边界边。 |
-| `cgal_remove_self_intersections` | 沿自交曲线切开曲面并重建受影响的面片，包括非共面自交。优先用于闭合、边流形且朝向一致的网格。CGAL 将其标为 experimental，可能改变曲面几何并留下自交。 |
+| `cgal_remove_self_intersections` | 沿自交曲线切开曲面并重建受影响的面片，包括非共面自交。优先用于闭合、边流形且朝向一致的网格。CGAL 将其标为 experimental，可能改变曲面几何并留下自交。客户端按实测自交数下降自动重复这一步（最多 3 轮），不再下降或变差即停。 |
 | `cgal_rebuild_intersection_patch` | 由独立 C++ worker 按检测到的相交面对局部选区，用 CGAL 重建选区内的交叠。要求输入能构成绕向一致的边流形网格。逐项校验原开边、补片边界、锐边和选区之外的面。与已测相交面相邻的近 180° 折返可作为缺陷处理。工具描述写明前置条件（无反向/非流形/重复/退化面；整网模式拒绝超过 4096 对相交；种子面须在采样相交面中；重建未减少相交对或改动受保护边会被拒）；上下文用 `local_rebuild_seeds` 给出可选种子面，条件不满足时改用 `local_rebuild_blockers` 直接列出阻塞项。 |
 | `geogram_repair` | 近重合点焊接、移除重复面和修复局部拓扑。合并容差为包围盒最大跨度的 `1e-7`。 |
 | `occ_sew_faces` | 将三角面构造成平面 BRep 面并缝合近重合边。缝合容差为包围盒最大跨度的 `2e-6`。 |
 | `occ_shape_fix` | 修复缝合后的 BRep、合并共面区域并重新三角化，允许边界缝合改变原有三角形分割。验证 BRep 和两向表面偏差，可在扩展配方中使用。 |
+
+### 合成缺陷语料与内核回归
+
+`geometry/synthetic.py` 提供确定性的合成缺陷族：开洞、翻面、重复面、非流形边/顶点、脱离补片、交叉片、多壳、重叠壳、环面与莫比乌斯带等。`tests/test_synthetic_defects.py` 校验各族的预期缺陷签名、对刚体变换与顶点/面重索引的不变性，以及清理、绕向修复、补洞、`orient_min_conflict` 与重复去自交等算子的性质；`python -m benchmarks.kernel_suite --out <json>` 不调用模型，对全部族运行全部内置算子并记录前后缺陷计数。新算子应先通过这套语料或等价的属性测试，再接入 Planner。
 
 ### 逐步接入新的 C++ 算子
 

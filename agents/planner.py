@@ -24,6 +24,7 @@ TOOL_DESCRIPTIONS = {
     "cleanup": "Weld exactly coincident vertices and remove duplicate and degenerate faces.",
     "orient": "Propagate consistent face winding across edges with two incident faces.",
     "orient_components": "Correct winding separately per edge-connected component and keep contradictory components intact.",
+    "orient_min_conflict": "Flip faces to minimize conflicting shared-edge winding constraints; never fails on contradictory constraints.",
     "remove_flaps": "Remove faces with two open edges attached to a nonmanifold edge.",
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
@@ -106,6 +107,9 @@ components, their individual defects and shared vertices. Sampled cross-componen
 intersections can remain even when each component is repaired independently.
 Zero open edges rules out boundary filling as a response to residual intersections.
 Orient can clear winding conflicts while leaving self-intersections unchanged.
+When orient reports contradictory constraints, orient_min_conflict still reduces the
+conflicting shared edges (deterministically, without changing topology) and leaves
+the remaining conflicts as seam candidates to inspect via winding_cycles.
 Use an existing successful tool only when its preconditions and the current geometry agree;
 Manifold conversion sometimes passes on individual shells but can fail or leave crossings.
 If extension_evidence reports planar_base_caps, propose an extension with
@@ -180,7 +184,7 @@ host access or shell actions. Keep the repair specific to observed defects and
 use probe errors to revise it. Without source_tool_environment, use the supplied
 recipe and program operators. If a validated_tool_versions entry or case hint's
 extension_recipes match the measured defect, propose the payload in "extension"
-to run preflight on the current snapshot. Source tools omit their code from this
+to run preflight on the current snapshot. case_hints.actions is the historical sequence; portable_actions lists steps still available in current candidate_tools; snapshot_scoped_steps were bound to the original snapshot's face indices and are strategy evidence only, never callable names. Even a recipe from a hint must pass preflight on the current snapshot before the Executor can adopt it. Source tools omit their code from this
 context; an extension of {"candidate_id":"..."} reuses that validated tool when
 passed back as the extension. Use action names from current candidate
 tools. Return one JSON object, for example:

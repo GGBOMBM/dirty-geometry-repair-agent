@@ -13,7 +13,7 @@ import numpy as np
 
 from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
 from geometry.localize import MAX_CGAL_HOLE_EDGES, boundary_regions, is_cgal_hole
-from geometry.mesh import Mesh, edges
+from geometry.mesh import Mesh, edges, inspect
 
 DEFAULT_NATIVE_DIR = Path(__file__).resolve().parents[1] / ".mesh-repair" / "native" / "bin"
 MAGIC = b"mesh-repair-v1"
@@ -42,6 +42,8 @@ class NativeAction:
     requires_advertisement: bool = False
 
 
+REMOVE_SELF_PASSES = 3
+
 NATIVE_SPECS = {
     "cgal_repair_soup": NativeAction("cgal", "Polygon-soup cleanup, orientation and exact border stitching."),
     "cgal_orient_soup": NativeAction(
@@ -68,7 +70,9 @@ NATIVE_SPECS = {
     ),
     "cgal_remove_self_intersections": NativeAction(
         "cgal", "Cut and rebuild self-intersecting patches, including non-coplanar crossings. "
-        "Prefer a closed, edge-manifold, consistently oriented input. May change surface geometry.",
+        "Repeated on its own output while the measured intersection count keeps falling "
+        f"(at most {REMOVE_SELF_PASSES} sweeps). Prefer a closed, edge-manifold, consistently "
+        "oriented input. May change surface geometry.",
     ),
     PATCH_REBUILD: NativeAction(
         "cgal_patch", "Rebuild a bounded neighborhood of intersecting faces in an oriented edge-manifold mesh. "
@@ -117,6 +121,23 @@ def _only_reindexed(before: Mesh, after: Mesh) -> bool:
             and np.array_equal(counts, other_counts))
 
 
+def _repeat_remove_self_intersections(run, mesh: Mesh, *, max_passes: int = REMOVE_SELF_PASSES) -> Mesh:
+    """Apply a self-intersection removal step repeatedly while the count falls.
+
+    Dense meshes often improve in several sweeps (one pass removed roughly 20,000
+    pairs in an early dense case); stopping at the first pass wastes model turns.
+    """
+    result = mesh
+    for pass_index in range(max_passes):
+        candidate = run(result)
+        if _only_reindexed(result, candidate):
+            break
+        if pass_index and inspect(candidate).self_intersections >= inspect(result).self_intersections:
+            break
+        result = candidate
+    return mesh if _only_reindexed(mesh, result) else result
+
+
 @dataclass(frozen=True)
 class NativeTool:
     action: str
@@ -136,7 +157,12 @@ class NativeTool:
                 raise ValueError(
                     "CGAL hole filling requires separate, consistently wound boundary loops "
                     f"of at most {MAX_CGAL_HOLE_EDGES} edges without coincident seams")
+        if self.action == "cgal_remove_self_intersections":
+            return _repeat_remove_self_intersections(lambda current: self._invoke(current, None), mesh)
+        result = self._invoke(mesh, patch_options)
+        return mesh if _only_reindexed(mesh, result) else result
 
+    def _invoke(self, mesh: Mesh, patch_options: PatchOptions | None) -> Mesh:
         magnitude = max(float(np.abs(mesh.points).max()), np.finfo(float).tiny)
         scaled = mesh.points / magnitude
         origin = scaled.min(axis=0)
@@ -186,7 +212,7 @@ class NativeTool:
             deviation = surface_deviation(mesh, candidate)
             if deviation.get("status") != "measured" or deviation["symmetric_max"] > DEFAULT_TOLERANCE:
                 raise ValueError("OCCT ShapeFix tessellation exceeded the two-way surface deviation limit")
-        return mesh if _only_reindexed(mesh, candidate) else candidate
+        return candidate
 
 
 def _advertised_actions(command: tuple[str, ...]) -> frozenset[str]:

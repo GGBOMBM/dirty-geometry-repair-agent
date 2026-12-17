@@ -239,7 +239,15 @@ class Journal:
         return {'status': 'new_case_saved'}
 
     def retrieve(self, root, tier, versions, *, semantic: BgeM3 | None = None, analysis=None,
-                 compatible_extension=None) -> list:
+                 compatible_extension=None, portable: bool = True) -> list:
+        """Rank accepted cases for this defect profile.
+
+        ``portable=True`` returns only cases whose steps can be replayed as-is:
+        versions must match (or be a compatible released extension) and no step may
+        be bound to its original snapshot.  ``portable=False`` returns matching cases
+        for advisory hints: the caller marks non-portable steps explicitly, and the
+        Planner still has to propose and validate anything it reuses.
+        """
         vector = fingerprint(root)
         candidates = []
         defect_filter = ' AND '.join(f'{column} = ?' for column in DEFECT_COLUMNS)
@@ -248,13 +256,13 @@ class Journal:
             (tier, VALIDATOR, *(int(value > 0) for value in vector[:len(DEFECT_COLUMNS)])),
         ):
             actions = json.loads(trace)
-            if not actions or any(
+            if not actions or (portable and any(
                 action.get("snapshot_scoped") or (
                     versions.get(action["name"]) != action["version"]
                     and not (compatible_extension and compatible_extension(action))
                 )
                 for action in actions
-            ):
+            )):
                 continue
             previous = np.array(json.loads(stored))
             similarity = float(previous @ vector)

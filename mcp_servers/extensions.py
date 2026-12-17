@@ -56,6 +56,7 @@ OPERATORS = {
     "align_t_junction_seams": "Split boundary edges at existing vertices to match opposing edges.",
     "cleanup": "Merge exactly coincident vertices and remove duplicate and degenerate triangles.",
     "orient": "Correct winding across edges shared by two triangles. Rejects contradictory orientation constraints.",
+    "orient_min_conflict": "Flip faces to minimize conflicting shared-edge winding constraints. Never rejects contradictory constraints.",
     "orient_components": "Correct winding per edge-connected component, preserving contradictory components and vertex coordinates.",
     "fill_small_holes": "Fill isolated, consistently directed triangular or quadrilateral boundary loops.",
     "remove_flaps": "Remove a face with two open edges attached to an edge shared by more than two faces.",

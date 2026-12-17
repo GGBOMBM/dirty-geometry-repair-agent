@@ -150,7 +150,7 @@ class PlanningAgent:
         if d.degenerate_faces or d.duplicate_faces or d.open_edges or d.self_intersections:
             actions.append("cleanup")
         if d.reversed_edges:
-            actions.append("orient")
+            actions.extend(("orient", "orient_min_conflict"))
         if d.nonmanifold_edges and d.open_edges:
             actions.append("remove_flaps")
         if d.open_edges:
@@ -704,18 +704,17 @@ class RepairRun:
                                             if not name.startswith("ext_")},
             semantic=self.semantic, analysis=analysis,
             compatible_extension=reusable if self.dual_agents else None,
+            portable=not self.dual_agents,
         )
         if self.dual_agents:
             allowed = set(self.eligible_actions(root, analysis))
             hints = []
             for score, case_id, trace in cases:
-                if trace[0]["name"] not in allowed and not reusable(trace[0]):
-                    continue
-                hint = {"run_id": case_id, "similarity": score,
-                        "actions": [step["name"] for step in trace]}
+                portable_actions = [step["name"] for step in trace if step["name"] in allowed]
+                scoped_steps = [step["name"] for step in trace if step.get("snapshot_scoped")]
                 recipes = {}
                 for step in trace:
-                    if "extension" not in step:
+                    if "extension" not in step or step.get("snapshot_scoped"):
                         continue
                     extension = step["extension"]
                     if compact_extension(extension) != extension:
@@ -725,6 +724,13 @@ class RepairRun:
                         recipes[step["name"]] = {"candidate_id": candidate_id}
                     else:
                         recipes[step["name"]] = extension
+                if not portable_actions and not recipes:
+                    continue
+                hint = {"run_id": case_id, "similarity": score,
+                        "actions": [step["name"] for step in trace],
+                        "portable_actions": portable_actions}
+                if scoped_steps:
+                    hint["snapshot_scoped_steps"] = scoped_steps
                 if recipes:
                     hint["extension_recipes"] = recipes
                 hints.append(hint)

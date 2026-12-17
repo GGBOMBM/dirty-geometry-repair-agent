@@ -1,0 +1,192 @@
+"""Synthetic defect corpus: known signatures and kernel property tests."""
+
+import unittest
+
+import numpy as np
+
+from geometry.localize import localize
+from geometry.mesh import Mesh, inspect
+from geometry.synthetic import (
+    DEFECT_FAMILIES,
+    build_family,
+    cube,
+    duplicate_faces,
+    flip_faces,
+    mobius,
+    octahedron,
+    remove_faces,
+    sphere,
+    tetrahedron,
+    torus,
+    two_disjoint_shells,
+)
+from mcp_servers.native_backend import _repeat_remove_self_intersections
+from mcp_servers.tools import (
+    WindingConflict,
+    cleanup,
+    fill_small_holes,
+    orient,
+    orient_components,
+    orient_min_conflict,
+)
+
+DEFECT_FIELDS = ("open_edges", "reversed_edges", "nonmanifold_edges", "nonmanifold_vertices",
+                 "degenerate_faces", "duplicate_faces", "self_intersections")
+
+
+def defects(mesh):
+    report = inspect(mesh).report()
+    return tuple(report[name] for name in DEFECT_FIELDS)
+
+
+def components(mesh):
+    return localize(mesh, [], 0).get("face_components")
+
+
+class SyntheticCorpusTests(unittest.TestCase):
+    def test_clean_primitives_are_closed_manifold(self):
+        for name, mesh in (("cube", cube()), ("tetrahedron", tetrahedron()),
+                           ("octahedron", octahedron()), ("sphere-1", sphere(1)),
+                           ("sphere-2", sphere(2)), ("torus", torus())):
+            with self.subTest(name=name):
+                diagnostics = inspect(mesh)
+                self.assertEqual(diagnostics.tier, 2)
+                self.assertTrue(diagnostics.report()["watertight"])
+                self.assertEqual(defects(mesh), (0,) * len(DEFECT_FIELDS))
+                self.assertEqual(components(mesh), 1)
+
+    def test_every_family_carries_its_expected_defect(self):
+        self.assertEqual(components(two_disjoint_shells()), 2)
+        removed = build_family("hole_removed_face")
+        self.assertEqual(inspect(removed).open_edges, 3)
+        flipped = build_family("flipped_faces")
+        self.assertGreater(inspect(flipped).reversed_edges, 0)
+        self.assertEqual(inspect(flipped).open_edges, 0)
+        self.assertGreater(inspect(build_family("duplicate_faces")).duplicate_faces, 0)
+        self.assertGreater(inspect(build_family("nonmanifold_edge")).nonmanifold_edges, 0)
+        self.assertGreater(inspect(build_family("nonmanifold_vertex")).nonmanifold_vertices, 0)
+        self.assertGreater(inspect(build_family("detached_patch")).open_edges, 0)
+        self.assertGreater(inspect(build_family("crossing_sheets")).self_intersections, 0)
+        self.assertGreater(inspect(build_family("overlapping_shells")).self_intersections, 0)
+        mobius_mesh = build_family("mobius")
+        self.assertGreater(inspect(mobius_mesh).open_edges, 0)
+        self.assertGreaterEqual(inspect(mobius_mesh).reversed_edges, 1)
+
+    def test_diagnostics_are_invariant_to_rigid_motion_and_reindex(self):
+        mesh = build_family("flipped_faces")
+        baseline = defects(mesh)
+        angle = np.deg2rad(37.0)
+        rotation = np.array([[np.cos(angle), -np.sin(angle), 0.0],
+                             [np.sin(angle), np.cos(angle), 0.0],
+                             [0.0, 0.0, 1.0]])
+        moved = Mesh(mesh.points @ rotation.T * 2.5 + np.array([4.0, -3.0, 1.0]), mesh.faces)
+        self.assertEqual(defects(moved), baseline)
+
+        # Reindex vertices/faces and rotate each winding cyclically (same orientation).
+        rng = np.random.default_rng(7)
+        vertex_order = rng.permutation(len(mesh.points))
+        inverse = np.argsort(vertex_order)
+        face_order = rng.permutation(len(mesh.faces))
+        faces = inverse[mesh.faces[face_order]]
+        shifts = rng.integers(0, 3, size=len(faces))
+        rows = np.arange(len(faces))[:, None]
+        faces = faces[rows, (np.arange(3)[None, :] + shifts[:, None]) % 3]
+        reindexed = Mesh(mesh.points[vertex_order], faces)
+        self.assertEqual(defects(reindexed), baseline)
+
+
+class SyntheticOperatorTests(unittest.TestCase):
+    def test_cleanup_removes_duplicates_and_restores_face_count(self):
+        clean = sphere(1)
+        repaired = cleanup(duplicate_faces(clean, [0, 1]))
+        self.assertEqual(inspect(repaired).duplicate_faces, 0)
+        self.assertEqual(len(repaired.faces), len(clean.faces))
+
+    def test_orient_restores_consistently_flipped_faces(self):
+        mesh = flip_faces(sphere(1), [0, 5, 9])
+        repaired = orient(mesh)
+        self.assertEqual(inspect(repaired).reversed_edges, 0)
+        self.assertEqual(inspect(repaired).tier, 2)
+
+    def test_orient_components_keeps_other_components(self):
+        mesh = two_disjoint_shells()
+        damaged = flip_faces(mesh, [0, 1, 3])
+        self.assertGreater(inspect(damaged).reversed_edges, 0)
+        repaired = orient_components(damaged)
+        self.assertEqual(inspect(repaired).reversed_edges, 0)
+        self.assertEqual(inspect(repaired).tier, 2)
+        np.testing.assert_array_equal(repaired.points, damaged.points)
+
+    def test_fill_small_holes_closes_a_single_removed_triangle(self):
+        mesh = remove_faces(sphere(1), [0])
+        self.assertEqual(inspect(mesh).open_edges, 3)
+        repaired = fill_small_holes(mesh)
+        self.assertEqual(inspect(repaired).open_edges, 0)
+        self.assertEqual(inspect(repaired).tier, 2)
+
+    def test_orient_min_conflict_never_raises_on_nonorientable_input(self):
+        mesh = mobius()
+        with self.assertRaises(WindingConflict):
+            orient(mesh)
+        repaired = orient_min_conflict(mesh)
+        smaller = flip_faces(mobius(), [0, 2, 4])
+        self.assertGreater(inspect(smaller).reversed_edges, inspect(mesh).reversed_edges)
+        repaired = orient_min_conflict(smaller)
+        self.assertLess(inspect(repaired).reversed_edges, inspect(smaller).reversed_edges)
+        self.assertGreaterEqual(inspect(repaired).reversed_edges, 1)
+        self.assertEqual(inspect(repaired).open_edges, inspect(smaller).open_edges)
+        np.testing.assert_array_equal(repaired.points, smaller.points)
+        self.assertEqual(len(repaired.faces), len(smaller.faces))
+        again = orient_min_conflict(repaired)
+        np.testing.assert_array_equal(again.faces, repaired.faces)
+
+    def test_orient_min_conflict_clears_orientable_winding(self):
+        mesh = flip_faces(sphere(1), [0, 5, 9])
+        repaired = orient_min_conflict(mesh)
+        self.assertEqual(inspect(repaired).reversed_edges, 0)
+        self.assertEqual(inspect(repaired).tier, 2)
+
+    def test_repeated_removal_stops_when_intersections_stop_falling(self):
+        start = build_family("overlapping_shells")
+        sequence = [build_family("crossing_sheets"), sphere(1), sphere(1)]
+        calls = []
+
+        def run(mesh):
+            calls.append(mesh)
+            return sequence[len(calls) - 1]
+
+        result = _repeat_remove_self_intersections(run, start)
+        self.assertEqual(inspect(result).self_intersections, 0)
+        self.assertEqual(len(calls), 3)
+
+        calls.clear()
+        start = build_family("overlapping_shells")
+        sequence[:] = [build_family("crossing_sheets"), build_family("overlapping_shells")]
+
+        def worse(mesh):
+            calls.append(mesh)
+            return sequence[len(calls) - 1]
+
+        result = _repeat_remove_self_intersections(worse, start)
+        self.assertEqual(inspect(result).self_intersections, 4)
+        self.assertEqual(len(calls), 2)
+
+    def test_orient_min_conflict_never_worsens_any_corpus_family(self):
+        for name in DEFECT_FAMILIES:
+            with self.subTest(family=name):
+                mesh = build_family(name)
+                before = inspect(mesh)
+                if not before.reversed_edges:
+                    self.assertEqual(defects(orient_min_conflict(mesh)), defects(mesh))
+                    continue
+                repaired = orient_min_conflict(mesh)
+                after = inspect(repaired)
+                self.assertLessEqual(after.reversed_edges, before.reversed_edges)
+                self.assertEqual(after.open_edges, before.open_edges)
+                self.assertEqual(after.self_intersections, before.self_intersections)
+                self.assertEqual(len(repaired.faces), len(mesh.faces))
+                np.testing.assert_array_equal(repaired.points, mesh.points)
+
+
+if __name__ == "__main__":
+    unittest.main()

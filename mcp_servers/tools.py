@@ -55,6 +55,59 @@ def orient_components(mesh: Mesh) -> Mesh:
     return Mesh(mesh.points, faces)
 
 
+def orient_min_conflict(mesh: Mesh) -> Mesh:
+    """Flip faces to minimize conflicting shared-edge winding constraints.
+
+    The mesh may be non-orientable or contain contradictory constraints: unlike
+    ``orient`` this never raises.  It solves the parity constraint on a spanning
+    forest and then greedily flips single faces while that decreases the number of
+    conflicting shared edges, so the result is a deterministic local optimum and can
+    never have more conflicts than the input.
+    """
+    count = len(mesh.faces)
+    if not count:
+        return mesh
+    adjacency: list[list[tuple[int, int]]] = [[] for _ in range(count)]
+    for items in edges(mesh.faces).values():
+        if len(items) != 2:
+            continue
+        (first, first_direction), (second, second_direction) = items
+        if first == second:
+            continue
+        parity = int(first_direction == second_direction)
+        adjacency[first].append((second, parity))
+        adjacency[second].append((first, parity))
+    flips = [-1] * count
+    for start in range(count):
+        if flips[start] != -1:
+            continue
+        flips[start] = 0
+        stack = [start]
+        while stack:
+            current = stack.pop()
+            for other, parity in adjacency[current]:
+                if flips[other] == -1:
+                    flips[other] = flips[current] ^ parity
+                    stack.append(other)
+    for _ in range(100):
+        changed = False
+        for face in range(count):
+            gain = 0
+            for other, parity in adjacency[face]:
+                before = (flips[face] ^ flips[other]) != parity
+                after = ((flips[face] ^ 1) ^ flips[other]) != parity
+                gain += int(before) - int(after)
+            if gain > 0:
+                flips[face] ^= 1
+                changed = True
+        if not changed:
+            break
+    faces = mesh.faces.copy()
+    flipped = np.asarray(flips, dtype=bool)
+    faces[flipped] = faces[flipped][:, ::-1]
+    return Mesh(mesh.points.copy(), faces)
+
+
 def align_t_junction_seams(mesh: Mesh) -> Mesh:
     if not len(mesh.faces):
         return mesh
@@ -167,6 +220,7 @@ TOOLS = {
     "cleanup": (cleanup, "trimesh"),
     "orient": (orient, "trimesh"),
     "orient_components": (orient_components, "trimesh"),
+    "orient_min_conflict": (orient_min_conflict, "numpy"),
     "remove_flaps": (remove_flaps, "numpy"),
     "fill_small_holes": (fill_small_holes, "trimesh"),
     "align_t_junction_seams": (align_t_junction_seams, "numpy"),

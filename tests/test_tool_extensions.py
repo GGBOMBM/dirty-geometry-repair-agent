@@ -398,7 +398,10 @@ class ToolExtensionTests(unittest.TestCase):
 
                 def replay_plan(_prompt, context):
                     self.assertNotIn(recipe.name, context["candidate_tools"])
-                    self.assertEqual(context["case_hints"], [])
+                    hint, = context["case_hints"]
+                    self.assertEqual(hint["actions"], [recipe.name])
+                    self.assertIn(recipe.name, hint["extension_recipes"])
+                    self.assertEqual(hint["portable_actions"], [])
                     self.assertEqual(context["validated_tool_versions"], [])
                     return {"actions": [], "diagnosis": "Similar seam", "reason": "Propose a seam repair independently",
                             "extension": good}
