@@ -1,0 +1,169 @@
+﻿.\.venv\Scripts\python.exe : ......[12/17/26 18:03:20] INFO     Processing request of type           server.py:733
+所在位置 行:3 字符: 1
++ .\.venv\Scripts\python.exe -m unittest discover -s tests 2>&1 | Out-F ...
++ ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (......[12/17/26...  server.py:733:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+...[12/17/26 18:03:22] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+..[12/17/26 18:03:24] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+                    INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+.[12/17/26 18:03:26] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+[12/17/26 18:03:28] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+...................................langchain-openai injected a custom httpx transport to apply `http_socket_options`, w
+hich disables httpx's proxy auto-detection (HTTP_PROXY, HTTPS_PROXY, http_proxy, https_proxy set in environment). Set `
+LANGCHAIN_OPENAI_TCP_KEEPALIVE=0` or pass `http_socket_options=()` to restore default proxy behavior, or supply `openai
+_proxy` / your own `http_client` / `http_async_client` to take full control.
+....................................................................Warning: PLY doesn't support 64-bit integers. Casti
+ng down to 32-bit.
+.Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+.Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+.[12/17/26 18:04:04] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+                    INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+.[12/17/26 18:04:06] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:04:07] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:04:09] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:04:11] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:04:13] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+..[12/17/26 18:04:15] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+....[12/17/26 18:04:17] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+                    INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+[12/17/26 18:04:19] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+...[12/17/26 18:04:21] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+[12/17/26 18:04:23] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+..[12/17/26 18:04:25] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:04:27] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.............Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+.[12/17/26 18:04:36] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+......................................[12/17/26 18:04:55] INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+                    INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+........................Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+.Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+....[12/17/26 18:05:06] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+..[12/17/26 18:05:08] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:05:10] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:05:12] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:05:15] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:05:17] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:05:19] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+.[12/17/26 18:05:21] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+[12/17/26 18:05:23] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+...[12/17/26 18:05:25] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+[12/17/26 18:05:27] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+[12/17/26 18:05:29] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+Warning: PLY doesn't support 64-bit integers. Casting down to 32-bit.
+[12/17/26 18:05:42] INFO     Processing request of type           server.py:733
+                             CallToolRequest                                   
+                    INFO     Processing request of type           server.py:733
+                             ListToolsRequest                                  
+......
+----------------------------------------------------------------------
+Ran 234 tests in 144.120s
+
+OK

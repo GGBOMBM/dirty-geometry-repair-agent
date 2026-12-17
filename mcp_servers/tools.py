@@ -188,27 +188,47 @@ def manifold_merge(mesh: Mesh) -> Mesh:
 
 
 def manifold_union_components(mesh: Mesh) -> Mesh:
+    """Union the closed shells of a multi-component mesh into one solid.
+
+    Real models showed that most "self-intersections" can be between separate closed
+    shells of one object, not local folds: hundreds of pairs at once. Unions remove
+    those whole overlaps in one step and drop hidden interior surface (accepted when
+    the remaining surface lies on the input).  Per component:
+
+    * open or inconsistently wound components cannot bound a solid and are skipped;
+    * flat (near zero volume) shells are skipped;
+    * inward-wound shells (negative signed volume) are flipped outward first;
+    * components Manifold rejects are skipped.
+
+    The remaining solids are added together.  Skipped components are not in the
+    result, so the caller still owns the fidelity check.
+    """
     import manifold3d as m
 
     incidence = edges(mesh.faces)
-    if any(len(items) != 2 or items[0][1] == items[1][1] for items in incidence.values()):
-        raise ValueError("Union requires closed, consistently oriented components")
+    normalized = mesh.normalized()
     solids = []
     for component in face_components(incidence, range(len(mesh.faces))):
-        faces = mesh.faces[component]
+        group = np.asarray(sorted(component), dtype=np.int64)
+        faces = mesh.faces[group]
+        local = edges(faces)
+        if any(len(items) != 2 or items[0][1] == items[1][1] for items in local.values()):
+            continue
+        triangles = normalized[faces]
+        signed = float(np.einsum("ij,ij->", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2])) / 6.0)
+        if abs(signed) <= 1e-12:
+            continue
+        if signed < 0:
+            faces = faces[:, ::-1]
         used, remap = np.unique(faces, return_inverse=True)
-        points = mesh.points[used]
         faces = remap.reshape(-1, 3)
-        a, b, c = Mesh(points, faces).normalized()[faces].transpose(1, 0, 2)
-        if np.einsum("ij,ij->", a, np.cross(b, c)) <= 0:
-            raise ValueError("Union requires outward-oriented component solids")
-        solid = m.Manifold(m.Mesh64(np.ascontiguousarray(points, dtype=np.float64),
+        solid = m.Manifold(m.Mesh64(np.ascontiguousarray(mesh.points[used], dtype=np.float64),
                                     np.ascontiguousarray(faces, dtype=np.uint64)))
         if solid.status() != m.Error.NoError or solid.is_empty():
-            raise ValueError(f"Manifold rejected component: {solid.status()}")
+            continue
         solids.append(solid)
     if len(solids) < 2:
-        raise ValueError("Union requires multiple components")
+        raise ValueError("Union requires at least two closed shells")
     result = m.Manifold.batch_boolean(solids, m.OpType.Add)
     if result.status() != m.Error.NoError or result.is_empty():
         raise ValueError(f"Manifold union failed: {result.status()}")

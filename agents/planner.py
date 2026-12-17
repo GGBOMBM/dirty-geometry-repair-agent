@@ -31,8 +31,9 @@ TOOL_DESCRIPTIONS = {
     "manifold_merge": "Try to convert the surface to a Manifold solid and return its surface.",
     **NATIVE_DESCRIPTIONS,
     "manifold_union_components": (
-        "Boolean union of multiple closed outward-oriented components. Only use for "
-        "overlapping component solids whose material should be combined."
+        "Union the closed shells of a multi-component mesh into one solid. Inward-wound shells are "
+        "flipped, flat and open shells are skipped. Use when most intersections are between "
+        "distinct closed shells; hidden interior surfaces are dropped in one step."
     ),
 }
 
@@ -105,6 +106,11 @@ Use measured before/after defect counts as authoritative over model commentary.
 For multiple edge-connected components, component_summary describes the largest
 components, their individual defects and shared vertices. Sampled cross-component
 intersections can remain even when each component is repaired independently.
+When most sampled intersections are between distinct closed shells (cross_component_pairs
+dominates), consider manifold_union_components before local patching: it flips inward
+shells, skips flat or open shells, and removes whole-shell overlaps in one step. The
+remaining defects (open edges, degenerate faces, residual pairs) are ordinary clean-up
+candidates after the union.
 Zero open edges rules out boundary filling as a response to residual intersections.
 Orient can clear winding conflicts while leaving self-intersections unchanged.
 When orient reports contradictory constraints, orient_min_conflict still reduces the

@@ -63,8 +63,9 @@ OPERATORS = {
     "manifold_merge": "Convert a candidate to a Manifold solid after resolving blockers with other steps. "
     "The step input must be a manifold the Manifold library accepts; nonmanifold junctions are rejected.",
     "manifold_union_components": (
-        "Boolean union of overlapping closed, outward-oriented components. Requires observed intersections "
-        "between distinct components and evidence that they should represent the same solid."
+        "Union the closed shells of a multi-component mesh into one solid. Inward-wound shells are "
+        "flipped, flat and open shells are skipped; requires observed intersections between distinct "
+        "shells and evidence that they should represent the same solid."
     ),
     "retriangulate_planar_base": (
         "Replace overlapping triangles of a horizontal lowest-plane cap with a simple, verified rim. "
@@ -131,8 +132,8 @@ def _check_union_evidence(mesh: Mesh) -> None:
     owner = np.empty(len(mesh.faces), dtype=np.intp)
     for label, component in enumerate(face_components(edges(mesh.faces), range(len(mesh.faces)))):
         owner[component] = label
-    if any(owner[a] == owner[b] for a, b in pairs):
-        raise ValueError("Component union cannot resolve a sampled same-shell intersection")
+    if not any(owner[a] != owner[b] for a, b in pairs):
+        raise ValueError("Component union needs cross-shell intersections, not only same-shell ones")
 
 
 class WeldStep(BaseModel):

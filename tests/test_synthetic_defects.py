@@ -25,6 +25,7 @@ from mcp_servers.tools import (
     WindingConflict,
     cleanup,
     fill_small_holes,
+    manifold_union_components,
     orient,
     orient_components,
     orient_min_conflict,
@@ -145,6 +146,26 @@ class SyntheticOperatorTests(unittest.TestCase):
         repaired = orient_min_conflict(mesh)
         self.assertEqual(inspect(repaired).reversed_edges, 0)
         self.assertEqual(inspect(repaired).tier, 2)
+
+    def test_union_flips_inward_shells_and_skips_flat_or_open_shells(self):
+        overlapping = build_family("overlapping_shells")
+        self.assertGreater(inspect(overlapping).self_intersections, 0)
+        self.assertEqual(components(overlapping), 2)
+        # second cube (12 faces) is wound inward: union must flip it instead of failing
+        inward = flip_faces(overlapping, list(range(12, 24)))
+        union = manifold_union_components(inward)
+        self.assertEqual(inspect(union).tier, 2)
+        self.assertEqual(components(union), 1)
+        # an open triangle and a zero-volume doubled flat shell are skipped
+        base = len(inward.points)
+        extra_points = np.array([[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]])
+        mixed = Mesh(np.vstack((inward.points, extra_points)),
+                     np.vstack((inward.faces, [[base, base + 1, base + 2]],
+                                [[base, base + 2, base + 1]])))
+        with_flat = manifold_union_components(mixed)
+        self.assertEqual(inspect(with_flat).tier, 2)
+        self.assertEqual(inspect(with_flat).self_intersections, inspect(union).self_intersections)
+        self.assertEqual(len(with_flat.faces), len(union.faces))
 
     def test_repeated_removal_stops_when_intersections_stop_falling(self):
         start = build_family("overlapping_shells")
