@@ -163,6 +163,8 @@ class PlanningAgent:
             actions.append("fill_small_holes")
         if d.open_edges or d.nonmanifold_edges or d.nonmanifold_vertices or not actions:
             actions.append("manifold_merge")
+        if d.open_edges:
+            actions.append("close_boundary_loops")
         return actions
 
     def priority(self, node: Node) -> tuple:
@@ -531,8 +533,6 @@ class RepairRun:
         # Native tools act before the general Manifold fallback.
         index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
         actions[index:index] = [name for name in native if name in self.native_tools]
-        if d.open_edges:
-            actions.append("close_boundary_loops")
         return actions
 
     def frontier_priority(self, node: Node) -> tuple:
