@@ -151,9 +151,10 @@ def degenerate_mask(points: np.ndarray, faces: np.ndarray) -> np.ndarray:
 
 
 EPS = 1e-10
+INTERSECTION_SAMPLE_LIMIT = 128
 
 
-def intersections(points, faces, *, sample=None) -> int:
+def intersections(points, faces, *, sample=None, evidence=None) -> int:
     if len(faces) < 2:
         return 0
     _, pairs, coplanar = find_self_intersections(np.ascontiguousarray(points, dtype=np.float64),
@@ -174,8 +175,10 @@ def intersections(points, faces, *, sample=None) -> int:
         pairs = pairs[keep]
     if sample is not None and len(pairs):
         ordered = np.sort(pairs, axis=1)
-        order = np.lexsort((ordered[:, 1], ordered[:, 0]))[:128]
+        order = np.lexsort((ordered[:, 1], ordered[:, 0]))[:INTERSECTION_SAMPLE_LIMIT]
         sample.extend(map(tuple, ordered[order].tolist()))
+    if evidence is not None:
+        evidence(pairs)
     return len(pairs)
 
 
@@ -202,7 +205,7 @@ class Diagnostics:
         return {**asdict(self), "tier": self.tier, "watertight": self.faces > 0 and self.open_edges == 0}
 
 
-def inspect(mesh: Mesh, *, intersection_pairs=None) -> Diagnostics:
+def inspect(mesh: Mesh, *, intersection_pairs=None, intersection_evidence=None) -> Diagnostics:
     if (mesh.points.ndim != 2 or mesh.points.shape[1] != 3 or not np.isfinite(mesh.points).all()
             or mesh.faces.ndim != 2 or mesh.faces.shape[1] != 3 or mesh.faces.dtype.kind not in "iu"
             or np.any(mesh.faces < 0) or np.any(mesh.faces >= len(mesh.points))):
@@ -213,9 +216,14 @@ def inspect(mesh: Mesh, *, intersection_pairs=None) -> Diagnostics:
     degenerate = degenerate_mask(points, mesh.faces)
     valid_faces = mesh.faces[~degenerate]
     sample = [] if intersection_pairs is not None else None
-    count = intersections(points, valid_faces, sample=sample)
+    indices = np.flatnonzero(~degenerate) if intersection_pairs is not None or intersection_evidence else None
+
+    def report_evidence(pairs):
+        intersection_evidence(points, indices[pairs])
+
+    count = intersections(points, valid_faces, sample=sample,
+                          evidence=report_evidence if intersection_evidence is not None else None)
     if intersection_pairs is not None:
-        indices = np.flatnonzero(~degenerate)
         intersection_pairs.extend((int(indices[a]), int(indices[b])) for a, b in sample)
     _, starts, counts, _, direction, _ = edge_groups(valid_faces)
     shared = counts == 2

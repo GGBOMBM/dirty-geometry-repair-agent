@@ -23,6 +23,7 @@ from .usage import ACTIVE_USAGE, Pricing, RequestUsage
 TOOL_DESCRIPTIONS = {
     "cleanup": "Weld exactly coincident vertices and remove duplicate and degenerate faces.",
     "orient": "Propagate consistent face winding across edges with two incident faces.",
+    "orient_components": "Correct winding separately per edge-connected component and keep contradictory components intact.",
     "remove_flaps": "Remove faces with two open edges attached to a nonmanifold edge.",
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
@@ -68,7 +69,21 @@ local_analysis.intersection_groups summarizes sampled pairs across distinct neig
 ordered by longest measured segment. Use its region IDs and representative faces to
 inspect consequential intersections directly instead of inferring their cause from
 the first page of pairs. Separate substantial crossings, short contacts and coplanar overlap.
+On dense meshes, intersection_zones are spatial partitions measured from all detected
+pairs. Inspect one with {"inspect":{"zone_id":"Z12","rings":1}} using a supplied ID.
+Choose a core with useful within-scope pairs and a manageable number of pairs leaving
+it. The summary also gives available_halo_rings and the number of interior vertices
+available within a bounded patch. The observation gives editable faces, a bounded halo, fixed edges and potential
+interior vertices. It gives measured contact dimension and overlap area for
+representative coplanar pairs. Choose your own local repair and supply its source code with that
+local_scope. Keep all exterior faces, vertex indexing and protected edges intact.
+For winding_cycles, the listed edge and face cycle witness inconsistent flip
+constraints. Inspect the edge or adjacent faces to decide which geometric seam or
+overlapping patch to repair. A witness edge alone does not identify which seam to cut.
 Use measured before/after defect counts as authoritative over model commentary.
+For multiple edge-connected components, component_summary describes the largest
+components, their individual defects and shared vertices. Sampled cross-component
+intersections can remain even when each component is repaired independently.
 Zero open edges rules out boundary filling as a response to residual intersections.
 Orient can clear winding conflicts while leaving self-intersections unchanged.
 Use an existing successful tool only when its preconditions and the current geometry agree;
@@ -151,6 +166,9 @@ passed back as the extension. Use action names from current candidate
 tools. Return one JSON object, for example:
 {"diagnosis":"R1 is a supported T-junction seam","actions":["align_t_junction_seams"],
 "reason":"Split the long boundary edge before attempting to close any holes."}
+If reusable_extensions lists an unscoped tool used earlier in this run, submit
+{"extension":{"reuse":"ext_..."}} to try it against the current snapshot.
+The controller validates the new output and submits it to the Executor again.
 If whole-mesh tools are blocked by open or nonmanifold regions, assess whether one
 observed crossing or junction can be repaired locally with protected exterior faces
 and edges. On intersecting sheets, subdivision alone can leave multiple incident
@@ -172,6 +190,8 @@ region_counts directory includes kinds absent from the preview. For junctions,
 inspect {"edge":[36,264],"rings":1}, or {"face_ids":[313],"rings":1}.
 When testing an edit to an observed neighborhood, add its local_scope ID to
 the extension object. Preserve exterior vertex indices and protected edges.
+Use the first new observation to choose a measurable local trial. Request another
+observation only if you can name a different measurement needed to choose a repair.
 When local_repair_review is present, use this call to inspect the targeted
 neighborhood, propose a scoped trial, or explicitly describe the missing evidence.
 The context reports observations_left and remaining_model_calls. When observations_left is 0 no
@@ -345,15 +365,26 @@ class InspectRegions(BaseModel):
     offset: int = Field(default=0, ge=0)
     face_ids: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=4)
     edge: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=2)
+    zone_id: Annotated[str, StringConstraints(pattern=r'^Z(?:0|[1-9]\d{0,2})$')] | None = None
     rings: int = Field(default=1, ge=0, le=2)
 
     @model_validator(mode="after")
     def validate_selection(self):
         if self.edge and (len(self.edge) != 2 or self.edge[0] == self.edge[1] or self.face_ids):
             raise ValueError("Select two distinct edge vertices or up to four seed faces")
-        if (self.edge or self.face_ids) and (self.kind or self.region_ids or self.offset):
+        if self.zone_id and (self.edge or self.face_ids):
+            raise ValueError("Select a zone, seed faces or an edge")
+        if (self.edge or self.face_ids or self.zone_id) and (self.kind or self.region_ids or self.offset):
             raise ValueError("Neighborhood selectors cannot be combined with region pagination")
         return self
+
+    def cache_key(self) -> str:
+        selection = self.model_dump()
+        for key in ("edge", "face_ids", "region_ids"):
+            selection[key] = sorted(set(selection[key]))
+        if not (self.edge or self.face_ids or self.zone_id):
+            selection.pop("rings")
+        return json.dumps(selection, sort_keys=True)
 
 
 class ChatPlanner(ChatModel):
@@ -391,6 +422,11 @@ class ChatPlanner(ChatModel):
                 raise PlannerError(
                     f'model returned an invalid inspection request: kind {request.kind!r} is not '
                     f'available here; available kinds: {", ".join(available)}')
+            if request.zone_id and request.zone_id not in context.get('intersection_zone_ids', ()):
+                raise PlannerError("model returned an invalid inspection request: choose an available zone ID")
+            if request.cache_key() in context.get('observed_requests', ()):
+                raise PlannerError("model returned an invalid inspection request: this evidence is already supplied; "
+                                   "use it to propose a trial or identify a different missing measurement")
             return [], '', '', request
         try:
             if not dual:

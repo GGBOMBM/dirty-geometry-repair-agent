@@ -7,7 +7,7 @@ import heapq
 import json
 import re
 import uuid
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import islice
@@ -19,13 +19,20 @@ from langgraph.graph import END, START, StateGraph
 
 from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
 from geometry.localize import localize
-from geometry.mesh import Diagnostics, inspect
-from geometry.neighborhood import verify_patch
+from geometry.mesh import INTERSECTION_SAMPLE_LIMIT, Diagnostics, inspect
+from geometry.neighborhood import verify_patch, zone_scope_summary
 from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
+from geometry.repair_evidence import intersection_partitions
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
 from mcp_servers.extensions import MAX_STEPS, MAX_TOLERANCE, NATIVE_OPERATORS, OPERATORS, Recipe, boundary_matches
-from mcp_servers.native_backend import DEFAULT_NATIVE_DIR, PATCH_REBUILD, PATCH_SEED_FACE, discover_native
+from mcp_servers.native_backend import (
+    DEFAULT_NATIVE_DIR,
+    PATCH_MAX_PAIRS,
+    PATCH_REBUILD,
+    PATCH_SEED_FACE,
+    discover_native,
+)
 from mcp_servers.source_tools import MAX_SOURCE, MAX_SOURCE_PURPOSE, SourceRecipe, SourceSandbox
 from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS, SurfaceProgram
 from mcp_servers.tools import tool_versions
@@ -161,7 +168,8 @@ class RepairRun:
                  native_wsl: str | None = None, semantic: BgeM3 | None = None,
                  model_executor: ChatExecutor | None = None, economy: bool = False,
                  max_deviation: float | None = DEFAULT_TOLERANCE, source_sandbox: SourceSandbox | None = None,
-                 extension_budget: int = MAX_PROPOSALS):
+                 extension_budget: int = MAX_PROPOSALS, frontier_order: str = "standard",
+                 executor_assess: bool = True):
         self.journal = journal
         self.snapshots = snapshots
         self.target = target
@@ -172,6 +180,8 @@ class RepairRun:
         self.id = uuid.uuid4().hex
         self.executor = ExecutionAgent(snapshots, timeout, native_dir, native_wsl)
         self.planner = PlanningAgent()
+        self.frontier_order = frontier_order
+        self.executor_assess = executor_assess
         self.model_planner = model_planner
         self.economy = economy
         self.executor_uses_planner = economy and model_planner is not None and model_executor is None
@@ -194,6 +204,8 @@ class RepairRun:
         # Accepted intermediate snapshots are progress too: they let a multi-step
         # plan earn another grant without the reported best snapshot changing.
         self.intermediate_progress = 0
+        self.budget_stop: str | None = None
+        self.start_priority: tuple | None = None
         self.progress_marks: dict[str, int] = {"planner": 0, "executor": 0}
         # (priority of the best snapshot at this role's previous model call, consecutive calls without improvement)
         self.stall: dict[str, tuple] = {"planner": (None, 0), "executor": (None, 0)}
@@ -211,7 +223,9 @@ class RepairRun:
         self.horizontal_plan_reviews: set[str] = set()
         self.program_plan_reviews: set[str] = set()
         self.junction_reviews: set[str] = set()
+        self.local_evidence_reviews: set[str] = set()
         self.observed_patches: dict[tuple[str, str], dict] = {}
+        self.observation_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
@@ -220,6 +234,7 @@ class RepairRun:
         self.versions.update({name: tool.version for name, tool in self.native_tools.items()})
         self.diagnostics = {}
         self.intersection_pairs = {}
+        self.intersection_zones: dict[str, list[dict]] = {}
         self.localizations = {}
         self.replayed_case = None
         self.root_artifact: str | None = None
@@ -269,7 +284,13 @@ class RepairRun:
         if artifact not in self.diagnostics:
             mesh = self.snapshots.load(artifact)
             pairs = []
-            diagnostics = inspect(mesh, intersection_pairs=pairs)
+
+            def measure_zones(points, all_pairs):
+                if len(all_pairs) > INTERSECTION_SAMPLE_LIMIT:
+                    self.intersection_zones[artifact] = intersection_partitions(points, mesh.faces, all_pairs)
+
+            diagnostics = inspect(mesh, intersection_pairs=pairs,
+                                  intersection_evidence=measure_zones if self.dual_agents else None)
             self.intersection_pairs[artifact] = pairs
             tier, tetgen = diagnostics.tier, None
             if tier == 2 and self.target == 3:
@@ -344,10 +365,13 @@ class RepairRun:
 
     def localize_node(self, node: Node) -> dict:
         if node.artifact not in self.localizations:
+            mesh = self.snapshots.load(node.artifact)
             self.localizations[node.artifact] = localize(
-                self.snapshots.load(node.artifact), self.intersection_pairs[node.artifact],
+                mesh, self.intersection_pairs[node.artifact],
                 node.diagnostics.self_intersections,
             )
+            self.localizations[node.artifact]["intersection_zones"] = zone_scope_summary(
+                mesh, self.intersection_zones.get(node.artifact, []))
         return self.localizations[node.artifact]
 
     def analyze_node(self, node: Node, localized: dict) -> dict:
@@ -373,12 +397,33 @@ class RepairRun:
 
     def resolve_reuse(self, proposal: object, parent: Node | None = None) -> object:
         """Resolve the compact {"candidate_id": ...} form to the stored payload."""
+        if isinstance(proposal, dict) and set(proposal) == {"reuse"} and parent is not None:
+            name = proposal["reuse"]
+            extension = self.reusable_extensions(parent).get(name) if isinstance(name, str) else None
+            if extension is None:
+                raise ValueError("Tool reuse requires an available unscoped extension used on a different snapshot")
+            return extension.recipe.payload()
         if isinstance(proposal, dict) and set(proposal) == {"candidate_id"}:
             candidate = self.journal.tools.get(str(proposal["candidate_id"]))
             if parent is not None and not any(item.id == candidate.id for item in self.released_tools(parent)):
                 raise ValueError("Tool candidate is not released for this snapshot's defect profile")
             return candidate.action()["extension"]
         return proposal
+
+    def reusable_extensions(self, parent: Node) -> dict[str, StagedExtension]:
+        reusable = {}
+        for key, extension in reversed(self.extensions.items()):
+            artifact, name = key
+            if (artifact == parent.artifact or extension.local_scope or self.attempts.get(key) is None
+                    or (parent.artifact, name) in self.probed_extensions
+                    or self.seen_tool(parent.artifact, name, extension.recipe.version)):
+                continue
+            recipe = extension.recipe
+            if isinstance(recipe, Recipe) and any(op == PATCH_REBUILD and len(options) == 3
+                                                  for op, options in recipe.steps):
+                continue
+            reusable.setdefault(name, extension)
+        return reusable
 
     def remember_recipe(self, parent: Node, recipe: Recipe | SurfaceProgram | SourceRecipe) -> str | None:
         if isinstance(recipe, Recipe) and any(op == PATCH_REBUILD and len(options) == 3
@@ -403,6 +448,8 @@ class RepairRun:
         """
         d = parent.diagnostics
         actions = self.planner.actions(d)
+        if d.reversed_edges and analysis.get("face_components", 0) > 1:
+            actions.insert(actions.index("orient"), "orient_components")
         if analysis["seam_split_count"]:
             actions.insert(0, "align_t_junction_seams")
         if analysis["cross_component_pairs"]:
@@ -411,7 +458,9 @@ class RepairRun:
         native = []
         if d.tier < 2:
             if d.open_edges:
-                native.extend(("cgal_fill_holes", "occ_sew_faces", "occ_shape_fix"))
+                if analysis.get("cgal_fillable_boundary_count", 0) == analysis.get("boundary_count", 0) > 0:
+                    native.append("cgal_fill_holes")
+                native.extend(("occ_sew_faces", "occ_shape_fix"))
             if d.nonmanifold_edges or d.nonmanifold_vertices:
                 native.append("cgal_duplicate_nonmanifold")
                 if d.nonmanifold_edges and not d.open_edges:
@@ -419,6 +468,7 @@ class RepairRun:
             if d.self_intersections:
                 native.append("cgal_remove_self_intersections")
                 if (self.model_planner is not None and analysis["same_component_pairs"]
+                        and d.self_intersections <= PATCH_MAX_PAIRS
                         and not (d.reversed_edges or d.nonmanifold_edges or d.nonmanifold_vertices
                                  or d.degenerate_faces or d.duplicate_faces)):
                     native.append(PATCH_REBUILD)
@@ -432,6 +482,12 @@ class RepairRun:
         index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
         actions[index:index] = [name for name in native if name in self.native_tools]
         return actions
+
+    def frontier_priority(self, node: Node) -> tuple:
+        rank = self.planner.priority(node)
+        if self.frontier_order == "open-edges":
+            return (*rank[:2], node.diagnostics.open_edges, *rank[2:])
+        return rank
 
     def call_limit(self, role: str) -> int:
         """The model calls a role may spend: its configured limit plus granted extras."""
@@ -588,7 +644,7 @@ class RepairRun:
             return {'winner': current}
         if current.id != root.id:
             frontier = state['frontier'].copy()
-            heapq.heappush(frontier, (self.planner.priority(current), current.id, current))
+            heapq.heappush(frontier, (self.frontier_priority(current), current.id, current))
             best = min((state["best"], current), key=self.planner.priority)
             return {'frontier': frontier, 'best': best}
         return {}
@@ -624,7 +680,7 @@ class RepairRun:
                     if self.acceptable(node):
                         return {"winner": node}
                     rank = self.planner.priority(node)
-                    heapq.heappush(frontier, (rank, node.id, node))
+                    heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
                     if rank < self.planner.priority(best):
                         best = node
         analysis = self.analyze_node(root, self.localize_node(root)) if self.semantic or self.dual_agents else None
@@ -685,7 +741,7 @@ class RepairRun:
                     self.replayed_case = case_id
                     return {"winner": node}
                 rank = self.planner.priority(node)
-                heapq.heappush(frontier, (rank, node.id, node))
+                heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
                 if rank < self.planner.priority(best):
                     best = node
                 current = node
@@ -843,6 +899,12 @@ class RepairRun:
             details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
             if isinstance(recipe, Recipe):
                 op, options = recipe.steps[0]
+                if op == PATCH_REBUILD and parent.diagnostics.self_intersections > PATCH_MAX_PAIRS:
+                    raise ValueError(f"Local reconstruction limit is {PATCH_MAX_PAIRS} intersection pairs on its input")
+                if op == "cgal_fill_holes":
+                    analysis = self.localize_node(parent)
+                    if analysis["cgal_fillable_boundary_count"] != analysis["boundary_count"] or not analysis["boundary_count"]:
+                        raise ValueError("CGAL hole filling requires every boundary region to be a fillable loop")
                 if op == PATCH_REBUILD and len(options) == 3 and not any(
                     options[2] in pair for pair in self.intersection_pairs[parent.artifact]
                 ):
@@ -873,7 +935,12 @@ class RepairRun:
             after, _, _ = await asyncio.to_thread(self.validate, output)
             validated_output = True
             details["after"] = after.report()
+            details["measured_changes"] = {
+                field: getattr(after, field) - getattr(parent.diagnostics, field) for field in DEFECTS
+            }
             if patch is not None:
+                if "zone_id" in patch:
+                    details["intersection_zone"] = patch["zone_id"]
                 await asyncio.to_thread(verify_patch, self.snapshots.load(parent.artifact),
                                         self.snapshots.load(output), patch)
             face_losses = result.get("face_losses", {})
@@ -963,10 +1030,16 @@ class RepairRun:
         focus = regions[(self.region_attempts[parent.artifact] // REGION_ATTEMPTS) % len(regions)] if regions else None
         compact = {**analysis, 'regions': [{key: region[key] for key in ('region_id', 'kind', 'face_count')}
                                            for region in regions], 'findings': analysis['findings'][:6]}
+        zones = analysis.get("intersection_zones", [])
+        compact["intersection_zones"] = [
+            {key: value for key, value in zone.items() if key not in ("core_face_ids", "representative_pairs")}
+            for zone in zones
+        ]
         released = self.released_tools(parent, analysis)
         while candidates or self.extension_proposals < self.extension_budget or retry_extension or observations:
             if self.model_calls >= self.call_limit("planner") and not self.grant_budget("planner", state):
                 reason = "Planner model call budget exhausted"
+                self.budget_stop = "planner"
                 break
             if self.stall_exceeded("planner", state):
                 return {"halt": True, "pending_actions": []}
@@ -989,17 +1062,36 @@ class RepairRun:
                 finding = next((item for item in analysis["findings"] if item["region_id"] == focus["region_id"]), {})
                 context["region_focus"] = {**finding, **focus}
             if state["frontier"]:
+                alternatives = [node for _, _, node in heapq.nsmallest(3, state["frontier"])]
+                lower_crossings = min((node for _, _, node in state["frontier"]
+                                       if node.diagnostics.self_intersections < parent.diagnostics.self_intersections),
+                                      key=lambda node: node.diagnostics.self_intersections, default=None)
+                if lower_crossings is not None and all(node.artifact != lower_crossings.artifact
+                                                       for node in alternatives):
+                    alternatives[-1] = lower_crossings
                 context["alternative_snapshots"] = [
                     {"node": node.id, "geometry": node.diagnostics.report()}
-                    for _, _, node in heapq.nsmallest(3, state["frontier"])
+                    for node in alternatives
                 ]
             if self.economy_fallback is not None:
                 context['economy_result'] = self.economy_fallback
             if observations:
                 context['observations'] = observations
+                context['inspection_followup'] = (
+                    "Evaluate a repair on the observed scope now. If still blocked, identify the missing "
+                    "geometric measurement and request only that measurement."
+                )
+            else:
+                cached = [item for (artifact, _), item in self.observation_cache.items() if artifact == parent.artifact]
+                if cached:
+                    context['observations'] = cached[-2:]
+            if supplied := context.get('observations'):
+                context["observed_requests"] = [item["request_key"] for item in supplied if "request_key" in item]
             if regions and len(observations) < 2 and self.model_calls + 1 < self.call_limit("planner"):
                 context['inspection_available'] = sorted(analysis.get("region_counts") or
                                                          {region['kind'] for region in regions})
+                if zones:
+                    context["intersection_zone_ids"] = [zone["zone_id"] for zone in zones]
             if parent.artifact in self.junction_reviews:
                 context["local_repair_review"] = {
                     "junctions": analysis.get("junction_candidates", []),
@@ -1008,6 +1100,12 @@ class RepairRun:
                 }
             evidence = {}
             if self.extension_proposals < self.extension_budget:
+                reusable = self.reusable_extensions(parent)
+                if reusable:
+                    context["reusable_extensions"] = bounded_entries([
+                        {"name": name, **extension.description()}
+                        for name, extension in reversed(reusable.items())
+                    ], FEEDBACK_BUDGET_BYTES, 3)
                 context["validated_tool_versions"] = bounded_entries(
                     [released_entry(item) for item in reversed(released)
                      if (parent.artifact, item.name) not in self.probed_extensions],
@@ -1031,12 +1129,14 @@ class RepairRun:
                         "cross_component_intersection_samples": analysis["cross_component_pairs"],
                     }
                 patch_tool = self.native_tools.get(PATCH_REBUILD)
-                if patch_tool and PATCH_SEED_FACE in patch_tool.capabilities:
+                if patch_tool:
                     blockers = [name for name in ("nonmanifold_edges", "nonmanifold_vertices", "reversed_edges",
                                                   "duplicate_faces", "degenerate_faces") if getattr(d, name)]
+                    if d.self_intersections > PATCH_MAX_PAIRS:
+                        blockers.append(f"intersection_pairs_over_{PATCH_MAX_PAIRS}")
                     if blockers:
                         evidence["local_rebuild_blockers"] = blockers
-                    else:
+                    elif PATCH_SEED_FACE in patch_tool.capabilities:
                         pairs = self.intersection_pairs[parent.artifact]
                         incidence = Counter(face for pair in pairs for face in pair)
                         seed_faces = sorted(incidence, key=lambda face: (incidence[face], face))[:8]
@@ -1049,7 +1149,9 @@ class RepairRun:
                             evidence["local_rebuild_blockers"] = ["no sampled intersection pairs"]
                 context.update(
                     extension_operators={name: description for name, description in OPERATORS.items()
-                                         if name not in NATIVE_OPERATORS or name in self.native_registry},
+                                         if (name not in NATIVE_OPERATORS or name in self.native_registry)
+                                         and (name != PATCH_REBUILD or d.self_intersections <= PATCH_MAX_PAIRS)
+                                         and (name != "cgal_fill_holes" or analysis["cgal_fillable_boundary_count"])},
                     extension_max_steps=MAX_STEPS,
                     extension_evidence=evidence,
                 )
@@ -1096,6 +1198,20 @@ class RepairRun:
                 return {'inspection_request': proposal, 'pending_actions': []}
             if proposal is None:
                 d = parent.diagnostics
+                if (not actions and self.source_sandbox and self.extension_proposals < self.extension_budget
+                        and (zones or analysis.get("winding_cycles")) and source == "model"
+                        and parent.artifact not in self.local_evidence_reviews
+                        and self.model_calls < self.call_limit("planner")):
+                    self.local_evidence_reviews.add(parent.artifact)
+                    review = {
+                        "snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
+                        "status": "review_untried_local_evidence",
+                        "reason": "Choose a measurable scoped source trial using the local evidence, or identify "
+                                  "the specific constraint that makes the local trial infeasible.",
+                    }
+                    self.feedback.append(review)
+                    self.journal.agent_event(self.id, parent.id, "planner_review", review)
+                    continue
                 if (d.open_edges and d.self_intersections and (d.nonmanifold_edges or d.nonmanifold_vertices)
                         and self.region_attempts[parent.artifact] > 0 and analysis.get("junction_candidates")
                         and self.extension_proposals < self.extension_budget and parent.artifact not in self.junction_reviews
@@ -1144,13 +1260,23 @@ class RepairRun:
 
     async def observe_plan(self, state: SearchState) -> SearchState:
         parent = state["parent"]
-        observation = await inspect_snapshot(state['inspection_request'], state['analysis'],
-                                             self.snapshots.load(parent.artifact),
-                                             self.intersection_pairs[parent.artifact])
-        if patch := observation.get("neighborhood"):
-            scope = f"patch_{uuid.uuid4().hex[:12]}"
-            self.observed_patches[(parent.artifact, scope)] = patch
-            observation["local_scope"] = scope
+        request = state["inspection_request"]
+        key = (parent.artifact, request.cache_key())
+        observation = self.observation_cache.get(key)
+        if observation is None:
+            observation = await inspect_snapshot(request, state['analysis'], self.snapshots.load(parent.artifact),
+                                                 self.intersection_pairs[parent.artifact])
+            observation["request_key"] = key[1]
+            if patch := observation.get("neighborhood"):
+                scope = f"patch_{uuid.uuid4().hex[:12]}"
+                self.observed_patches[(parent.artifact, scope)] = patch
+                observation["local_scope"] = scope
+            self.observation_cache[key] = observation
+            if len(self.observation_cache) > 64:
+                self.observation_cache.popitem(last=False)
+        else:
+            self.observation_cache.move_to_end(key)
+            observation = {**observation, "cached": True}
         self.journal.agent_event(self.id, parent.id, 'planner_observation', observation)
         return {'observations': [*state.get('observations', []), observation], 'inspection_request': None}
 
@@ -1158,6 +1284,7 @@ class RepairRun:
         parent, actions = state["parent"], state["pending_actions"]
         model = self.model_executor
         if self.executor_model_calls >= self.call_limit("executor") and not self.grant_budget("executor", state):
+            self.budget_stop = "executor"
             # Running out of authorisation budget ends the search with the best
             # snapshot so far. It is not a tool failure and must not fail the run:
             # the caller can still recover the best candidate for review.
@@ -1255,7 +1382,7 @@ class RepairRun:
         elif status == "no_change":
             feedback["measured_changes"] = dict.fromkeys(DEFECTS, 0)
         model = self.model_executor
-        if not self.economy and issue is not None and action is not None and (
+        if self.executor_assess and not self.economy and issue is not None and action is not None and (
             self.executor_model_calls < self.call_limit("executor")
         ):
             self.executor_model_calls += 1
@@ -1289,11 +1416,11 @@ class RepairRun:
                 self.intermediate_progress += 1
                 heapq.heappush(frontier, ((-4,), result.id, result))
             else:
-                heapq.heappush(frontier, (rank, result.id, result))
+                heapq.heappush(frontier, (self.frontier_priority(result), result.id, result))
             if rank < self.planner.priority(best):
                 best = result
         if self.remaining_actions(parent, state["analysis"]) or self.extension_proposals < self.extension_budget:
-            heapq.heappush(frontier, (self.planner.priority(parent), parent.id, parent))
+            heapq.heappush(frontier, (self.frontier_priority(parent), parent.id, parent))
         return {"frontier": frontier, "best": best}
 
     async def execute_action(self, state: SearchState) -> SearchState:
@@ -1307,7 +1434,7 @@ class RepairRun:
         best, preferred = state["best"], state["preferred_child"]
         if node is not None:
             rank = self.planner.priority(node)
-            heapq.heappush(frontier, (rank, node.id, node))
+            heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
             if rank < self.planner.priority(best):
                 best = node
             if rank < self.planner.priority(parent) and (
@@ -1418,21 +1545,38 @@ class RepairRun:
             branches = [root]
             if origin is not None and restore_branches:
                 restored = {artifact}
-                for node_id, alternate, run in self.journal.ranked_nodes(self.journal.lineage(origin[0])):
+                lineage = self.journal.lineage(origin[0])
+                tradeoff = None
+                if root.diagnostics.self_intersections:
+                    for row in self.journal.ranked_nodes(lineage, crossings_first=True):
+                        _, alternate, _ = row
+                        if alternate in restored or not (self.snapshots.root / f"{alternate}.npz").is_file():
+                            continue
+                        if self.validate(alternate)[0].self_intersections < root.diagnostics.self_intersections:
+                            tradeoff = row
+                        break
+                ranked = self.journal.ranked_nodes(lineage)
+                if tradeoff is not None:
+                    ranked.insert(0, tradeoff)
+                for node_id, alternate, run in ranked:
                     if alternate in restored or not (self.snapshots.root / f"{alternate}.npz").is_file():
                         continue
                     trace = self.journal.trace_for(run, node_id)
-                    branch = self.record(None, alternate, None, "resumed_branch", trace, restored_from=(run, node_id))
+                    branch = self.record(None, alternate, None, "resumed_branch", trace, restored_from=(run, node_id),
+                                         **({"branch_role": "lower_crossings"} if (node_id, alternate, run) == tradeoff
+                                            else {}))
                     if self.acceptable(branch):
                         return branch, root
                     branches.append(branch)
                     restored.add(alternate)
                     if len(branches) >= 1 + RESUME_BRANCHES:
                         break
-            frontier = [(self.planner.priority(node), node.id, node) for node in branches]
+            frontier = [(self.frontier_priority(node), node.id, node) for node in branches]
             heapq.heapify(frontier)
+            best = min(branches, key=self.planner.priority)
+            self.start_priority = self.planner.priority(best)
             state = await self.build_graph().ainvoke(
-                {"root": root, "best": min(branches, key=self.planner.priority), "explored": {},
+                {"root": root, "best": best, "explored": {},
                  "frontier": frontier, "resume_branches": branches[1:]},
                 config={"recursion_limit": (len(self.versions) + 5) * (self.budget + 1) * self.max_depth + 8},
             )

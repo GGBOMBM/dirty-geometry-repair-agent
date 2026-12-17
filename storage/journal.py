@@ -117,7 +117,7 @@ class Journal:
         return next(((node, artifact) for node, artifact, _ in self.ranked_nodes([run_id])
                      if available is None or available(artifact)), None)
 
-    def ranked_nodes(self, runs: list[str]) -> list[tuple[int, str, str]]:
+    def ranked_nodes(self, runs: list[str], *, crossings_first: bool = False) -> list[tuple[int, str, str]]:
         ranked = []
         for node_id, artifact, run_id, report in self.db.execute(
                 "SELECT id, artifact, run_id, report FROM nodes WHERE run_id IN (SELECT value FROM json_each(?)) "
@@ -138,6 +138,8 @@ class Journal:
                           and bool(self_intersections))
             key = (-tier, 0 if finishable else 1, self_intersections, nonmanifold_edges,
                    nonmanifold_vertices, open_edges, reversed_edges, degenerate + duplicate)
+            if crossings_first:
+                key = (key[0], self_intersections, key[1], *key[3:])
             ranked.append((key, node_id, artifact, run_id))
         return [(node_id, artifact, run_id) for _, node_id, artifact, run_id in sorted(ranked)]
 

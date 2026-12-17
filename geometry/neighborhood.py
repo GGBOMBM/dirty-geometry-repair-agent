@@ -17,20 +17,27 @@ def face_edges(face):
     return [tuple(sorted(edge)) for edge in ((a, b), (b, c), (c, a))]
 
 
-def neighborhood(mesh: Mesh, pairs, face_ids, edge, rings: int) -> dict:
-    points = mesh.normalized()
-    incidence = surface_incidence(mesh.faces, points)
+def neighborhood(mesh: Mesh, pairs, face_ids, edge, rings: int, *, bounded_halo: bool = False,
+                 points=None, incidence=None) -> dict:
+    points = mesh.normalized() if points is None else points
+    incidence = surface_incidence(mesh.faces, points) if incidence is None else incidence
     if edge:
         face_ids = [face for face, _ in incidence.get(tuple(sorted(edge)), ())]
     selected = set(face_ids)
     if not selected or max(selected) >= len(mesh.faces):
         raise ValueError("The requested edge or faces are unavailable on this snapshot")
-    for ring in range(rings + 1):
-        if len(selected) > MAX_PATCH_FACES:
+    if len(selected) > MAX_PATCH_FACES:
+        raise ValueError(f"The neighborhood exceeds {MAX_PATCH_FACES} faces; choose a smaller seed or radius")
+    actual_rings = 0
+    for _ in range(rings):
+        expanded = selected | {other for face in selected for key in face_edges(mesh.faces[face])
+                               for other, _ in incidence.get(key, ())}
+        if len(expanded) > MAX_PATCH_FACES:
+            if bounded_halo:
+                break
             raise ValueError(f"The neighborhood exceeds {MAX_PATCH_FACES} faces; choose a smaller seed or radius")
-        if ring < rings:
-            selected.update({other for face in selected for key in face_edges(mesh.faces[face])
-                             for other, _ in incidence.get(key, ())})
+        selected = expanded
+        actual_rings += 1
 
     ids = sorted(selected)
     triangles = points[mesh.faces[ids]]
@@ -53,8 +60,37 @@ def neighborhood(mesh: Mesh, pairs, face_ids, edge, rings: int) -> dict:
                                    "outside_faces": len(adjacent) - len(local),
                                    "protected": perimeter or sharp})
     return {"face_ids": ids, "faces": mesh.faces[ids].tolist(), "edges": junction_edges,
+            "rings": actual_rings,
             "face_groups_across_manifold_edges": components(ids, links), "protected_edges": protected,
             "sampled_intersections": [list(pair) for pair in pairs if selected.intersection(pair)]}
+
+
+def zone_neighborhood(mesh, zone, rings, *, points=None, incidence=None):
+    core = zone["core_face_ids"]
+    pairs = [tuple(pair) for pair in zone["representative_pairs"]]
+    patch = neighborhood(mesh, pairs, core, [], rings, bounded_halo=True, points=points, incidence=incidence)
+    fixed = {vertex for edge in patch["protected_edges"] for vertex in edge}
+    exterior = np.ones(len(mesh.faces), dtype=bool)
+    exterior[patch["face_ids"]] = False
+    fixed.update(np.unique(mesh.faces[exterior]).tolist())
+    vertices = {vertex for face in patch["faces"] for vertex in face}
+    return {**patch, "zone_id": zone["zone_id"], "core_face_ids": core,
+            "pairs_inside_core": zone["pairs_inside_core"], "pairs_leaving_core": zone["pairs_leaving_core"],
+            "interior_vertex_candidates": sorted(vertices - fixed)}
+
+
+def zone_scope_summary(mesh, zones):
+    if not zones:
+        return []
+    points = mesh.normalized()
+    incidence = surface_incidence(mesh.faces, points)
+    summary = []
+    for zone in zones:
+        patch = zone_neighborhood(mesh, zone, 2, points=points, incidence=incidence)
+        summary.append({**zone, "available_halo_rings": patch["rings"],
+                        "bounded_patch_faces": len(patch["face_ids"]),
+                        "interior_vertex_count": len(patch["interior_vertex_candidates"])})
+    return summary
 
 
 def verify_patch(before: Mesh, after: Mesh, patch: dict) -> None:
@@ -82,7 +118,7 @@ def verify_patch(before: Mesh, after: Mesh, patch: dict) -> None:
         for edge in protected:
             if sorted(direction for _, direction in original[edge]) != sorted(
                     direction for _, direction in repaired.get(edge, ())):
-                raise ValueError("Local trial changed incidence at a protected edge")
+                raise ValueError(f"Local trial changed incidence at a protected edge {edge}")
     if local_faces:
         patch_vertices = np.unique(before.faces[patch["face_ids"]])
         used = np.unique(local_faces)

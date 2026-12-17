@@ -47,6 +47,10 @@ python_executable = ''
 economy = false
 # Maximum Planner extension probes per run, including rejected proposals.
 extension_budget = 3
+# Total linked runs. A new round requires progress and model budget exhaustion.
+continue_rounds = 1
+# Use false for one Executor model call per dispatch plus measured feedback.
+executor_assess = true
 
 [source_tools]
 # Set this to a trusted, locally built Linux image to enable Planner-generated Python/C++ tools.

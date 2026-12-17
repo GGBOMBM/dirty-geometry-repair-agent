@@ -7,24 +7,36 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import InjectedState, ToolNode
 
-from geometry.localize import localize
+from geometry.fidelity import source_transform
+from geometry.localize import describe_intersection_pair, localize
 from geometry.mesh import Mesh
-from geometry.neighborhood import neighborhood
+from geometry.neighborhood import neighborhood, zone_neighborhood
 
 from .planner import MAX_INSPECTED_REGIONS
 
 
 @tool(response_format='content_and_artifact')
 def inspect_regions(kind: str | None, region_ids: list[str], offset: int, face_ids: list[int], edge: list[int],
-                    rings: int, analysis: Annotated[dict, InjectedState('analysis')],
+                    zone_id: str | None, rings: int, analysis: Annotated[dict, InjectedState('analysis')],
                     mesh: Annotated[Mesh | None, InjectedState('mesh')],
                     pairs: Annotated[list, InjectedState('pairs')]):
     """Return the requested regions of the current snapshot (at most eight)."""
-    if face_ids or edge:
+    if face_ids or edge or zone_id:
         try:
-            patch = neighborhood(mesh, pairs, face_ids, edge, rings) if mesh is not None else None
-            if patch is None:
+            if mesh is None:
                 raise ValueError("Snapshot geometry is unavailable")
+            zone = next((item for item in analysis.get("intersection_zones", ()) if item["zone_id"] == zone_id), None)
+            if zone_id and zone is None:
+                raise ValueError("Intersection zone is unavailable on this snapshot")
+            patch = (zone_neighborhood(mesh, zone, rings) if zone is not None
+                     else neighborhood(mesh, pairs, face_ids, edge, rings))
+            if related := patch["sampled_intersections"][:MAX_INSPECTED_REGIONS]:
+                normalize = source_transform(mesh)
+                normalized = normalize(mesh.points)
+                patch["pair_evidence"] = [
+                    describe_intersection_pair(mesh, normalized, normalize, first, second)
+                    for first, second in related
+                ]
         except ValueError as exc:
             return str(exc), {"tool": "inspect_regions", "error": str(exc)}
         return "Observed local neighborhood", {"tool": "inspect_regions", "neighborhood": patch}

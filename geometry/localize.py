@@ -5,9 +5,11 @@ from heapq import nsmallest
 
 import numpy as np
 from igl import tri_tri_intersection_test_3d
+from shapely.geometry import Polygon
 
 from .fidelity import source_transform
-from .mesh import Mesh, degenerate_mask
+from .mesh import Mesh, degenerate_mask, nonmanifold_vertex_count
+from .repair_evidence import winding_cycles
 from .seams import find_seam_splits, surface_incidence
 from .topology import components, face_components
 
@@ -119,6 +121,67 @@ def intersection_groups(evidence):
     return sorted(result, key=lambda item: (-item["longest_segment_normalized"], -item["pair_count"]))[:8]
 
 
+def describe_intersection_pair(mesh: Mesh, points, normalize, first, second):
+    left, right = mesh.faces[[first, second]]
+    kind, segment = intersection_geometry(mesh.points, left, right, normalize=normalize)
+    result = {"face_ids": [first, second], "kind": kind,
+              "shared_vertex_ids": sorted(set(left.tolist()) & set(right.tolist()))}
+    if segment is not None:
+        start, end, *_ = segment
+        result["segment_length_normalized"] = float(np.linalg.norm(end - start))
+    if kind == "coplanar":
+        a, b = points[left], points[right]
+        normal = np.cross(a[1] - a[0], a[2] - a[0])
+        axis = int(np.argmax(np.abs(normal)))
+        if normal[axis] != 0:
+            overlap = Polygon(np.delete(a, axis, axis=1)).intersection(Polygon(np.delete(b, axis, axis=1)))
+            result["contact_dimension"] = (2 if overlap.area > 0 else 1 if overlap.length > 0
+                                           else -1 if overlap.is_empty else 0)
+            result["overlap_area_normalized"] = float(overlap.area * np.linalg.norm(normal) / abs(normal[axis]))
+    return result
+
+
+def component_summary(mesh, points, incidence, groups, owner, pairs):
+    summaries = []
+    if len(groups) < 2:
+        return summaries
+    topology = defaultdict(Counter)
+    for adjacent in incidence.values():
+        stats = topology[owner[adjacent[0][0]]]
+        if len(adjacent) == 1:
+            stats["open_edges"] += 1
+        elif len(adjacent) > 2:
+            stats["nonmanifold_edges"] += 1
+        elif adjacent[0][1] == adjacent[1][1]:
+            stats["reversed_edges"] += 1
+    within, between = Counter(), Counter()
+    for a, b in pairs:
+        first, second = owner[a], owner[b]
+        if first == second:
+            within[first] += 1
+        else:
+            between.update((first, second))
+    vertex_groups = Counter()
+    for group in groups:
+        vertex_groups.update(np.unique(mesh.faces[group]).tolist())
+    largest = nsmallest(8, enumerate(groups), key=lambda item: (-len(item[1]), item[0]))
+    for index, group in largest:
+        faces = mesh.faces[group]
+        vertices = np.unique(faces)
+        bounds = points[vertices]
+        stats = topology[index]
+        summaries.append({
+            "component": index, "seed_face": group[0], "face_count": len(group),
+            "open_edges": stats["open_edges"], "nonmanifold_edges": stats["nonmanifold_edges"],
+            "reversed_edges": stats["reversed_edges"],
+            "nonmanifold_vertices_within_component": nonmanifold_vertex_count(faces),
+            "vertices_shared_with_other_components": sum(vertex_groups[v] > 1 for v in vertices),
+            "sampled_same_component_pairs": within[index], "sampled_cross_component_pairs": between[index],
+            "bounds_normalized": [bounds.min(axis=0).tolist(), bounds.max(axis=0).tolist()],
+        })
+    return summaries
+
+
 def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
              kind_filter: str | None = None, region_ids: tuple[str, ...] = (),
              offset: int = 0, limit: int = 24) -> dict:
@@ -128,7 +191,8 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
                 "sampled_intersections": 0, "total_intersections": total_intersections,
                 "seam_split_count": 0, "face_components": 0, "cross_component_pairs": 0,
                 "same_component_pairs": 0, "region_counts": {}, "matched_regions": 0,
-                "junction_candidates": [], "intersection_groups": []}
+                "junction_candidates": [], "intersection_groups": [], "component_summary": [],
+                "winding_cycles": []}
     points = mesh.normalized()
     degenerate = degenerate_mask(points, mesh.faces)
     incidence = surface_incidence(mesh.faces, points, degenerate=degenerate)
@@ -239,8 +303,10 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
         "seam_split_count": len(seams),
         "sampled_intersections": len(intersection_pairs), "total_intersections": total_intersections,
         "face_components": len(groups), "cross_component_pairs": cross,
+        "component_summary": component_summary(mesh, points, incidence, groups, component, intersection_pairs),
         "same_component_pairs": len(intersection_pairs) - cross,
         "intersection_groups": intersection_groups(intersection_evidence),
+        "winding_cycles": winding_cycles(incidence) if counts["winding_conflict"] else [],
         "region_counts": dict(counts), "matched_regions": matched,
         "junction_candidates": [{"edge": list(edge), "incident_face_count": len(adjacent),
                                  "faces_touching_open_edges": -boundary, "faces_in_sampled_intersections": -crossing}

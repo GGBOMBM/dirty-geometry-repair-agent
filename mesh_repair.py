@@ -72,6 +72,13 @@ def main(argv=None) -> int:
     parser.add_argument("--from-node", type=int, help="Start a linked run from a saved snapshot node.")
     parser.add_argument("--resume", metavar="RUN_ID",
                         help="Continue a stopped run from its best saved snapshot.")
+    parser.add_argument("--rounds", type=int, help="Maximum linked repair runs, including the first.")
+    parser.add_argument("--continue-token-limit", type=int,
+                        help="Stop starting new rounds when this many reported tokens have been spent.")
+    parser.add_argument("--frontier-order", choices=("standard", "open-edges"), default="standard",
+                        help="Order of candidate exploration. Acceptance and best snapshot ranking are unchanged.")
+    parser.add_argument("--require-source-tools", action="store_true",
+                        help="Stop before making model requests if the configured source sandbox is unavailable.")
     args = parser.parse_args(argv)
     if sum(value is not None for value in (args.input, args.from_node, args.resume)) != 1:
         parser.error("Supply exactly one of a mesh input, --from-node or --resume.")
@@ -103,6 +110,15 @@ def main(argv=None) -> int:
         extension_budget = policy.get("extension_budget", MAX_PROPOSALS)
         if type(extension_budget) is not int or extension_budget < 0:
             raise ValueError("[repair_policy].extension_budget must be a nonnegative integer")
+        rounds = args.rounds if args.rounds is not None else policy.get("continue_rounds", 1)
+        if type(rounds) is not int or rounds < 1:
+            raise ValueError("continue_rounds must be a positive integer")
+        token_limit = args.continue_token_limit
+        if token_limit is not None and token_limit < 1:
+            raise ValueError("--continue-token-limit must be positive")
+        executor_assess = policy.get("executor_assess", True)
+        if type(executor_assess) is not bool:
+            raise ValueError("[repair_policy].executor_assess must be a boolean")
         source_config = settings.get('source_tools', {})
         if not isinstance(source_config, dict) or not isinstance(source_config.get('image', ''), str):
             raise ValueError('[source_tools].image must be a string')
@@ -115,13 +131,16 @@ def main(argv=None) -> int:
             source_sandbox = SourceSandbox.discover(source_image)
         except (RuntimeError, ValueError) as exc:
             source_warning = str(exc)
+    if args.require_source_tools and source_sandbox is None:
+        parser.error(source_warning or "Configure [source_tools].image to require source tools")
     store = (args.store or Path('.mesh-repair')).resolve()
     logs = args.log_dir.resolve()
     logs.mkdir(parents=True, exist_ok=True)
     database = (store if args.store is not None else logs) / 'repair.sqlite3'
     snapshots = Snapshots(store / "objects")
-    with closing(sqlite3.connect(database, timeout=30)) as db:
-        journal = Journal(db)
+
+    def run_round(journal, resume_id):
+        db = journal.db
         engine = RepairRun(journal, snapshots, args.target, args.budget, args.timeout, args.tetgen,
                            model_planner=ChatPlanner(config) if config else None,
                            model_executor=ChatExecutor(executor_config) if executor_config else None,
@@ -129,7 +148,8 @@ def main(argv=None) -> int:
                            semantic=BgeM3(rag_config) if rag_config else None,
                            economy=args.economy or policy.get('economy', False),
                            max_deviation=float(max_deviation), source_sandbox=source_sandbox,
-                           extension_budget=extension_budget)
+                           extension_budget=extension_budget, frontier_order=args.frontier_order,
+                           executor_assess=executor_assess)
         started = perf_counter()
         log_path = logs / 'runs' / f'{engine.id}.json'
         worker_log = logs / 'workers' / f'{engine.id}.stderr.log'
@@ -145,8 +165,10 @@ def main(argv=None) -> int:
         rag_warning = weights_missing(rag_config.model_path) if rag_config else None
         startup_warnings = [warning for warning in [*native_warnings, rag_warning, source_warning] if warning]
         report = {"run_id": engine.id, "target": args.target,
-                  "source": (str(args.input.resolve()) if args.input else
-                             f"node:{args.from_node}" if args.from_node is not None else f"resume:{args.resume}"),
+                  "frontier_order": args.frontier_order,
+                  "executor_assess": executor_assess,
+                  "source": (f"resume:{resume_id}" if resume_id is not None else
+                             f"node:{args.from_node}" if args.from_node is not None else str(args.input.resolve())),
                   "requested_output": str(args.out.resolve()),
                   "journal": str(database), "run_log": str(log_path),
                   "started_at": datetime.now(UTC).isoformat(),
@@ -162,16 +184,16 @@ def main(argv=None) -> int:
                   "warnings": startup_warnings}
         try:
             origin, warnings = None, []
-            if args.resume is not None:
-                if db.execute("SELECT 1 FROM runs WHERE id=?", (args.resume,)).fetchone() is None:
-                    raise ValueError(f"Unknown run {args.resume}")
-                chosen = journal.best_node(args.resume, lambda artifact: (snapshots.root / f"{artifact}.npz").is_file())
+            if resume_id is not None:
+                if db.execute("SELECT 1 FROM runs WHERE id=?", (resume_id,)).fetchone() is None:
+                    raise ValueError(f"Unknown run {resume_id}")
+                chosen = journal.best_node(resume_id, lambda artifact: (snapshots.root / f"{artifact}.npz").is_file())
                 if chosen is None:
-                    raise ValueError(f"Run {args.resume} has no recoverable snapshot")
+                    raise ValueError(f"Run {resume_id} has no recoverable snapshot")
                 node_id, artifact = chosen
-                origin = (args.resume, node_id)
-                source = f"resume:{args.resume}"
-                report["resumed_from"] = {"run_id": args.resume, "node_id": node_id}
+                origin = (resume_id, node_id)
+                source = f"resume:{resume_id}"
+                report["resumed_from"] = {"run_id": resume_id, "node_id": node_id}
             elif args.from_node is not None:
                 row = db.execute("SELECT run_id,artifact FROM nodes WHERE id=?",
                                  (args.from_node,)).fetchone()
@@ -184,14 +206,18 @@ def main(argv=None) -> int:
                 mesh, warnings = read_mesh(args.input)
                 artifact = snapshots.save(mesh)
             winner, root_or_best = asyncio.run(engine.search(
-                artifact, source, origin, restore_branches=args.resume is not None,
+                artifact, source, origin, restore_branches=resume_id is not None,
             ))
             report["warnings"] = [*startup_warnings, *warnings]
             if winner is None:
                 _, tier, tetgen = engine.validate(root_or_best.artifact)
                 engine.finish("needs_review")
                 report.update(status="needs_review", best_node=root_or_best.id, achieved_tier=tier,
-                              diagnostics=root_or_best.diagnostics.report(), tetgen=tetgen)
+                              diagnostics=root_or_best.diagnostics.report(), tetgen=tetgen,
+                              model_budget_exhausted=engine.budget_stop,
+                              round_progress=(engine.start_priority is not None and
+                                              engine.planner.priority(root_or_best) < engine.start_priority)
+                              or engine.intermediate_progress > 0)
             else:
                 exported, validation = publish(snapshots.load(winner.artifact), args.out, engine,
                                                engine.fidelity_limit(winner))
@@ -231,6 +257,42 @@ def main(argv=None) -> int:
         except OSError as exc:
             report.update(run_log=None, log_error=str(exc))
             exit_code = 1
+        return report, exit_code
+
+    with closing(sqlite3.connect(database, timeout=30)) as db:
+        journal = Journal(db)
+        resume_id = args.resume
+        history = []
+        tokens = unreported = 0
+        continuation_stop = "round_limit"
+        for _ in range(rounds):
+            report, exit_code = run_round(journal, resume_id)
+            usage = report["model_usage"]
+            tokens += usage["total_tokens"]
+            unreported += usage["unreported_calls"]
+            history.append({key: report.get(key) for key in (
+                "run_id", "run_log", "resumed_from", "status", "best_node", "winner_node",
+                "achieved_tier", "model_calls", "executor_model_calls", "tool_calls",
+                "extension_proposals", "model_budget_exhausted", "round_progress",
+            )} | {"reported_tokens": usage["total_tokens"], "unreported_calls": usage["unreported_calls"]})
+            if exit_code != 2:
+                continuation_stop = report["status"]
+                break
+            if not report.get("model_budget_exhausted"):
+                continuation_stop = "model_budget_available"
+                break
+            if not report.get("round_progress"):
+                continuation_stop = "no_progress"
+                break
+            if token_limit is not None and (unreported or tokens >= token_limit):
+                continuation_stop = "usage_unreported" if unreported else "token_limit"
+                break
+            resume_id = report["run_id"]
+        if rounds > 1:
+            report.update(rounds=history, continuation_stop=continuation_stop, round_totals={
+                key: sum(item[key] for item in history)
+                for key in ("model_calls", "executor_model_calls", "tool_calls", "extension_proposals")
+            } | {"reported_tokens": tokens, "unreported_calls": unreported})
         print(json.dumps(report, ensure_ascii=False, indent=2),
               file=sys.stderr if exit_code in (1, 130) else sys.stdout)
         return exit_code

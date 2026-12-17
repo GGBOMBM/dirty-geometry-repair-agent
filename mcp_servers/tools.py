@@ -25,12 +25,33 @@ def cleanup(mesh: Mesh) -> Mesh:
     return Mesh(np.asarray(surface.vertices), np.asarray(surface.faces))
 
 
+class WindingConflict(ValueError):
+    pass
+
+
 def orient(mesh: Mesh) -> Mesh:
     surface = Trimesh(vertices=mesh.points, faces=mesh.faces.copy(), process=False)
     repair.fix_winding(surface)
     faces = np.asarray(surface.faces)
     if any(len(items) == 2 and items[0][1] == items[1][1] for items in edges(faces).values()):
-        raise ValueError("Surface has contradictory orientation constraints")
+        raise WindingConflict("Surface has contradictory orientation constraints")
+    return Mesh(mesh.points, faces)
+
+
+def orient_components(mesh: Mesh) -> Mesh:
+    """Reorient edge-connected components independently, keeping conflicting ones intact."""
+    incidence = edges(mesh.faces)
+    conflicts = {items[0][0] for items in incidence.values() if len(items) == 2 and items[0][1] == items[1][1]}
+    faces = mesh.faces.copy()
+    for group in face_components(incidence, range(len(faces))):
+        if conflicts.isdisjoint(group):
+            continue
+        used, remap = np.unique(faces[group], return_inverse=True)
+        try:
+            repaired = orient(Mesh(mesh.points[used], remap.reshape(-1, 3)))
+        except WindingConflict:
+            continue
+        faces[group] = used[repaired.faces]
     return Mesh(mesh.points, faces)
 
 
@@ -145,6 +166,7 @@ def manifold_union_components(mesh: Mesh) -> Mesh:
 TOOLS = {
     "cleanup": (cleanup, "trimesh"),
     "orient": (orient, "trimesh"),
+    "orient_components": (orient_components, "trimesh"),
     "remove_flaps": (remove_flaps, "numpy"),
     "fill_small_holes": (fill_small_holes, "trimesh"),
     "align_t_junction_seams": (align_t_junction_seams, "numpy"),

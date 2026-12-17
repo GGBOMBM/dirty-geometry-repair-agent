@@ -18,6 +18,9 @@ DEFAULT_NATIVE_DIR = Path(__file__).resolve().parents[1] / ".mesh-repair" / "nat
 MAGIC = b"mesh-repair-v1"
 PATCH_REBUILD = "cgal_rebuild_intersection_patch"
 PATCH_SEED_FACE = "cgal_patch_seed_face"
+# Match kMaxPairs in native/cgal_patch.cpp. The Python validator's pair count
+# is used to screen planner candidates before starting the native worker.
+PATCH_MAX_PAIRS = 4096
 PatchOptions = tuple[int, int] | tuple[int, int, int]
 
 
