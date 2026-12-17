@@ -171,3 +171,10 @@ python -m benchmarks.run --picks benchmarks/thingi10k/picks-near3.txt --meshes <
 - 合计 **1,825,915 token**（输入 1,753,793 + 输出 72,122）、278 次模型请求、5 分片墙钟约 14 分钟（结果逐例 `elapsed_s` 合计 3,115.5 s）。
 - 有趣数据：`52310` 在干净重跑中由 Planner 自主修到二档（6 次工具、176.7 秒、147,386 token）；18 个 accepted 都没有触发续批（`extra_calls` 基本没用到），说明当前瓶颈更多是 Planner 的“无可用动作”而非调用预算。
 - 结果文件：`logs/bench-clean20-20261218/results-*.jsonl`，运行日志 `logs/bench-clean20-20261218/*runs-*/`。
+
+
+## 2026-12-18 续跑两例失败者
+
+- `42327`（续自 `91e25202`）：**accepted 二档**——3 次工具、6 次模型调用、61,979 token、119.9 秒。
+- `39370`（续自 `060c5a41`）：第一次续跑把自交 12→**3**（最好状态 F4062、O0/NV0/R0/S3、水密），但用尽 24 次工具预算（43 次模型调用、518,169 token、967 秒）；第二次续跑（工具预算 16）没有继续改善（5 工具、27 次调用、274,250 token、464 秒），`cgal_rebuild_intersection_patch` 多次被拒、`cgal_remove_self_intersections` no_change，Planner 曾把 `voxel_rebuild` 提为“剩余批量兜底”，但没有产生执行节点，最终给出空计划。
+- 因此清空案例库后的 20 例成绩更新为 **19/20**；仅 `39370` 还差最后 3 对自交。
