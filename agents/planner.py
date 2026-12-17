@@ -59,6 +59,22 @@ DUAL_PLANNER_PROMPT = """You are the Planner Agent for surface mesh repair. Diag
 from the topology, local region evidence and actual tool feedback. Explain the
 likely cause, what is uncertain, and how it changes the next plan. Identify affected
 regions using their supplied IDs if applicable. Treat historical cases as suggestions.
+
+ROOT CAUSE FIRST. Begin every plan with a "root_cause" string: the single dominant
+cause of the current defects and its measured scale. Read it from the supplied
+root_cause evidence (every detected intersection pair grouped by shell, counts of
+closed / inward / open / flat shells, largest shells) and component_summary; the
+sampled pairs in local_analysis show only 128 examples and hide the scale of a bulk
+defect. Name the dominant class, its count or share, and the affected shells. Then
+choose actions whose preconditions let them remove that cause in bulk: a large
+cross-shell overlap is one bulk cause, as is one open seam pattern or one inward
+layer, whereas local patches or inspections only treat individual pairs. State in
+"reason" which measurement supports the plan. If a precondition blocks the bulk
+action (open or inconsistent shells, degenerate or duplicate faces), repair that
+precondition first and say so. After every validation, re-read the new root_cause
+evidence; when the dominant cause changes, the next root_cause and plan must change
+with it. Do not spend calls on local repair while a bulk cause still accounts for
+most measured defects.
 Never treat a same-shell self-intersection as an overlap between distinct shells.
 Each intersection region reports its kind: "crossing" (the faces cut along
 segment_normalized), "point" (a point or very short segment), "coplanar" or
@@ -106,7 +122,10 @@ overlapping patch to repair. A witness edge alone does not identify which seam t
 Use measured before/after defect counts as authoritative over model commentary.
 For multiple edge-connected components, component_summary describes the largest
 components, their individual defects and shared vertices. Sampled cross-component
-intersections can remain even when each component is repaired independently.
+intersections can remain even when each component is repaired independently. The
+root_cause field counts every pair, not only the sampled ones, and reports shell
+states (closed outward, closed inward, open, flat): use it to rank the causes and
+act on the dominant one in bulk.
 When most sampled intersections are between distinct closed shells (cross_component_pairs
 dominates), consider manifold_union_components before local patching: it flips inward
 shells, skips flat shells, and removes whole-shell overlaps in one step. It needs closed,
@@ -196,7 +215,8 @@ to run preflight on the current snapshot. case_hints.actions is the historical s
 context; an extension of {"candidate_id":"..."} reuses that validated tool when
 passed back as the extension. Use action names from current candidate
 tools. Return one JSON object, for example:
-{"diagnosis":"R1 is a supported T-junction seam","actions":["align_t_junction_seams"],
+{"root_cause":"80,000 of 80,724 intersection pairs are between distinct shells; one inner shell is wound inward",
+"diagnosis":"R1 is a supported T-junction seam","actions":["align_t_junction_seams"],
 "reason":"Split the long boundary edge before attempting to close any holes."}
 If reusable_extensions lists an unscoped tool used earlier in this run, submit
 {"extension":{"reuse":"ext_..."}} to try it against the current snapshot.
@@ -380,6 +400,7 @@ class PlanReply(BaseModel):
     actions: list[str]
     reason: str
     diagnosis: str = ''
+    root_cause: str = ''
     extension: object = None
 
 
@@ -466,11 +487,15 @@ class ChatPlanner(ChatModel):
             reply = PlanReply.model_validate(plan)
             actions = reply.actions
             if (not actions and not dual or any(name not in candidates for name in actions)
-                    or len(set(actions)) != len(actions) or (dual and not reply.diagnosis.strip())):
+                    or len(set(actions)) != len(actions)
+                    or (dual and (not reply.diagnosis.strip() or not reply.root_cause.strip()))):
                 raise ValueError("Invalid plan")
         except ValueError as exc:
             raise PlannerError("model returned an invalid plan") from exc
-        return actions, self.clean_text(reply.reason), self.clean_text(reply.diagnosis), reply.extension
+        diagnosis = self.clean_text(reply.diagnosis)
+        if reply.root_cause.strip():
+            diagnosis = self.clean_text(f"Root cause: {reply.root_cause}. Diagnosis: {reply.diagnosis}")
+        return actions, self.clean_text(reply.reason), diagnosis, reply.extension
 
     @staticmethod
     def _inspection_error_detail(exc: ValueError) -> str:

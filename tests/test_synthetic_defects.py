@@ -6,6 +6,7 @@ import numpy as np
 
 from geometry.localize import localize
 from geometry.mesh import Mesh, inspect
+from geometry.root_cause import root_cause_summary
 from geometry.synthetic import (
     DEFECT_FAMILIES,
     build_family,
@@ -172,6 +173,26 @@ class SyntheticOperatorTests(unittest.TestCase):
         faces = np.delete(closed.faces, len(closed.faces) - 1, axis=0)
         with self.assertRaisesRegex(ValueError, "closed, consistently wound"):
             manifold_union_components(Mesh(closed.points, faces))
+
+    def test_root_cause_summary_counts_every_pair_by_shell(self):
+        overlapping = build_family("overlapping_shells")
+        pairs = []
+        inspect(overlapping, intersection_evidence=lambda points, all_pairs: pairs.append(np.asarray(all_pairs)))
+        summary = root_cause_summary(overlapping, pairs[0], inspect(overlapping))
+        self.assertEqual(summary["dominant"], "cross_shell_overlap")
+        self.assertEqual(summary["intersection_pairs"]["same_shell"], 0)
+        self.assertEqual(summary["intersection_pairs"]["cross_shell"], summary["intersection_pairs"]["total"])
+        self.assertEqual(summary["shells"]["closed_outward"], 2)
+        self.assertGreater(summary["intersection_pairs"]["cross_shell_share"], 0.99)
+        self.assertEqual(summary["intersection_pairs"]["top_shell_pairs"][0]["shell_faces"], [12, 12])
+        inward = flip_faces(overlapping, list(range(12, 24)))
+        summary = root_cause_summary(inward, [], inspect(inward))
+        self.assertEqual(summary["shells"]["closed_inward"], 1)
+        self.assertIn("closed_inward", {item["state"] for item in summary["shells"]["largest"]})
+        hole = build_family("hole_removed_face")
+        self.assertEqual(root_cause_summary(hole, [], inspect(hole))["dominant"], "open_boundary")
+        self.assertEqual(root_cause_summary(build_family("clean"), [], inspect(build_family("clean")))["dominant"],
+                         "no_dominant_defect")
 
     def test_repeated_removal_stops_when_intersections_stop_falling(self):
         start = build_family("overlapping_shells")

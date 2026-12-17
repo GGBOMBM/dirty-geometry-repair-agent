@@ -118,7 +118,7 @@ class SourceToolTests(unittest.TestCase):
 
         def plan(_prompt, context):
             self.assertEqual(context["source_tool_environment"]["libraries"], "SciPy and Trimesh")
-            return {"actions": [], "diagnosis": "A missing triangular face", "reason": "Reconstruct the hull",
+            return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "A missing triangular face", "reason": "Reconstruct the hull",
                     "extension": proposal}
 
         def dispatch(_prompt, context):

@@ -78,7 +78,7 @@ class ToolExtensionTests(unittest.TestCase):
             self.assertEqual(context["extension_max_steps"], 5)
             self.assertTrue(set(ops) <= context["extension_operators"].keys())
             self.assertNotIn("occ_shape_fix", context["extension_operators"])
-            return {"actions": [], "diagnosis": "A shell with attached flaps, a missing face and winding conflicts",
+            return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "A shell with attached flaps, a missing face and winding conflicts",
                     "reason": "Remove flaps, orient the remaining faces and close the hole.", "extension": proposal}
 
         def dispatch(_prompt, context):
@@ -135,7 +135,7 @@ class ToolExtensionTests(unittest.TestCase):
             if feedback:
                 self.assertEqual(feedback[-1]['failure_code'], 'no_selected_patches')
             return {'actions': [], 'reason': 'Compose a patch-selection and retriangulation program',
-                    'diagnosis': 'An oblique patch overlaps itself', 'extension': proposal if feedback else first_program}
+                    'root_cause': 'Test scenario root cause', 'diagnosis': 'An oblique patch overlaps itself', 'extension': proposal if feedback else first_program}
 
         with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(':memory:')) as db:
             base = Path(directory)
@@ -174,7 +174,7 @@ class ToolExtensionTests(unittest.TestCase):
             contexts.append(context)
             expected = mesh.normalized()[mesh.faces[0, 0], 2]
             self.assertAlmostEqual(context['extension_evidence']['horizontal_overlap_patches'][0]['normalized_height'], expected)
-            reply = {'actions': [], 'reason': 'Assess the remaining defect', 'diagnosis': 'Overlapping roof'}
+            reply = {'actions': [], 'reason': 'Assess the remaining defect', 'root_cause': 'Test scenario root cause', 'diagnosis': 'Overlapping roof'}
             if len(contexts) == 2:
                 self.assertEqual(context['feedback'][-1]['status'], 'untried_supported_extension')
                 reply['extension'] = proposal
@@ -215,7 +215,7 @@ class ToolExtensionTests(unittest.TestCase):
                 raise PlannerError("model returned an invalid JSON response")
             if len(contexts) == 2:
                 return {"inspect": {"kind": "intersection"}}
-            return {"diagnosis": "Overlapping lowest horizontal cap", "actions": [],
+            return {"root_cause": "Test scenario root cause", "diagnosis": "Overlapping lowest horizontal cap", "actions": [],
                     "reason": "Use the evidence for the cap rim", "extension": proposal}
 
         with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
@@ -265,7 +265,7 @@ class ToolExtensionTests(unittest.TestCase):
                 if not context.get('observations'):
                     return {'inspect': {'kind': 'boundary'}}
                 self.assertEqual(context['observations'][0]['regions'][0]['kind'], 'boundary')
-                return {'diagnosis': 'Open triangular boundary', 'actions': ['fill_small_holes'],
+                return {'root_cause': 'Test scenario root cause', 'diagnosis': 'Open triangular boundary', 'actions': ['fill_small_holes'],
                         'reason': 'The inspection confirms a fillable loop'}
 
             with patch.object(planner, 'complete', side_effect=plan), patch.object(
@@ -359,7 +359,7 @@ class ToolExtensionTests(unittest.TestCase):
         def plan(_prompt, context):
             calls.append(context)
             proposal = bad if len(calls) == 1 else good
-            return {"actions": [], "diagnosis": "A narrow detached seam", "reason": "Weld the matching edges",
+            return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "A narrow detached seam", "reason": "Weld the matching edges",
                     "extension": proposal}
 
         def dispatch(_prompt, context):
@@ -403,7 +403,7 @@ class ToolExtensionTests(unittest.TestCase):
                     self.assertIn(recipe.name, hint["extension_recipes"])
                     self.assertEqual(hint["portable_actions"], [])
                     self.assertEqual(context["validated_tool_versions"], [])
-                    return {"actions": [], "diagnosis": "Similar seam", "reason": "Propose a seam repair independently",
+                    return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "Similar seam", "reason": "Propose a seam repair independently",
                             "extension": good}
 
                 with patch.object(planner, "complete", side_effect=replay_plan), patch.object(
@@ -442,7 +442,7 @@ class ToolExtensionTests(unittest.TestCase):
                     self.assertEqual(context["case_hints"][0]["run_id"], run.id)
                     released, = context["validated_tool_versions"]
                     self.assertEqual(released["candidate_id"], candidate["id"])
-                    return {"actions": [], "diagnosis": "Similar seam", "reason": "Reuse the released recipe",
+                    return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "Similar seam", "reason": "Reuse the released recipe",
                             "extension": released["extension"]}
 
                 released_run = RepairRun(journal, snapshots, 2, 3, 30, None, native_dir=base / "no-native",

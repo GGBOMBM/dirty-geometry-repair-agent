@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from agents.workflow import RESHAPING_TOLERANCE, Node, RepairRun
-from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
+from geometry.fidelity import DEFAULT_TOLERANCE, dropped_source_shells, surface_deviation
 from geometry.mesh import Mesh
 from mcp_servers.tools import fill_small_holes, manifold_union_components, orient
 from storage.journal import Journal
@@ -67,6 +67,14 @@ class DeviationTests(unittest.TestCase):
         self.assertGreater(report["agreement_max"], DEFAULT_TOLERANCE)
 
 
+class DroppedShellTests(unittest.TestCase):
+    def test_hidden_surface_from_union_is_not_a_dropped_shell(self):
+        crossing = Mesh(np.vstack((POINTS, POINTS + 0.2)), np.vstack((FACES, FACES + 4)))
+        merged = manifold_union_components(crossing)
+        self.assertEqual(dropped_source_shells(crossing, merged, tolerance=1e-4)["dropped_area_fraction"], 0)
+        self.assertGreater(dropped_source_shells(crossing, Mesh(POINTS, FACES), tolerance=1e-4)["dropped_area_fraction"], 0.2)
+
+
 class GateTests(unittest.TestCase):
     def run_engine(self, drifted, max_deviation):
         with tempfile.TemporaryDirectory() as directory:
@@ -100,6 +108,30 @@ class GateTests(unittest.TestCase):
     def test_a_preserving_repair_still_wins(self):
         _, winner, _, _ = self.run_engine(Mesh(POINTS, FACES), DEFAULT_TOLERANCE)
         self.assertIsNotNone(winner)
+
+    def test_dropping_a_whole_shell_does_not_win(self):
+        flipped = FACES.copy()
+        flipped[0] = flipped[0, ::-1]
+        source = Mesh(np.vstack((POINTS, POINTS + np.array([2.0, 0.0, 0.0]))),
+                      np.vstack((FACES, flipped + 4)))
+        kept = Mesh(POINTS, FACES)
+        with tempfile.TemporaryDirectory() as directory:
+            snapshots = Snapshots(Path(directory))
+            root = snapshots.save(source)
+            target = snapshots.save(kept)
+            with closing(sqlite3.connect(":memory:")) as db:
+                engine = RepairRun(Journal(db), snapshots, 2, 2, 5, "tetgen",
+                                   native_dir=Path(directory) / "no-native",
+                                   max_deviation=DEFAULT_TOLERANCE)
+
+                async def execute(action, artifact):
+                    return {"artifact": target, "version": engine.versions[action]}
+
+                engine.executor.execute = execute
+                winner, best = asyncio.run(engine.search(root, "dropped shell"))
+            self.assertIsNone(winner)
+            self.assertTrue(engine.within_fidelity(target))
+            self.assertGreater(engine.dropped_source_report(target, DEFAULT_TOLERANCE)["dropped_area_fraction"], 0.1)
 
 
 class ReshapingToleranceTests(unittest.TestCase):

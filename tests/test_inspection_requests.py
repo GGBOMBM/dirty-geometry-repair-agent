@@ -42,7 +42,7 @@ class InspectionRequestTests(unittest.TestCase):
         actions, reason, diagnosis, request = plan_request({
             "inspect": {"kind": "intersection"},
             "actions": [],
-            "diagnosis": "Need the crossing regions",
+            "root_cause": "Test scenario root cause", "diagnosis": "Need the crossing regions",
             "reason": "Look at the remaining pairs before choosing a repair.",
         })
         self.assertEqual((actions, reason, diagnosis), ([], "", ""))
@@ -153,7 +153,7 @@ class PlannerContextTests(unittest.TestCase):
 
         def plan(_prompt, context):
             contexts.append(dict(context))
-            return {"diagnosis": "Several crossing pairs", "actions": [], "reason": "Stop for the test"}
+            return {"root_cause": "Test scenario root cause", "diagnosis": "Several crossing pairs", "actions": [], "reason": "Stop for the test"}
 
         with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
             base = Path(directory)

@@ -21,6 +21,15 @@ DEFAULT_SAMPLES = 20_000
 # below this, while rounding vertices to 1/20 of the box already reaches 5e-4.
 DEFAULT_TOLERANCE = 1e-4
 
+# Source shells whose surface vanished from the result and lies outside the repaired
+# solid. A component union removes only hidden surface (inside the result), while a
+# silently dropped outer shell stays outside. Without this guard the one-sided
+# agreement score accepts such truncations (a real 42327 run kept 618 of 4626 faces
+# and was still accepted as tier 2). Small shells below MIN_DROPPED_SHELL_AREA are
+# ignored so ordinary debris/sliver clean-up is unaffected.
+DROPPED_SHELL_AREA_LIMIT = 0.02
+MIN_DROPPED_SHELL_AREA = 0.01
+
 
 def source_transform(source: Mesh):
     """The normalisation :meth:`Mesh.normalized` applies, reusable on other points."""
@@ -99,3 +108,58 @@ def surface_deviation(source: Mesh, repaired: Mesh, *, samples: int = DEFAULT_SA
         "symmetric_p99": float(np.percentile(combined, 99)),
         "agreement_max": agreement,
     }
+
+
+def dropped_source_shells(source: Mesh, repaired: Mesh, *, tolerance: float,
+                          samples: int = DEFAULT_SAMPLES) -> dict:
+    """Source shells that are absent from the result and outside the repaired solid.
+
+    A component union keeps every outer shell: what it removes lies inside the
+    repaired solid. A shell whose majority vanished outside the solid was dropped,
+    which a one-sided deviation score would accept. Shells smaller than
+    ``MIN_DROPPED_SHELL_AREA`` of the source area are ignored, and replacing an
+    overlapping patch keeps its shell (most of it still matches the result).
+    """
+    import igl
+
+    from .mesh import edges
+    from .topology import face_components
+
+    left_transform = source_transform(source)
+    left = Mesh(left_transform(source.points), source.faces)
+    right = Mesh(left_transform(repaired.points), repaired.faces)
+    faces = left.faces
+    triangles = left.points[faces]
+    areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
+    total = float(areas.sum())
+    if total <= 0 or not len(right.faces):
+        return {"status": "unavailable", "dropped_area_fraction": 0.0, "shells": []}
+    shells = []
+    for component in face_components(edges(faces), range(len(faces))):
+        component = np.asarray(sorted(component), dtype=np.int64)
+        fraction = float(areas[component].sum()) / total
+        if fraction < MIN_DROPPED_SHELL_AREA:
+            continue
+        shell = Mesh(left.points, faces[component])
+        points = sample_surface(shell, max(256, int(round(samples * fraction))), seed=17)
+        if not len(points):
+            continue
+        distances = _squared_distances(points, right)
+        removed = distances > tolerance
+        if not removed.any():
+            continue
+        covered = float((~removed).mean())
+        winding = np.asarray(igl.fast_winding_number(
+            right.points.astype(np.float64), right.faces.astype(np.int64), points[removed])).reshape(-1)
+        # Fraction of this shell's surface that is both away from the result surface and
+        # outside the repaired solid. Replacing an overlapping patch keeps the shell
+        # (most of it still in place); dropping a shell leaves the majority outside.
+        outside_fraction = float((np.abs(winding) < 0.5).sum()) / len(points)
+        if outside_fraction >= 0.5:
+            shells.append({"faces": int(len(component)), "area_fraction": round(fraction, 4),
+                           "covered_fraction": round(covered, 4),
+                           "outside_fraction": round(outside_fraction, 4)})
+    shells.sort(key=lambda item: -item["area_fraction"])
+    return {"status": "measured",
+            "dropped_area_fraction": round(float(sum(item["area_fraction"] for item in shells)), 5),
+            "shells": shells[:8]}

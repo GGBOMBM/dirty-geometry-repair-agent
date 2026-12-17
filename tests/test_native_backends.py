@@ -218,8 +218,8 @@ class NativeRecipeTests(unittest.TestCase):
             self.assertIn(PATCH_REBUILD, context["extension_operators"])
             if context["feedback"]:
                 self.assertIn("no intersecting faces", context["feedback"][-1]["reason"])
-                return {"actions": ["fill_small_holes"], "diagnosis": "Missing triangular face", "reason": "Fill loop"}
-            return {"actions": [], "diagnosis": "Test whether local reconstruction applies", "reason": "Probe local patch",
+                return {"actions": ["fill_small_holes"], "root_cause": "Test scenario root cause", "diagnosis": "Missing triangular face", "reason": "Fill loop"}
+            return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "Test whether local reconstruction applies", "reason": "Probe local patch",
                     "extension": {"steps": [{"op": PATCH_REBUILD, "rings": 1, "sharp_angle": 65}]}}
 
         with tempfile.TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:")) as db:
@@ -269,7 +269,7 @@ class NativeRecipeTests(unittest.TestCase):
         def plan(_prompt, context):
             self.assertIn(PATCH_REBUILD, context["candidate_tools"])
             self.assertTrue(context["extension_evidence"]["local_rebuild_seeds"])
-            return {"actions": [], "diagnosis": "Folded patch on an otherwise closed box",
+            return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "Folded patch on an otherwise closed box",
                     "reason": "Rebuild the folded patch and preserve the outline", "extension": proposal}
 
         def dispatch(_prompt, context):
@@ -321,7 +321,7 @@ class NativeRecipeTests(unittest.TestCase):
             evidence = context["extension_evidence"]["native_composition"]
             self.assertIn("nonmanifold_edges", evidence["blockers"])
             self.assertIn("occ_sew_faces", context["extension_operators"])
-            return {"actions": [], "diagnosis": "Duplicate face and detached seam",
+            return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "Duplicate face and detached seam",
                     "reason": "Deduplicate before sewing", "extension": proposal}
 
         def dispatch(_prompt, context):
@@ -363,7 +363,7 @@ class NativeRecipeTests(unittest.TestCase):
         def plan(_prompt, context):
             self.assertTrue(set(actions) <= context["candidate_tools"].keys())
             self.assertTrue(set(actions) <= context["extension_operators"].keys())
-            return {"actions": [], "diagnosis": "Exact border seam and a winding conflict",
+            return {"actions": [], "root_cause": "Test scenario root cause", "diagnosis": "Exact border seam and a winding conflict",
                     "reason": "Orient the crossing seam faces before stitching", "extension": proposal}
 
         def dispatch(_prompt, context):

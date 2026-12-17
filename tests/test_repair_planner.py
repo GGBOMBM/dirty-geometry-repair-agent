@@ -61,7 +61,7 @@ class PlannerTests(unittest.TestCase):
                 artifact = snapshots.save(Mesh(POINTS, FACES[:-1]))
                 failing_model, method = (planner, "make_plan") if failing_role == "planner" else (executor, "dispatch")
                 with patch.object(planner, "complete", return_value={
-                    "actions": ["fill_small_holes"], "diagnosis": "Open loop", "reason": "Patch the missing face",
+                    "actions": ["fill_small_holes"], "root_cause": "Test scenario root cause", "diagnosis": "Open loop", "reason": "Patch the missing face",
                 }), patch.object(failing_model, method, side_effect=PlannerError("model connection failed")) as failure:
                     winner, best = asyncio.run(run.search(artifact, "open tetrahedron"))
                 self.assertIsNone(winner)
@@ -76,11 +76,11 @@ class PlannerTests(unittest.TestCase):
     def test_dual_models_feedback_replans_after_unchanged_mcp_result(self):
         requests = []
         responses = [
-            {"diagnosis": "R1 is a small open boundary", "actions": ["cleanup"],
+            {"root_cause": "Test scenario root cause", "diagnosis": "R1 is a small open boundary", "actions": ["cleanup"],
              "reason": "Check whether cleanup removes the boundary defect."},
             {"action": "cleanup", "reason": "Try the authorized cleanup operation."},
             {"feedback": "Cleanup made no change; the closed triangular boundary still needs a patch."},
-            {"diagnosis": "R1 remains an open triangular loop", "actions": ["fill_small_holes"],
+            {"root_cause": "Test scenario root cause", "diagnosis": "R1 remains an open triangular loop", "actions": ["fill_small_holes"],
              "reason": "Use a local patch since cleanup did not weld the boundary."},
             {"action": "fill_small_holes", "reason": "The localized loop matches this tool."},
         ]

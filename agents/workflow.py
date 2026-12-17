@@ -17,12 +17,18 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
-from geometry.fidelity import DEFAULT_TOLERANCE, surface_deviation
+from geometry.fidelity import (
+    DEFAULT_TOLERANCE,
+    DROPPED_SHELL_AREA_LIMIT,
+    dropped_source_shells,
+    surface_deviation,
+)
 from geometry.localize import localize
 from geometry.mesh import INTERSECTION_SAMPLE_LIMIT, Diagnostics, inspect
 from geometry.neighborhood import verify_patch, zone_scope_summary
 from geometry.planar_caps import horizontal_patch_replacements, planar_cap_replacements
 from geometry.repair_evidence import intersection_partitions
+from geometry.root_cause import root_cause_summary
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
 from mcp_servers.extensions import (
@@ -251,6 +257,9 @@ class RepairRun:
         self.mesh_identities: dict[str, str] = {}
         self.tool_trial: dict | None = None
         self.deviations: dict[str, dict] = {}
+        self.root_causes: dict[str, dict] = {}
+        self.dropped_shells: dict[tuple[str, float], dict] = {}
+        self.dropped_shell_area_limit = DROPPED_SHELL_AREA_LIMIT
         # The tiers judge topology only, so a rebuild can reach tier 2 while no
         # longer describing the input. None disables the gate.
         self.max_deviation = max_deviation
@@ -273,11 +282,35 @@ class RepairRun:
             return True
         return report["agreement_max"] <= limit
 
+    def dropped_source_report(self, artifact: str, limit: float) -> dict:
+        """Source shells that vanished from this snapshot and are outside it."""
+        key = (artifact, limit)
+        if key not in self.dropped_shells:
+            try:
+                self.dropped_shells[key] = dropped_source_shells(
+                    self.snapshots.load(self.root_artifact), self.snapshots.load(artifact), tolerance=limit)
+            except Exception as exc:
+                self.dropped_shells[key] = {"status": "error", "error": type(exc).__name__,
+                                            "dropped_area_fraction": 0.0, "shells": []}
+        return self.dropped_shells[key]
+
     def acceptable(self, node: Node) -> bool:
-        """A snapshot counts only when it is both valid and still the same object."""
+        """A snapshot counts only when it is both valid and still the same object.
+
+        The one-sided agreement score lets a component union drop hidden interior
+        surface; this extra check rejects results that also dropped source shells
+        which are not inside the repaired solid.
+        """
         if node.tier < self.target:
             return False
-        return self.within_fidelity(node.artifact, self.fidelity_limit(node))
+        limit = self.fidelity_limit(node)
+        if not self.within_fidelity(node.artifact, limit):
+            return False
+        if limit is not None and self.root_artifact is not None and node.artifact != self.root_artifact:
+            report = self.dropped_source_report(node.artifact, limit)
+            if report.get("dropped_area_fraction", 0.0) > self.dropped_shell_area_limit:
+                return False
+        return True
 
     def fidelity_limit(self, node: Node) -> float | None:
         """The deviation this snapshot may have, given the action that produced it."""
@@ -294,14 +327,18 @@ class RepairRun:
         if artifact not in self.diagnostics:
             mesh = self.snapshots.load(artifact)
             pairs = []
+            evidence = []
 
             def measure_zones(points, all_pairs):
+                evidence.append(all_pairs)
                 if len(all_pairs) > INTERSECTION_SAMPLE_LIMIT:
                     self.intersection_zones[artifact] = intersection_partitions(points, mesh.faces, all_pairs)
 
             diagnostics = inspect(mesh, intersection_pairs=pairs,
                                   intersection_evidence=measure_zones if self.dual_agents else None)
             self.intersection_pairs[artifact] = pairs
+            if self.dual_agents and evidence:
+                self.root_causes[artifact] = root_cause_summary(mesh, evidence[0], diagnostics)
             tier, tetgen = diagnostics.tier, None
             if tier == 2 and self.target == 3:
                 tetgen = run_tetgen(mesh, self.tetgen, self.timeout)
@@ -1086,6 +1123,7 @@ class RepairRun:
             context = {
                 "target_tier": self.target, "snapshot_node": parent.id,
                 "geometry": parent.diagnostics.report(), "local_analysis": compact,
+                "root_cause": self.root_causes.get(parent.artifact),
                 "tetgen_status": tetgen["status"] if tetgen else None,
                 "remaining_tool_calls": self.budget - len(self.attempts),
                 "remaining_model_calls": self.call_limit("planner") - self.model_calls,
