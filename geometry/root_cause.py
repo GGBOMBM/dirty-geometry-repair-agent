@@ -92,6 +92,8 @@ def root_cause_summary(mesh: Mesh, pairs, diagnostics=None) -> dict:
     cross_mask = left != right
     cross, same = int(cross_mask.sum()), int((~cross_mask).sum())
     classified = cross + same
+    flat = np.array([info["state"] == "flat" for info in infos], dtype=bool)
+    flat_pairs = int((flat[left] | flat[right]).sum()) if classified else 0
     top = []
     if cross:
         keys = np.sort(np.stack((left[cross_mask], right[cross_mask]), axis=1), axis=1)
@@ -130,6 +132,9 @@ def root_cause_summary(mesh: Mesh, pairs, diagnostics=None) -> dict:
             summary += (f" A component union needs closed, consistently wound shells, but the largest open "
                         f"shells are {blockers}: close or split those boundaries (and resolve their winding) "
                         "first, or the overlap cannot be removed in bulk.")
+        if flat_pairs and flat_pairs / max(classified, 1) >= 0.25:
+            summary += (f" {flat_pairs} of {classified} classified pairs ({flat_pairs / classified:.1%}) involve "
+                        "flat shells; remove_flat_shells drops that sliver batch without touching the non-flat surface.")
     elif dominant == "same_shell_self_intersection":
         summary = (f"{same} of {total} intersection pairs ({1 - share:.1%}) are within a single shell "
                    f"({cross} cross-shell); a same-shell intersection is not an overlap between distinct shells.")
@@ -142,6 +147,7 @@ def root_cause_summary(mesh: Mesh, pairs, diagnostics=None) -> dict:
                    "inconsistent": counts["inconsistent"], "flat": counts["flat"],
                    "largest": largest, "largest_open": largest_open},
         "intersection_pairs": {"total": total, "cross_shell": cross, "same_shell": same,
-                               "cross_shell_share": round(share, 3), "top_shell_pairs": top},
+                               "cross_shell_share": round(share, 3), "flat_shell_pairs": flat_pairs,
+                               "top_shell_pairs": top},
         "summary": summary,
     }

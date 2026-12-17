@@ -30,6 +30,7 @@ from mcp_servers.tools import (
     orient,
     orient_components,
     orient_min_conflict,
+    remove_flat_shells,
 )
 
 DEFECT_FIELDS = ("open_edges", "reversed_edges", "nonmanifold_edges", "nonmanifold_vertices",
@@ -194,6 +195,29 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertEqual(root_cause_summary(build_family("clean"), [], inspect(build_family("clean")))["dominant"],
                          "no_dominant_defect")
 
+    def test_remove_flat_shells_drops_only_sliver_debris(self):
+        cube = build_family("clean")
+        base = len(cube.points)
+        triangle = np.array([[0.2, 0.2, 0.2], [0.24, 0.2, 0.2], [0.2, 0.24, 0.2]])
+        flat_points = np.vstack((triangle, triangle + [0.004, 0.0, 0.0]))
+        flat_faces = np.array([[base, base + 1, base + 2], [base, base + 2, base + 1],
+                               [base + 3, base + 4, base + 5], [base + 3, base + 5, base + 4]])
+        debris = Mesh(np.vstack((cube.points, flat_points)), np.vstack((cube.faces, flat_faces)))
+        self.assertGreater(inspect(debris).self_intersections, 0)
+        cleaned = remove_flat_shells(debris)
+        self.assertEqual(len(cleaned.faces), len(cube.faces))
+        self.assertEqual(inspect(cleaned).self_intersections, 0)
+        self.assertEqual(inspect(cleaned).tier, 2)
+        # flat-only sheet models are left untouched
+        sheets = build_family("crossing_sheets")
+        self.assertEqual(len(remove_flat_shells(sheets).faces), len(sheets.faces))
+        # a flat shell above 1% of the area is real surface and must stay
+        larger = np.array([[5.0, 0.0, 0.0], [5.7, 0.0, 0.0], [5.0, 0.9, 0.0]])
+        keep_points = np.vstack((cube.points, larger))
+        keep_faces = np.vstack((cube.faces, [[base, base + 1, base + 2], [base, base + 2, base + 1]]))
+        kept = remove_flat_shells(Mesh(keep_points, keep_faces))
+        self.assertEqual(len(kept.faces), len(cube.faces) + 2)
+
     def test_root_cause_names_open_shells_that_block_shell_union(self):
         overlapping = build_family("overlapping_shells")
         # open both cubes so the overlap remains but no closed shell exists
@@ -207,6 +231,19 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertEqual(summary["shells"]["largest_open"][0]["open_edges"], 3)
         self.assertIn("open shells", summary["summary"])
         self.assertIn("cannot be removed in bulk", summary["summary"])
+        cube_debris_faces = build_family("clean").faces
+        mesh = build_family("clean")
+        base = len(mesh.points)
+        tri = np.array([[0.2, 0.2, 0.2], [0.24, 0.2, 0.2], [0.2, 0.24, 0.2]])
+        pts = np.vstack((mesh.points, tri, tri + [0.004, 0.0, 0.0]))
+        extra = np.array([[base, base + 1, base + 2], [base, base + 2, base + 1],
+                          [base + 3, base + 4, base + 5], [base + 3, base + 5, base + 4]])
+        debris = Mesh(pts, np.vstack((cube_debris_faces, extra)))
+        pairs = []
+        inspect(debris, intersection_evidence=lambda points, all_pairs: pairs.append(np.asarray(all_pairs)))
+        summary = root_cause_summary(debris, pairs[0], inspect(debris))
+        self.assertGreater(summary["intersection_pairs"]["flat_shell_pairs"], 0)
+        self.assertIn("remove_flat_shells", summary["summary"])
 
     def test_repeated_removal_stops_when_intersections_stop_falling(self):
         start = build_family("overlapping_shells")

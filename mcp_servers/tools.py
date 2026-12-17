@@ -174,6 +174,59 @@ def remove_flaps(mesh: Mesh) -> Mesh:
     return Mesh(mesh.points, mesh.faces[keep])
 
 
+def remove_flat_shells(mesh: Mesh) -> Mesh:
+    """Drop flat sliver shells that sit among real (non-flat) surface.
+
+    Isolated two-sided flat strips are common leftovers of split CAD/scan layers. They
+    overlap each other and the solid and can account for most intersection pairs even
+    though they carry only a few percent of the area. A sliver shell is removed when it
+    is planar (zero thickness), its area is at most 1% of the total surface, and
+    non-flat shells own at least half of the area (so a flat sheet model is untouched).
+    The acceptance guard ignores disappeared source shells under 1% area, so this does
+    not weaken fidelity for the real object.
+    """
+    points = mesh.normalized()
+    faces = mesh.faces
+    if not len(faces):
+        return mesh
+    components = list(face_components(edges(faces), range(len(faces))))
+    if len(components) < 2:
+        return mesh
+    triangles = points[faces]
+    areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0],
+                                          triangles[:, 2] - triangles[:, 0]), axis=1)
+    total = float(areas.sum())
+    if total <= 0:
+        return mesh
+    span = max(float(np.ptp(points, axis=0).max()), 1e-300)
+    shells = []
+    non_flat_area = 0.0
+    for component in components:
+        group = np.asarray(sorted(component), dtype=np.int64)
+        vertices = np.unique(faces[group])
+        if len(vertices) <= 2:
+            flat = True
+        else:
+            centered = points[vertices] - points[vertices].mean(axis=0)
+            _, _, vectors = np.linalg.svd(centered, full_matrices=False)
+            flat = float(np.abs(centered @ vectors[-1]).max()) <= 1e-9 * span
+        area = float(areas[group].sum())
+        shells.append((group, flat, area))
+        if not flat:
+            non_flat_area += area
+    if non_flat_area < 0.5 * total:
+        return mesh
+    keep = np.ones(len(faces), dtype=bool)
+    removed = 0
+    for group, flat, area in shells:
+        if flat and 0 < area <= 0.01 * total:
+            keep[group] = False
+            removed += len(group)
+    if not removed:
+        return mesh
+    return Mesh(mesh.points, faces[keep])
+
+
 def manifold_merge(mesh: Mesh) -> Mesh:
     import manifold3d as m
 
@@ -260,6 +313,7 @@ TOOLS = {
     "fill_small_holes": (fill_small_holes, "trimesh"),
     "align_t_junction_seams": (align_t_junction_seams, "numpy"),
     "manifold_merge": (manifold_merge, "manifold3d"),
+    "remove_flat_shells": (remove_flat_shells, "numpy"),
     "manifold_union_components": (manifold_union_components, "manifold3d"),
 }
 

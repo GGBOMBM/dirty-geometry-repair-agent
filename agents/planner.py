@@ -28,6 +28,7 @@ TOOL_DESCRIPTIONS = {
     "remove_flaps": "Remove faces with two open edges attached to a nonmanifold edge.",
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
+    "remove_flat_shells": "Drop planar sliver shells (each at most 1% of the surface area) that overlap the object while non-flat shells own the surface. Does not touch flat sheet models.",
     "manifold_merge": "Try to convert the surface to a Manifold solid and return its surface.",
     **NATIVE_DESCRIPTIONS,
     "manifold_union_components": (
@@ -126,6 +127,9 @@ intersections can remain even when each component is repaired independently. The
 root_cause field counts every pair, not only the sampled ones, and reports shell
 states (closed outward, closed inward, open, flat): use it to rank the causes and
 act on the dominant one in bulk.
+Flat sliver shells are planar, low-area pieces that generate many intersection pairs among
+themselves and with the solid. When root_cause reports a large flat_shell_pairs count,
+remove_flat_shells removes that whole batch first; it leaves flat-only sheet models alone.
 When most sampled intersections are between distinct closed shells (cross_component_pairs
 dominates), consider manifold_union_components before local patching: it flips inward
 shells, skips flat shells, and removes whole-shell overlaps in one step. It needs closed,

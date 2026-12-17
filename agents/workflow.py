@@ -499,6 +499,9 @@ class RepairRun:
             actions.insert(actions.index("orient"), "orient_components")
         if analysis["seam_split_count"]:
             actions.insert(0, "align_t_junction_seams")
+        if analysis.get("face_components", 0) > 1:
+            index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
+            actions.insert(index, "remove_flat_shells")
         if analysis["cross_component_pairs"]:
             index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
             actions.insert(index, "manifold_union_components")

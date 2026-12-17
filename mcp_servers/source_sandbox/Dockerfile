@@ -19,6 +19,6 @@ RUN pip install --no-cache-dir 'numpy>=1.26' scipy 'meshio>=5.3,<6' 'shapely>=2,
 
 COPY mcp_servers/native/protocol.hpp mcp_servers/source_sandbox/runner.py /opt/mesh-source/
 ENV OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 HOME=/tmp
-ENV MESH_SOURCE_CPP_FLAGS="-I/usr/include/eigen3 -I/usr/include/opencascade -I/usr/local/include/geogram1 -lgmp -lmpfr -lgeogram -lTKShHealing -lTKMesh -lTKBool -lTKBO -lTKPrim -lTKTopAlgo -lTKGeomAlgo -lTKBRep -lTKG3d -lTKG2d -lTKGeomBase -lTKMath -lTKernel"
+ENV MESH_SOURCE_CPP_FLAGS="-I/usr/include/eigen3 -I/usr/include/opencascade -I/usr/local/include/geogram1 -lgmp -lmpfr -lgeogram -lTKShHealing -lTKMesh -lTKBool -lTKBO -lTKPrim -lTKTopAlgo -lTKGeomAlgo -lTKBRep -lTKG3d -lTKG2d -lTKGeomBase -lTKMath -lTKernel -lTKOffset"
 LABEL org.mesh-repair.source-tools="1" \
       org.mesh-repair.source-tools.libraries="Python: NumPy, SciPy, libigl, Trimesh, Manifold, meshio, Shapely, earcut, triangle, NetworkX. C++: CGAL, Geogram, OCCT modeling, Eigen (C++17)."
