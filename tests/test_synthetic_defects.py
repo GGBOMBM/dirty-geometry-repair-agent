@@ -194,6 +194,20 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertEqual(root_cause_summary(build_family("clean"), [], inspect(build_family("clean")))["dominant"],
                          "no_dominant_defect")
 
+    def test_root_cause_names_open_shells_that_block_shell_union(self):
+        overlapping = build_family("overlapping_shells")
+        # open both cubes so the overlap remains but no closed shell exists
+        open_shells = remove_faces(overlapping, [0, 12])
+        pairs = []
+        inspect(open_shells, intersection_evidence=lambda points, all_pairs: pairs.append(np.asarray(all_pairs)))
+        summary = root_cause_summary(open_shells, pairs[0], inspect(open_shells))
+        self.assertEqual(summary["dominant"], "cross_shell_overlap")
+        self.assertEqual(summary["shells"]["open"], 2)
+        self.assertEqual(summary["shells"]["closed_outward"], 0)
+        self.assertEqual(summary["shells"]["largest_open"][0]["open_edges"], 3)
+        self.assertIn("open shells", summary["summary"])
+        self.assertIn("cannot be removed in bulk", summary["summary"])
+
     def test_repeated_removal_stops_when_intersections_stop_falling(self):
         start = build_family("overlapping_shells")
         sequence = [build_family("crossing_sheets"), sphere(1), sphere(1)]
