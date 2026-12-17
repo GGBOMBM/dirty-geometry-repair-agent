@@ -1,0 +1,13 @@
+﻿新增 voxel_rebuild：按壳绕数体积重建闭合流形（重整形内核算子）
+
+- geometry/rebuild.py：对每个壳单独求 |广义绕数| 并求和（互相重叠的反向薄壳
+  不会互相抵消），在 48 网格上用 marching tetrahedra 抽取闭合流形；输出回到
+  原始坐标，去除退化/重复面。
+- 52310 当前最佳（737...节点21：O636/NV271/R21/S645）实测：29564 点、
+  59292 面、全缺陷 0、tier2；相对输入的 agreement 0.0343、symmetric 0.0436，
+  dropped_source_shells@5e-2 为 0 —— 在重整形限额 5e-2 内可接受。
+- mcp_servers/tools.py 注册（依赖 numpy）、Planner 工具描述/提示（表面闭合被
+  大开放壳阻塞时作为重整形后备）、扩展 OPERATORS、候选动作（tier<2 可尝试）、
+  RESHAPING_ACTIONS 加入 voxel_rebuild（允许 5e-2 重整形限额）。
+- 合成测试覆盖 cube/overlapping_shells 重建为二档、确定性；受影响 20 项测试
+  通过，Ruff 全仓通过。
