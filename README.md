@@ -128,6 +128,8 @@ Planner 可用 `{"extension":{"reuse":"ext_…"}}` 在当前快照重试本轮�
 
 密集自交的首轮分析会按空间统计完整的相交对。Planner 可选择一个分区用 `{"inspect":{"zone_id":"Z12","rings":2}}` 查看有限邻域，再自行决定是否编写带 `local_scope` 的源码工具。观察提供分区内部和跨界的相交对、可纳入的邻面、保护边、可移动的内点及代表性几何证据。绕向矛盾会给出共享边上的翻转约束冲突环。每个源码补片仍由 MCP 沙箱试跑，外围几何和整个输出网格独立复验。用 `--require-source-tools` 可在源码沙箱不可用时于模型请求前终止运行。
 
+在扩展提案里同时传入 `"local_scope":"patch_…"` 和 `"isolate_patch":true`，可让源码工具只接收紧凑的可编辑补片。观察中的 `isolated_face_ids` 和 `isolated_vertex_ids` 对应局部索引，锐边的入射面留在补片外。支持隔离能力的 CGAL Worker 也可在同样模式下试跑单步无种子的局部重建。回写要求接口顶点精确匹配，整体缺陷与表面偏差仍要独立复验。原生保护失败会区分开边、补片边界、锐边和越界修改的面。
+
 对于绕向一致、边界环唯一的重叠水平底面，Planner 可依据 `planar_base_caps` 提议 `retriangulate_planar_base`。该算子保留边界边、顶点坐标及面片总数，候选仍按原验收标准检查。规划时以工具运行前后的几何计数为准。Planner 遇到无效 JSON、模型连接失败或临时 HTTP 错误时，在调用预算内重试一次，并记录异常和重试决定。
 
 对于底面以上的重叠水平补片，ReAct Planner 会收到 `horizontal_overlap_patches` 中的面索引、高度和面片数量，可自行生成带 `retriangulate_horizontal_patch` 的工具配方。该算子有同样的几何保留约束，需要通过独立试跑才能进入候选工具列表。若当前快照已有匹配证据且 Planner 返回空计划，在预算允许时会收到一次重新评估提示。省钱模式仍只自动修复底面。

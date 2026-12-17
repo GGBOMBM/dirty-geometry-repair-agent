@@ -8,7 +8,7 @@ from mcp.server.fastmcp import FastMCP
 
 from storage.snapshots import Snapshots
 
-from .extensions import Recipe, native_registry
+from .extensions import IsolatedRecipe, Recipe, native_registry
 from .native_backend import DEFAULT_NATIVE_DIR
 from .source_tools import SourceRecipe, SourceSandbox
 from .surface_program import SurfaceProgramRejected
@@ -44,7 +44,10 @@ def main():
         try:
             # Only a step recipe can hold native workers; a surface program is a
             # different dataflow and takes just the mesh.
-            if isinstance(recipe, SourceRecipe):
+            if isinstance(recipe, IsolatedRecipe):
+                sandbox = SourceSandbox(SourceSandbox.docker_command(), args.source_image) if recipe.uses_source else None
+                output = recipe.apply(mesh, native, sandbox, args.native_timeout)
+            elif isinstance(recipe, SourceRecipe):
                 sandbox = SourceSandbox(SourceSandbox.docker_command(), args.source_image)
                 output = sandbox.run(recipe, mesh, args.native_timeout)
             elif isinstance(recipe, Recipe):

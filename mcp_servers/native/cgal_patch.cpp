@@ -57,7 +57,7 @@ static unsigned option(const char* value, unsigned minimum, unsigned maximum) {
 }
 
 static MeshData rebuild_patch(const MeshData& input, unsigned rings, unsigned sharp_angle,
-                              std::optional<unsigned> seed_face) {
+                              std::optional<unsigned> seed_face, bool isolated) {
     if (input.faces.size() > 100000) {
         throw std::runtime_error("Local reconstruction is limited to 100000 input faces");
     }
@@ -121,20 +121,21 @@ static MeshData rebuild_patch(const MeshData& input, unsigned rings, unsigned sh
         }
         fringe.swap(next);
     }
-    if (region.size() >= mesh.number_of_faces()
-        || region.size() > std::min<std::size_t>(4096, std::max<std::size_t>(16, mesh.number_of_faces() / 3))) {
+    if (!isolated && (region.size() >= mesh.number_of_faces()
+        || region.size() > std::min<std::size_t>(4096, std::max<std::size_t>(16, mesh.number_of_faces() / 3)))) {
         throw std::runtime_error("Intersection neighborhood is too large for bounded local reconstruction");
     }
 
     std::multiset<FaceKey> outside;
     for (auto face : mesh.faces()) {
-        if (!region.count(face)) {
+        if (!isolated && !region.count(face)) {
             outside.insert(face_key(mesh, face));
         }
     }
     auto sharp = mesh.add_property_map<Surface::Edge_index, bool>("e:sharp", false).first;
     PMP::detect_sharp_edges(mesh, static_cast<double>(sharp_angle), sharp);
-    std::set<EdgeKey> protected_edges;
+    constexpr unsigned kBorder = 1, kPerimeter = 2, kSharp = 4;
+    std::map<EdgeKey, unsigned> protected_edges;
     for (auto edge : mesh.edges()) {
         const auto left = mesh.halfedge(edge);
         const auto right = mesh.opposite(left);
@@ -147,8 +148,10 @@ static MeshData rebuild_patch(const MeshData& input, unsigned rings, unsigned sh
         const bool defect_fold = sharp[edge] && in_left && in_right
             && (intersecting.count(left_face) || intersecting.count(right_face))
             && PMP::compute_face_normal(left_face, mesh) * PMP::compute_face_normal(right_face, mesh) < -0.996194698;
-        if ((sharp[edge] && !defect_fold) || mesh.is_border(edge) || (in_left != in_right)) {
-            protected_edges.insert(edge_key(mesh, edge));
+        const unsigned protection = (mesh.is_border(edge) ? kBorder : 0)
+            | (!isolated && in_left != in_right ? kPerimeter : 0) | (sharp[edge] && !defect_fold ? kSharp : 0);
+        if (protection) {
+            protected_edges[edge_key(mesh, edge)] |= protection;
         }
     }
 
@@ -159,16 +162,9 @@ static MeshData rebuild_patch(const MeshData& input, unsigned rings, unsigned sh
     std::vector<std::pair<Surface::Face_index, Surface::Face_index>> remaining;
     PMP::self_intersections(mesh, std::back_inserter(remaining),
                             CGAL::parameters::maximum_number(static_cast<unsigned>(pairs.size())));
-    if (remaining.size() >= pairs.size()) {
-        throw std::runtime_error("CGAL local reconstruction did not reduce the intersection count");
-    }
     for (auto edge : mesh.edges()) {
         protected_edges.erase(edge_key(mesh, edge));
     }
-    if (!protected_edges.empty()) {
-        throw std::runtime_error("Local reconstruction changed a protected border or sharp edge");
-    }
-
     MeshData result;
     std::map<Surface::Vertex_index, std::size_t> indices;
     for (auto vertex : mesh.vertices()) {
@@ -187,19 +183,33 @@ static MeshData rebuild_patch(const MeshData& input, unsigned rings, unsigned sh
         }
         result.faces.push_back(triangle);
     }
-    if (!outside.empty()) {
-        throw std::runtime_error("Local reconstruction changed a face outside the selected neighborhood");
+    if (!protected_edges.empty() || !outside.empty()) {
+        std::size_t borders = 0, perimeter = 0, sharp_edges = 0;
+        for (const auto& entry : protected_edges) {
+            borders += (entry.second & kBorder) != 0;
+            perimeter += (entry.second & kPerimeter) != 0;
+            sharp_edges += (entry.second & kSharp) != 0;
+        }
+        throw std::runtime_error("Local reconstruction violated protection"
+            " (open_border=" + std::to_string(borders) + ", patch_perimeter=" + std::to_string(perimeter)
+            + ", sharp_edge=" + std::to_string(sharp_edges) + ", outside_faces=" + std::to_string(outside.size()) + ")");
+    }
+    if (remaining.size() >= pairs.size()) {
+        throw std::runtime_error("CGAL local reconstruction did not reduce the intersection count");
     }
     return result;
 }
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--capabilities") {
-        std::cout << "cgal_rebuild_intersection_patch cgal_patch_seed_face\n";
+        std::cout << "cgal_rebuild_intersection_patch cgal_patch_seed_face cgal_rebuild_isolated_patch\n";
         return 0;
     }
     try {
-        if ((argc != 2 && argc != 4 && argc != 5) || std::string(argv[1]) != "cgal_rebuild_intersection_patch") {
+        const std::string action = argc > 1 ? argv[1] : "";
+        const bool isolated = action == "cgal_rebuild_isolated_patch";
+        if ((argc != 2 && argc != 4 && argc != 5) || (!isolated && action != "cgal_rebuild_intersection_patch")
+            || (isolated && argc == 5)) {
             throw std::runtime_error("Expected local patch operation with optional rings, sharp angle and seed face");
         }
         const unsigned rings = argc >= 4 ? option(argv[2], 0, 3) : 2;
@@ -208,7 +218,11 @@ int main(int argc, char** argv) {
         if (argc == 5) {
             seed = option(argv[4], 0, 99999);
         }
-        write_mesh(rebuild_patch(read_mesh(), rings, angle, seed));
+        const auto input = read_mesh();
+        if (isolated && input.faces.size() > 48) {
+            throw std::runtime_error("Isolated reconstruction expects a compact patch of at most 48 faces");
+        }
+        write_mesh(rebuild_patch(input, rings, angle, seed, isolated));
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -10,7 +10,7 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from mcp_servers.extensions import Recipe
+from mcp_servers.extensions import IsolatedRecipe, Recipe
 from mcp_servers.native_backend import DEFAULT_NATIVE_DIR
 from mcp_servers.source_tools import SourceRecipe
 from mcp_servers.surface_program import SurfaceProgram
@@ -212,13 +212,14 @@ class ExecutionAgent:
             raise RuntimeError(str(response.content))
         return response.structuredContent
 
-    async def probe_extension(self, recipe: Recipe | SurfaceProgram | SourceRecipe, artifact: str, *,
+    async def probe_extension(self, recipe: Recipe | SurfaceProgram | SourceRecipe | IsolatedRecipe, artifact: str, *,
                               source_image: str | None = None) -> dict:
-        timeout = max(.1, self.timeout - 7) if isinstance(recipe, SourceRecipe) else self.native_timeout
+        uses_source = isinstance(recipe, SourceRecipe) or isinstance(recipe, IsolatedRecipe) and recipe.uses_source
+        timeout = max(.1, self.timeout - 7) if uses_source else self.native_timeout
         options = ['--native-dir', str(self.native_dir), '--native-timeout', str(timeout),
                    *(['--native-wsl', self.native_wsl] if self.native_wsl else [])]
         payload = json.dumps(recipe.payload())
-        if isinstance(recipe, SourceRecipe):
+        if uses_source:
             if source_image is None:
                 raise ValueError("Source extension requires a sandbox image")
             with tempfile.TemporaryDirectory() as directory:

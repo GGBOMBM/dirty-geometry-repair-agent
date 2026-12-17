@@ -2,7 +2,7 @@
 
 import json
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from importlib.metadata import version
 from typing import Annotated, Literal
@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from scipy.spatial import cKDTree
 
 from geometry.mesh import Mesh, edges, inspect
+from geometry.neighborhood import MAX_PATCH_FACES, repair_isolated_patch
 from geometry.planar_caps import retriangulate_horizontal_patch, retriangulate_planar_base
 from geometry.topology import face_components
 
@@ -19,12 +20,13 @@ from .native_backend import (
     DEFAULT_NATIVE_DIR,
     NATIVE_ACTIONS,
     NATIVE_DESCRIPTIONS,
+    PATCH_ISOLATED,
     PATCH_REBUILD,
     PATCH_SEED_FACE,
     PatchOptions,
     discover_native,
 )
-from .source_tools import SourceRecipe
+from .source_tools import SourceRecipe, SourceSandbox
 from .surface_program import SurfaceProgram
 from .tools import TOOLS, tool_versions
 
@@ -157,6 +159,11 @@ class RecipeInput(BaseModel):
                      Field(min_length=1, max_length=MAX_STEPS)]
 
 
+class IsolatedScope(BaseModel):
+    model_config = ConfigDict(strict=True, extra='forbid')
+    face_ids: Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=1, max_length=MAX_PATCH_FACES)]
+
+
 @dataclass(frozen=True)
 class Recipe:
     steps: tuple[tuple[str, float | PatchOptions | None], ...]
@@ -165,7 +172,12 @@ class Recipe:
 
     @classmethod
     def parse(cls, proposal: object, native: dict | None = None, *,
-              source_image: str | None = None) -> "Recipe | SurfaceProgram | SourceRecipe":
+              source_image: str | None = None) -> "Recipe | SurfaceProgram | SourceRecipe | IsolatedRecipe":
+        if isinstance(proposal, dict) and "isolated_scope" in proposal:
+            scope = IsolatedScope.model_validate(proposal["isolated_scope"])
+            payload = {key: value for key, value in proposal.items() if key != "isolated_scope"}
+            inner = cls.parse(payload, native, source_image=source_image)
+            return IsolatedRecipe.bind(scope, inner, native)
         if isinstance(proposal, dict) and 'source_tool' in proposal:
             return SourceRecipe.parse(proposal, source_image)
         if isinstance(proposal, dict) and 'program' in proposal:
@@ -252,3 +264,44 @@ class Recipe:
             if face_losses is not None and len(mesh.faces) < before_faces:
                 face_losses[op] = before_faces - len(mesh.faces)
         return mesh
+
+
+@dataclass(frozen=True)
+class IsolatedRecipe:
+    inner: Recipe | SourceRecipe
+    face_ids: tuple[int, ...]
+    name: str
+    version: str
+
+    @classmethod
+    def bind(cls, scope: IsolatedScope, inner, native: dict | None):
+        face_ids = tuple(sorted(set(scope.face_ids)))
+        if len(face_ids) != len(scope.face_ids):
+            raise ValueError("Isolated repair requires distinct editable faces")
+        if not isinstance(inner, SourceRecipe):
+            if (not isinstance(inner, Recipe) or len(inner.steps) != 1
+                    or inner.steps[0][0] != PATCH_REBUILD or len(inner.steps[0][1]) != 2):
+                raise ValueError("Isolated repair accepts source code or one unseeded CGAL local reconstruction step")
+            worker, _ = (native if native is not None else native_registry())[PATCH_REBUILD]
+            if PATCH_ISOLATED not in getattr(worker, "capabilities", ()):
+                raise ValueError("The installed CGAL patch worker does not support isolated reconstruction")
+        digest = sha256(json.dumps(["isolated-v1", inner.version, face_ids]).encode()).hexdigest()
+        return cls(inner, face_ids, f"ext_{digest[:20]}", f"isolated-v1:{digest}")
+
+    @property
+    def uses_source(self) -> bool:
+        return isinstance(self.inner, SourceRecipe)
+
+    def payload(self) -> dict:
+        return {**self.inner.payload(), "isolated_scope": {"face_ids": list(self.face_ids)}}
+
+    def apply(self, mesh: Mesh, native: dict, sandbox: SourceSandbox | None, timeout: float) -> Mesh:
+        if isinstance(self.inner, SourceRecipe):
+            if sandbox is None:
+                raise ValueError("Isolated source repair requires a configured source sandbox")
+            return repair_isolated_patch(mesh, self.face_ids, lambda local: sandbox.run(self.inner, local, timeout),
+                                         allow_indexed_interface=True)
+        worker, _ = native[PATCH_REBUILD]
+        isolated = replace(worker, action=PATCH_ISOLATED)
+        options = self.inner.steps[0][1]
+        return repair_isolated_patch(mesh, self.face_ids, lambda local: isolated(local, patch_options=options))

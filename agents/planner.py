@@ -77,6 +77,26 @@ available within a bounded patch. The observation gives editable faces, a bounde
 interior vertices. It gives measured contact dimension and overlap area for
 representative coplanar pairs. Choose your own local repair and supply its source code with that
 local_scope. Keep all exterior faces, vertex indexing and protected edges intact.
+Set "isolate_patch":true beside "local_scope" to run your generated source on only the
+editable compact patch. Use isolated_face_ids and isolated_vertex_ids to map local
+indices to the snapshot. Faces incident to measured sharp edges are left outside
+the editable input. The controller stitches back the exact interface and validates
+the whole mesh. When isolated_native_patch_available is true, you can instead
+propose one unseeded cgal_rebuild_intersection_patch step with isolate_patch:true.
+Its pair limit is then applied to that compact input. Intersections with fixed
+surfaces outside it still count in the final validation. Use isolated_intersections
+to determine whether both sides of any detected crossing remain after freezing.
+If isolated_native_blockers is nonempty, select a different scope for native
+reconstruction. A disconnected fan can appear after extracting a subset even
+when the original surface is manifold. A source tool may instead handle that
+compact input. With coincident interface vertices, keep their original compact
+indices and coordinates exactly, including retaining their incident faces at
+the interface. Otherwise use a different scope or a scoped tool on the full mesh.
+Read protection_conflicts after reconstruction. A patch_perimeter or outside_faces
+failure warrants inspecting a different seed or enclosing the affected faces in a
+larger valid scope. For sharp_edge failures, keep those incident faces frozen or
+design a source tool that works on the editable side of the feature. Open borders
+remain protected by the native worker.
 For winding_cycles, the listed edge and face cycle witness inconsistent flip
 constraints. Inspect the edge or adjacent faces to decide which geometric seam or
 overlapping patch to repair. A witness edge alone does not identify which seam to cut.

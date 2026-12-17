@@ -25,13 +25,23 @@ from geometry.planar_caps import horizontal_patch_replacements, planar_cap_repla
 from geometry.repair_evidence import intersection_partitions
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
-from mcp_servers.extensions import MAX_STEPS, MAX_TOLERANCE, NATIVE_OPERATORS, OPERATORS, Recipe, boundary_matches
+from mcp_servers.extensions import (
+    MAX_STEPS,
+    MAX_TOLERANCE,
+    NATIVE_OPERATORS,
+    OPERATORS,
+    IsolatedRecipe,
+    Recipe,
+    boundary_matches,
+)
 from mcp_servers.native_backend import (
     DEFAULT_NATIVE_DIR,
+    PATCH_ISOLATED,
     PATCH_MAX_PAIRS,
     PATCH_REBUILD,
     PATCH_SEED_FACE,
     discover_native,
+    patch_protection_counts,
 )
 from mcp_servers.source_tools import MAX_SOURCE, MAX_SOURCE_PURPOSE, SourceRecipe, SourceSandbox
 from mcp_servers.surface_program import PROGRAM_FAILURES, PROGRAM_OPERATORS, SurfaceProgram
@@ -886,6 +896,15 @@ class RepairRun:
             details["attempt"] = self.extension_proposals
             local_scope = None
             patch = None
+            isolated = False
+            if isinstance(proposal, dict):
+                if "isolated_scope" in proposal:
+                    raise ValueError("Only the controller can bind isolated face IDs")
+                if "isolate_patch" in proposal:
+                    isolated = proposal["isolate_patch"]
+                    if type(isolated) is not bool:
+                        raise ValueError("isolate_patch must be a boolean")
+                    proposal = {key: value for key, value in proposal.items() if key != "isolate_patch"}
             if isinstance(proposal, dict) and "local_scope" in proposal:
                 local_scope = proposal["local_scope"]
                 if isinstance(local_scope, str):
@@ -895,8 +914,18 @@ class RepairRun:
                 details["local_scope"] = local_scope
                 proposal = {key: value for key, value in proposal.items() if key != "local_scope"}
             proposal = self.resolve_reuse(proposal, parent)
+            if isolated:
+                if patch is None:
+                    raise ValueError("Isolated repair needs an observed local_scope on this snapshot")
+                if not patch.get("isolated_face_ids"):
+                    raise ValueError("No editable faces remain in this scope after freezing sharp-edge incident faces")
+                proposal = {**proposal, "isolated_scope": {"face_ids": patch["isolated_face_ids"]}}
             recipe = Recipe.parse(proposal, self.native_registry, source_image=self.source_image)
             details.update({"action": recipe.name, **recipe.payload(), "version": recipe.version})
+            uses_source = isinstance(recipe, SourceRecipe) or isinstance(recipe, IsolatedRecipe) and recipe.uses_source
+            if isinstance(recipe, IsolatedRecipe) and not uses_source and (blockers := patch["isolated_native_blockers"]):
+                details["isolated_native_blockers"] = blockers
+                raise ValueError("Isolated CGAL input blockers: " + ", ".join(blockers))
             if isinstance(recipe, Recipe):
                 op, options = recipe.steps[0]
                 if op == PATCH_REBUILD and parent.diagnostics.self_intersections > PATCH_MAX_PAIRS:
@@ -918,7 +947,7 @@ class RepairRun:
             if self.seen_tool(*key, recipe.version):
                 raise ValueError("This version of the recipe was already used on the snapshot")
             self.probed_extensions.add(key)
-            if isinstance(recipe, SourceRecipe):
+            if uses_source:
                 result = await self.executor.probe_extension(recipe, parent.artifact, source_image=self.source_image)
             else:
                 result = await self.executor.probe_extension(recipe, parent.artifact)
@@ -955,14 +984,14 @@ class RepairRun:
             contains_shape_fix = isinstance(recipe, Recipe) and any(op == "occ_shape_fix" for op, _ in recipe.steps)
             union_loss = face_losses.get("manifold_union_components", 0)
             check_equivalence = contains_shape_fix or bool(face_losses.get("manifold_merge"))
-            if isinstance(recipe, SourceRecipe):
+            if uses_source or isinstance(recipe, IsolatedRecipe):
                 deviation = await asyncio.to_thread(
                     surface_deviation, self.snapshots.load(parent.artifact), self.snapshots.load(output)
                 )
                 details["probe_fidelity"] = deviation
                 limit = self.max_deviation if self.max_deviation is not None else DEFAULT_TOLERANCE
                 if deviation.get("status") != "measured" or deviation["agreement_max"] > limit:
-                    raise ValueError("Source extension exceeded the surface fidelity limit")
+                    raise ValueError("Source or isolated extension exceeded the surface fidelity limit")
                 equivalent_surface = deviation["symmetric_max"] <= limit
             if after.faces < parent.diagnostics.faces and (check_equivalence or union_loss):
                 deviation = await asyncio.to_thread(
@@ -1000,6 +1029,8 @@ class RepairRun:
                 raise
             reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
             rejected = {**details, "status": "extension_rejected", "reason": reason}
+            if protection := patch_protection_counts(reason):
+                rejected["protection_conflicts"] = protection
             feedback = rejected.copy()
             if "source_tool" in feedback:
                 feedback["source_tool"] = {key: value for key, value in feedback["source_tool"].items() if key != "code"}
@@ -1130,6 +1161,8 @@ class RepairRun:
                     }
                 patch_tool = self.native_tools.get(PATCH_REBUILD)
                 if patch_tool:
+                    if PATCH_ISOLATED in patch_tool.capabilities:
+                        evidence["isolated_native_patch_available"] = True
                     blockers = [name for name in ("nonmanifold_edges", "nonmanifold_vertices", "reversed_edges",
                                                   "duplicate_faces", "degenerate_faces") if getattr(d, name)]
                     if d.self_intersections > PATCH_MAX_PAIRS:
@@ -1375,6 +1408,8 @@ class RepairRun:
                     "achieved_tier": result.tier if result is not None else parent.tier}
         if detail:
             feedback["error_detail"] = detail
+            if protection := patch_protection_counts(detail):
+                feedback["protection_conflicts"] = protection
         if result is not None:
             feedback["measured_changes"] = {
                 name: feedback["after"][name] - feedback["before"][name] for name in DEFECTS

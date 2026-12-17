@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 from geometry.mesh import Diagnostics
-from mcp_servers.extensions import Recipe
+from mcp_servers.extensions import IsolatedRecipe, Recipe
 from mcp_servers.source_tools import SourceRecipe
 from mcp_servers.surface_program import SurfaceProgram
 
@@ -35,7 +35,7 @@ def released_entry(candidate) -> dict:
 
 @dataclass(frozen=True)
 class StagedExtension:
-    recipe: Recipe | SurfaceProgram | SourceRecipe
+    recipe: Recipe | SurfaceProgram | SourceRecipe | IsolatedRecipe
     output: str
     probe_ms: int
     after: Diagnostics
@@ -44,7 +44,7 @@ class StagedExtension:
 
     def description(self) -> dict:
         recipe = self.recipe
-        payload = recipe.description() if isinstance(recipe, SourceRecipe) else recipe.payload()
+        payload = compact_extension(recipe.payload())
         if self.local_scope:
             payload = {**payload, "local_scope": self.local_scope}
         if self.intermediate:

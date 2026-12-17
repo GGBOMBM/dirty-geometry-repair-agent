@@ -5,7 +5,7 @@ from collections import Counter
 import numpy as np
 
 from .fidelity import DEFAULT_TOLERANCE, source_transform
-from .mesh import Mesh, edges
+from .mesh import Mesh, edges, inspect
 from .seams import surface_incidence
 from .topology import components
 
@@ -58,9 +58,34 @@ def neighborhood(mesh: Mesh, pairs, face_ids, edge, rings: int, *, bounded_halo:
         if len(adjacent) != 2 or perimeter or sharp:
             junction_edges.append({"edge": key, "incidence": len(adjacent), "local_faces": local,
                                    "outside_faces": len(adjacent) - len(local),
-                                   "protected": perimeter or sharp})
+                                   "protected": perimeter or sharp, "sharp": sharp})
+    frozen = {face for edge in junction_edges if edge["sharp"] for face in edge["local_faces"]}
+    editable = sorted(selected - frozen)
+    isolated = mesh.faces[editable]
+    used, remap = np.unique(isolated, return_inverse=True)
+    blockers = []
+    isolated_pairs = 0
+    if editable:
+        compact = Mesh(mesh.points[used], remap.reshape(-1, 3))
+        diagnostics = inspect(compact)
+        isolated_pairs = diagnostics.self_intersections
+        blockers.extend(key for key in ("reversed_edges", "nonmanifold_edges", "nonmanifold_vertices",
+                                        "duplicate_faces", "degenerate_faces") if getattr(diagnostics, key))
+        outside = np.ones(len(mesh.faces), dtype=bool)
+        outside[editable] = False
+        interface = np.intersect1d(np.unique(mesh.faces[outside]), used)
+        keys = Counter(map(tuple, compact.points))
+        if any(keys[tuple(mesh.points[v])] != 1 for v in interface):
+            blockers.append("coincident_interface_vertices")
+        if not isolated_pairs:
+            blockers.append("no_intersections_inside_isolated_patch")
+    else:
+        blockers.append("no_editable_faces")
     return {"face_ids": ids, "faces": mesh.faces[ids].tolist(), "edges": junction_edges,
             "rings": actual_rings,
+            "isolated_face_ids": editable, "isolated_vertex_ids": used.tolist(), "isolated_intersections": isolated_pairs,
+            "isolated_native_blockers": blockers,
+            "frozen_sharp_face_count": len(frozen),
             "face_groups_across_manifold_edges": components(ids, links), "protected_edges": protected,
             "sampled_intersections": [list(pair) for pair in pairs if selected.intersection(pair)]}
 
@@ -89,8 +114,57 @@ def zone_scope_summary(mesh, zones):
         patch = zone_neighborhood(mesh, zone, 2, points=points, incidence=incidence)
         summary.append({**zone, "available_halo_rings": patch["rings"],
                         "bounded_patch_faces": len(patch["face_ids"]),
+                        "isolated_editable_faces": len(patch["isolated_face_ids"]),
+                        "isolated_intersections": patch["isolated_intersections"],
+                        "isolated_native_blockers": patch["isolated_native_blockers"],
                         "interior_vertex_count": len(patch["interior_vertex_candidates"])})
     return summary
+
+
+def repair_isolated_patch(mesh: Mesh, face_ids: tuple[int, ...], repair, *,
+                          allow_indexed_interface: bool = False) -> Mesh:
+    """Pass only the editable faces to a worker and reconnect the fixed interface."""
+    ids = np.asarray(face_ids, dtype=int)
+    if (not len(ids) or len(ids) > MAX_PATCH_FACES or len(np.unique(ids)) != len(ids)
+            or ids.min() < 0 or ids.max() >= len(mesh.faces)):
+        raise ValueError("Isolated repair requires distinct editable faces on the input snapshot")
+    exterior = np.ones(len(mesh.faces), dtype=bool)
+    exterior[ids] = False
+    outside = mesh.faces[exterior]
+    used, remap = np.unique(mesh.faces[ids], return_inverse=True)
+    compact = Mesh(mesh.points[used], remap.reshape(-1, 3))
+    interface = set(np.intersect1d(np.unique(outside), used).tolist())
+    original_keys = Counter(map(tuple, compact.points))
+    indexed_interface = any(original_keys[tuple(mesh.points[v])] != 1 for v in interface)
+    if indexed_interface and not allow_indexed_interface:
+        raise ValueError("Isolated repair has coincident vertices on its exterior interface")
+    result = repair(compact)
+    if np.array_equal(result.points, compact.points) and np.array_equal(result.faces, compact.faces):
+        return mesh
+    output_vertices = set(np.unique(result.faces).tolist())
+    output_keys = Counter(map(tuple, result.points[sorted(output_vertices)]))
+    fixed = {int(np.searchsorted(used, v)): v for v in interface} if indexed_interface else {}
+    if indexed_interface:
+        if any(i not in output_vertices or not np.array_equal(result.points[i], mesh.points[v])
+               for i, v in fixed.items()):
+            raise ValueError("Isolated source repair must preserve the indices and positions of coincident interface vertices")
+    elif any(output_keys[tuple(mesh.points[v])] != 1 for v in interface):
+        raise ValueError("Isolated repair moved, removed or duplicated a fixed interface vertex")
+    original = {tuple(mesh.points[v]): int(v) for v in used if original_keys[tuple(mesh.points[v])] == 1}
+    mapping = np.empty(len(result.points), dtype=int)
+    extra = []
+    for index, point in enumerate(result.points):
+        key = tuple(point)
+        match = original.get(key)
+        if index in fixed:
+            mapping[index] = fixed[index]
+        elif match is not None and output_keys[key] == 1:
+            mapping[index] = match
+        else:
+            mapping[index] = len(mesh.points) + len(extra)
+            extra.append(point)
+    points = np.vstack((mesh.points, extra)) if extra else mesh.points
+    return Mesh(points, np.vstack((outside, mapping[result.faces])))
 
 
 def verify_patch(before: Mesh, after: Mesh, patch: dict) -> None:

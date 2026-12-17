@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import re
 import shutil
 import subprocess
 import sys
@@ -18,10 +19,20 @@ DEFAULT_NATIVE_DIR = Path(__file__).resolve().parents[1] / ".mesh-repair" / "nat
 MAGIC = b"mesh-repair-v1"
 PATCH_REBUILD = "cgal_rebuild_intersection_patch"
 PATCH_SEED_FACE = "cgal_patch_seed_face"
+PATCH_ISOLATED = "cgal_rebuild_isolated_patch"
 # Match kMaxPairs in native/cgal_patch.cpp. The Python validator's pair count
 # is used to screen planner candidates before starting the native worker.
 PATCH_MAX_PAIRS = 4096
 PatchOptions = tuple[int, int] | tuple[int, int, int]
+
+
+def patch_protection_counts(message: str) -> dict[str, int]:
+    match = re.search(
+        r"Local reconstruction violated protection \(open_border=(\d+), patch_perimeter=(\d+), "
+        r"sharp_edge=(\d+), outside_faces=(\d+)\)", message,
+    )
+    return dict(zip(("open_border", "patch_perimeter", "sharp_edge", "outside_faces"),
+                    map(int, match.groups()), strict=True)) if match else {}
 
 
 @dataclass(frozen=True)
@@ -64,8 +75,8 @@ NATIVE_SPECS = {
         "Checks sharp edges and the patch perimeter and rejects changes outside the region. "
         "A recipe can set rings (0–3, default 2) and sharp_angle (20–80 degrees, default 60). "
         "Requires a consistently oriented edge-manifold input without reversed, nonmanifold, "
-        "duplicate or degenerate faces. Without seed_face it rejects more than 4096 intersection "
-        "pairs; a seed_face must be a sampled intersecting face (see local_rebuild_seeds), and "
+        "duplicate or degenerate faces. Its input is limited to 4096 intersection "
+        "pairs even with a seed_face. A seed_face must be a sampled intersecting face, and "
         "the step is rejected unless reconstruction reduces the intersection count and leaves "
         "protected borders and sharp edges unchanged.",
         requires_advertisement=True,
