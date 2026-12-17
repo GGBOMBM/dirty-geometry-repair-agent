@@ -32,8 +32,9 @@ TOOL_DESCRIPTIONS = {
     **NATIVE_DESCRIPTIONS,
     "manifold_union_components": (
         "Union the closed shells of a multi-component mesh into one solid. Inward-wound shells are "
-        "flipped, flat and open shells are skipped. Use when most intersections are between "
-        "distinct closed shells; hidden interior surfaces are dropped in one step."
+        "flipped and flat shells skipped; open or inconsistently wound shells are an error, so clean "
+        "up or close seams first. Use when most intersections are between distinct closed shells; "
+        "hidden interior surfaces are dropped in one step."
     ),
 }
 
@@ -108,9 +109,10 @@ components, their individual defects and shared vertices. Sampled cross-componen
 intersections can remain even when each component is repaired independently.
 When most sampled intersections are between distinct closed shells (cross_component_pairs
 dominates), consider manifold_union_components before local patching: it flips inward
-shells, skips flat or open shells, and removes whole-shell overlaps in one step. The
-remaining defects (open edges, degenerate faces, residual pairs) are ordinary clean-up
-candidates after the union.
+shells, skips flat shells, and removes whole-shell overlaps in one step. It needs closed,
+consistently wound shells, so clean up degenerate/duplicate faces or close seams first if
+it reports an open shell. The remaining defects (open edges, degenerate faces, residual
+pairs) are ordinary clean-up candidates after the union.
 Zero open edges rules out boundary filling as a response to residual intersections.
 Orient can clear winding conflicts while leaving self-intersections unchanged.
 When orient reports contradictory constraints, orient_min_conflict still reduces the

@@ -147,7 +147,7 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertEqual(inspect(repaired).reversed_edges, 0)
         self.assertEqual(inspect(repaired).tier, 2)
 
-    def test_union_flips_inward_shells_and_skips_flat_or_open_shells(self):
+    def test_union_flips_inward_shells_and_skips_flat_shells(self):
         overlapping = build_family("overlapping_shells")
         self.assertGreater(inspect(overlapping).self_intersections, 0)
         self.assertEqual(components(overlapping), 2)
@@ -156,7 +156,7 @@ class SyntheticOperatorTests(unittest.TestCase):
         union = manifold_union_components(inward)
         self.assertEqual(inspect(union).tier, 2)
         self.assertEqual(components(union), 1)
-        # an open triangle and a zero-volume doubled flat shell are skipped
+        # a zero-volume doubled flat shell and a single flat triangle are skipped
         base = len(inward.points)
         extra_points = np.array([[5.0, 0.0, 0.0], [6.0, 0.0, 0.0], [5.0, 1.0, 0.0]])
         mixed = Mesh(np.vstack((inward.points, extra_points)),
@@ -166,6 +166,12 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertEqual(inspect(with_flat).tier, 2)
         self.assertEqual(inspect(with_flat).self_intersections, inspect(union).self_intersections)
         self.assertEqual(len(with_flat.faces), len(union.faces))
+
+    def test_union_rejects_an_open_nonflat_shell_instead_of_dropping_it(self):
+        closed = build_family("two_shells")
+        faces = np.delete(closed.faces, len(closed.faces) - 1, axis=0)
+        with self.assertRaisesRegex(ValueError, "closed, consistently wound"):
+            manifold_union_components(Mesh(closed.points, faces))
 
     def test_repeated_removal_stops_when_intersections_stop_falling(self):
         start = build_family("overlapping_shells")

@@ -64,8 +64,8 @@ OPERATORS = {
     "The step input must be a manifold the Manifold library accepts; nonmanifold junctions are rejected.",
     "manifold_union_components": (
         "Union the closed shells of a multi-component mesh into one solid. Inward-wound shells are "
-        "flipped, flat and open shells are skipped; requires observed intersections between distinct "
-        "shells and evidence that they should represent the same solid."
+        "flipped and flat shells skipped; open or inconsistently wound shells are rejected. Requires "
+        "observed intersections between distinct shells and evidence that they represent one solid."
     ),
     "retriangulate_planar_base": (
         "Replace overlapping triangles of a horizontal lowest-plane cap with a simple, verified rim. "

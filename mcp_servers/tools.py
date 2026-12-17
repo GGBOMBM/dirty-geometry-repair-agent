@@ -191,41 +191,57 @@ def manifold_union_components(mesh: Mesh) -> Mesh:
     """Union the closed shells of a multi-component mesh into one solid.
 
     Real models showed that most "self-intersections" can be between separate closed
-    shells of one object, not local folds: hundreds of pairs at once. Unions remove
+    shells of one object, not local folds: hundreds of pairs at once.  Unions remove
     those whole overlaps in one step and drop hidden interior surface (accepted when
-    the remaining surface lies on the input).  Per component:
+    the remaining surface lies on the input).  Before the closure test, degenerate and
+    exact duplicate faces are dropped because they distort per-shell edge incidence.
+    Then per shell:
 
-    * open or inconsistently wound components cannot bound a solid and are skipped;
-    * flat (near zero volume) shells are skipped;
-    * inward-wound shells (negative signed volume) are flipped outward first;
-    * components Manifold rejects are skipped.
+    * a flat shell (zero thickness) cannot bound a solid and is skipped;
+    * a non-flat open or inconsistently wound shell is an error, not silently dropped:
+      the caller must clean it up or close its seams first;
+    * an inward-wound shell (negative signed volume) is flipped outward;
+    * a shell Manifold rejects is an error.
 
-    The remaining solids are added together.  Skipped components are not in the
-    result, so the caller still owns the fidelity check.
+    The remaining solids are added together.
     """
     import manifold3d as m
 
-    incidence = edges(mesh.faces)
     normalized = mesh.normalized()
+    valid = ~degenerate_mask(normalized, mesh.faces)
+    faces = mesh.faces[valid]
+    keys = np.sort(faces, axis=1)
+    _, keep = np.unique(keys, axis=0, return_index=True)
+    faces = faces[np.sort(keep)]
+    span = max(float(np.ptp(normalized, axis=0).max()), 1e-300)
     solids = []
-    for component in face_components(incidence, range(len(mesh.faces))):
+    for component in face_components(edges(faces), range(len(faces))):
         group = np.asarray(sorted(component), dtype=np.int64)
-        faces = mesh.faces[group]
-        local = edges(faces)
+        shell = faces[group]
+        points = normalized[np.unique(shell)]
+        if len(points) <= 2:
+            continue  # a few collinear points cannot bound a solid
+        centered = points - points.mean(axis=0)
+        _, _, vectors = np.linalg.svd(centered, full_matrices=False)
+        if float(np.abs(centered @ vectors[-1]).max()) <= 1e-9 * span:
+            continue  # flat shell, zero thickness
+        local = edges(shell)
         if any(len(items) != 2 or items[0][1] == items[1][1] for items in local.values()):
-            continue
-        triangles = normalized[faces]
+            raise ValueError(
+                f"Component union requires closed, consistently wound shells; a shell of {len(shell)} "
+                "faces is open or non-manifold (clean up degenerate/duplicate faces or close seams first)")
+        triangles = normalized[shell]
         signed = float(np.einsum("ij,ij->", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2])) / 6.0)
         if abs(signed) <= 1e-12:
             continue
         if signed < 0:
-            faces = faces[:, ::-1]
-        used, remap = np.unique(faces, return_inverse=True)
-        faces = remap.reshape(-1, 3)
+            shell = shell[:, ::-1]
+        used, remap = np.unique(shell, return_inverse=True)
+        shell = remap.reshape(-1, 3)
         solid = m.Manifold(m.Mesh64(np.ascontiguousarray(mesh.points[used], dtype=np.float64),
-                                    np.ascontiguousarray(faces, dtype=np.uint64)))
+                                    np.ascontiguousarray(shell, dtype=np.uint64)))
         if solid.status() != m.Error.NoError or solid.is_empty():
-            continue
+            raise ValueError(f"Manifold rejected a shell of {len(shell)} faces: {solid.status()}")
         solids.append(solid)
     if len(solids) < 2:
         raise ValueError("Union requires at least two closed shells")
@@ -234,7 +250,6 @@ def manifold_union_components(mesh: Mesh) -> Mesh:
         raise ValueError(f"Manifold union failed: {result.status()}")
     output = result.to_mesh64()
     return Mesh(output.vert_properties[:, :3], output.tri_verts)
-
 
 TOOLS = {
     "cleanup": (cleanup, "trimesh"),
