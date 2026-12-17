@@ -32,6 +32,7 @@ from mcp_servers.tools import (
     orient_components,
     orient_min_conflict,
     remove_flat_shells,
+    voxel_rebuild,
 )
 
 DEFECT_FIELDS = ("open_edges", "reversed_edges", "nonmanifold_edges", "nonmanifold_vertices",
@@ -195,6 +196,18 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertEqual(root_cause_summary(hole, [], inspect(hole))["dominant"], "open_boundary")
         self.assertEqual(root_cause_summary(build_family("clean"), [], inspect(build_family("clean")))["dominant"],
                          "no_dominant_defect")
+
+    def test_voxel_rebuild_returns_a_closed_manifold(self):
+        cube = build_family("clean")
+        rebuilt = voxel_rebuild(cube)
+        d = inspect(rebuilt)
+        self.assertEqual(d.tier, 2)
+        self.assertEqual(d.open_edges, 0)
+        self.assertEqual(d.self_intersections, 0)
+        self.assertEqual(inspect(voxel_rebuild(build_family("overlapping_shells"))).tier, 2)
+        again = voxel_rebuild(cube)
+        np.testing.assert_allclose(again.points, rebuilt.points)
+        np.testing.assert_array_equal(again.faces, rebuilt.faces)
 
     def test_close_boundary_loops_caps_simple_loops_and_leaves_bad_ones(self):
         hole = build_family("hole_removed_face")

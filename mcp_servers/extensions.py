@@ -65,6 +65,7 @@ OPERATORS = {
         "Drop planar sliver shells (each at most 1% of the surface area) that overlap the object "
         "while non-flat shells own the surface; flat sheet models are left untouched."
     ),
+    "voxel_rebuild": "Resample the surface from a per-shell winding field into a closed manifold; reshapes geometry.",
     "manifold_merge": "Convert a candidate to a Manifold solid after resolving blockers with other steps. "
     "The step input must be a manifold the Manifold library accepts; nonmanifold junctions are rejected.",
     "manifold_union_components": (

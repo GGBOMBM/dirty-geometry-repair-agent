@@ -8,6 +8,7 @@ from trimesh import Trimesh, repair
 
 from geometry.localize import boundary_regions, is_small_hole
 from geometry.mesh import Mesh, degenerate_mask, edges
+from geometry.rebuild import voxel_rebuild
 from geometry.seams import find_seam_splits, surface_incidence
 from geometry.topology import face_components
 
@@ -422,6 +423,7 @@ TOOLS = {
     "manifold_merge": (manifold_merge, "manifold3d"),
     "remove_flat_shells": (remove_flat_shells, "numpy"),
     "manifold_union_components": (manifold_union_components, "manifold3d"),
+    "voxel_rebuild": (voxel_rebuild, "numpy"),
 }
 
 

@@ -28,6 +28,7 @@ TOOL_DESCRIPTIONS = {
     "remove_flaps": "Remove faces with two open edges attached to a nonmanifold edge.",
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
     "close_boundary_loops": "Cap every simple, consistently wound boundary loop of any length with a planar patch; branched, coincident or winding-inconsistent loops are left untouched.",
+    "voxel_rebuild": "Resample the surface from a per-shell winding field into a closed, consistently oriented manifold (reshapes the geometry; for open or inconsistently wound shells that surface-level tools cannot close).",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
     "remove_flat_shells": "Drop planar sliver shells (each at most 1% of the surface area) that overlap the object while non-flat shells own the surface. Does not touch flat sheet models.",
     "manifold_merge": "Try to convert the surface to a Manifold solid and return its surface.",
@@ -209,7 +210,10 @@ environment. When root_cause is dominated by one bulk structure (for example a
 large open shell with hundreds of boundary edges, or a shell with inconsistent
 winding), local scopes cannot change it: a global source tool on the whole mesh
 (C++ with CGAL, Geogram or OCCT, or Python) is allowed and is the right plan when
-the installed operators cannot address that structure. State the bulk target and
+the installed operators cannot address that structure. If surface-level closure is
+blocked (for example by a large winding-inconsistent open shell), voxel_rebuild is a
+reshaping fallback that resamples the surface into a closed manifold and is judged
+against the reshaping deviation limit. State the bulk target and
 the expected measured effect in reason; preflight validates it like any other trial. Put the implementation only in
 {"extension":{"source_tool":{"language":"python","code":"...","purpose":"..."}}}.
 For Python define repair(points, faces) returning (points, faces) as NumPy arrays,

@@ -81,7 +81,7 @@ REGION_ATTEMPTS = 2
 # self-intersection repair needs a looser bound than a tool that only reconnects what
 # was already there. Measured on print models: 2.5e-6 when the overlap is shallow,
 # 4.2e-2 when it is deep.
-RESHAPING_ACTIONS = frozenset({"cgal_remove_self_intersections"})
+RESHAPING_ACTIONS = frozenset({"cgal_remove_self_intersections", "voxel_rebuild"})
 RESHAPING_TOLERANCE = 5e-2
 
 # A trial probe may discard at most this fraction of the snapshot's triangles.
@@ -165,6 +165,8 @@ class PlanningAgent:
             actions.append("manifold_merge")
         if d.open_edges:
             actions.append("close_boundary_loops")
+        if d.tier < 2:
+            actions.append("voxel_rebuild")
         return actions
 
     def priority(self, node: Node) -> tuple:
