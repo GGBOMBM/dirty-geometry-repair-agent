@@ -27,6 +27,7 @@ TOOL_DESCRIPTIONS = {
     "orient_min_conflict": "Flip faces to minimize conflicting shared-edge winding constraints; never fails on contradictory constraints.",
     "remove_flaps": "Remove faces with two open edges attached to a nonmanifold edge.",
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
+    "close_boundary_loops": "Cap every simple, consistently wound boundary loop of any length with a planar patch; branched, coincident or winding-inconsistent loops are left untouched.",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
     "remove_flat_shells": "Drop planar sliver shells (each at most 1% of the surface area) that overlap the object while non-flat shells own the surface. Does not touch flat sheet models.",
     "manifold_merge": "Try to convert the surface to a Manifold solid and return its surface.",

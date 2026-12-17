@@ -143,6 +143,112 @@ def align_t_junction_seams(mesh: Mesh) -> Mesh:
     return Mesh(mesh.points, result)
 
 
+def close_boundary_loops(mesh: Mesh) -> Mesh:
+    """Cap every simple, consistently wound boundary loop, whatever its length.
+
+    ``fill_small_holes`` caps 3-4 vertex loops only and CGAL hole filling is all-or-nothing
+    (one unusable loop rejects the whole call). This operator caps each usable loop on its
+    own with a planar projection + earcut; branched loops, loops with coincident border
+    edges and loops whose boundary directions are inconsistent are left untouched so no
+    new winding conflict is introduced. Added caps keep the existing surface, so the
+    one-sided acceptance agreement is unaffected.
+    """
+    import mapbox_earcut
+
+    points = mesh.normalized()
+    faces = mesh.faces
+    if not len(faces):
+        return mesh
+    incidence = edges(faces)
+    adjacency = defaultdict(set)
+    for (a, b), items in incidence.items():
+        if len(items) == 1:
+            adjacency[a].add(b)
+            adjacency[b].add(a)
+    seen = set()
+    caps = []
+    for start in sorted(adjacency):
+        if start in seen:
+            continue
+        stack, component = [start], []
+        seen.add(start)
+        while stack:
+            vertex = stack.pop()
+            component.append(vertex)
+            for neighbour in adjacency[vertex]:
+                if neighbour not in seen:
+                    seen.add(neighbour)
+                    stack.append(neighbour)
+        if len(component) < 3 or any(len(adjacency[v]) != 2 for v in component):
+            continue
+        loop = [component[0]]
+        previous, current = None, component[0]
+        while True:
+            following = next(v for v in adjacency[current] if v != previous)
+            if following == loop[0]:
+                break
+            loop.append(following)
+            previous, current = current, following
+        if len(loop) != len(component):
+            continue
+        forward = []
+        for index in range(len(loop)):
+            a, b = loop[index], loop[(index + 1) % len(loop)]
+            key = (a, b) if a < b else (b, a)
+            direction = incidence[key][0][1]
+            forward.append(direction if a < b else not direction)
+        if not (all(forward) or not any(forward)):
+            continue
+        loop_points = points[loop]
+        normal = np.zeros(3)
+        for index in range(len(loop)):
+            a, b = loop_points[index], loop_points[(index + 1) % len(loop)]
+            normal += np.array([(a[1] - b[1]) * (a[2] + b[2]), (a[2] - b[2]) * (a[0] + b[0]),
+                                (a[0] - b[0]) * (a[1] + b[1])])
+        length = float(np.linalg.norm(normal))
+        if length <= 1e-12:
+            continue
+        normal /= length
+        span = max(float(np.ptp(points, axis=0).max()), 1e-300)
+        if float(np.abs((loop_points - loop_points[0]) @ normal).max()) > 1e-6 * span:
+            continue  # a non-planar loop would fold a projected cap; leave it for a seam/closure kernel
+        loop_edges = {tuple(sorted((loop[i], loop[(i + 1) % len(loop)]))) for i in range(len(loop))}
+        existing = {tuple(sorted((int(a), int(b)))) for a, b in edges(faces)}
+        axis = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u = np.cross(normal, axis)
+        u /= np.linalg.norm(u)
+        w = np.cross(normal, u)
+        local = loop_points - loop_points[0]
+        coordinates = np.column_stack((local @ u, local @ w)).astype(np.float64)
+        try:
+            triangles = mapbox_earcut.triangulate_float64(
+                coordinates, np.array([len(loop)], dtype=np.uint32)).reshape(-1, 3)
+        except (ValueError, RuntimeError):
+            continue
+        if not len(triangles):
+            continue
+        cap_edges = set()
+        valid = True
+        for triangle in triangles:
+            for i in range(3):
+                edge = tuple(sorted((loop[int(triangle[i])], loop[int(triangle[(i + 1) % 3])])))
+                if edge not in loop_edges and edge in existing:
+                    valid = False
+                    break
+                cap_edges.add(edge)
+            if not valid:
+                break
+        if not valid:
+            continue  # the cap would reuse an interior edge and create a nonmanifold edge
+        reverse = all(forward)
+        for triangle in triangles:
+            patch = [loop[index] for index in triangle]
+            caps.append(patch[::-1] if reverse else patch)
+    if not caps:
+        return mesh
+    return Mesh(mesh.points, np.vstack((faces, np.asarray(caps, dtype=np.int64))))
+
+
 def fill_small_holes(mesh: Mesh) -> Mesh:
     valid = ~degenerate_mask(mesh.normalized(), mesh.faces)
     incidence = edges(mesh.faces[valid])
@@ -311,6 +417,7 @@ TOOLS = {
     "orient_min_conflict": (orient_min_conflict, "numpy"),
     "remove_flaps": (remove_flaps, "numpy"),
     "fill_small_holes": (fill_small_holes, "trimesh"),
+    "close_boundary_loops": (close_boundary_loops, "numpy"),
     "align_t_junction_seams": (align_t_junction_seams, "numpy"),
     "manifold_merge": (manifold_merge, "manifold3d"),
     "remove_flat_shells": (remove_flat_shells, "numpy"),

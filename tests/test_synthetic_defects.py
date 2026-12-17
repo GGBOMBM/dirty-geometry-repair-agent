@@ -25,6 +25,7 @@ from mcp_servers.native_backend import _repeat_remove_self_intersections
 from mcp_servers.tools import (
     WindingConflict,
     cleanup,
+    close_boundary_loops,
     fill_small_holes,
     manifold_union_components,
     orient,
@@ -194,6 +195,18 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertEqual(root_cause_summary(hole, [], inspect(hole))["dominant"], "open_boundary")
         self.assertEqual(root_cause_summary(build_family("clean"), [], inspect(build_family("clean")))["dominant"],
                          "no_dominant_defect")
+
+    def test_close_boundary_loops_caps_simple_loops_and_leaves_bad_ones(self):
+        hole = build_family("hole_removed_face")
+        self.assertEqual(inspect(hole).open_edges, 3)
+        closed = close_boundary_loops(hole)
+        self.assertEqual(inspect(closed).open_edges, 0)
+        self.assertEqual(inspect(closed).tier, 2)
+        self.assertEqual(len(closed.faces), len(hole.faces) + 1)
+        mobius = build_family("mobius")
+        same = close_boundary_loops(mobius)
+        self.assertEqual(len(same.faces), len(mobius.faces))
+        self.assertEqual(inspect(same).open_edges, inspect(mobius).open_edges)
 
     def test_remove_flat_shells_drops_only_sliver_debris(self):
         cube = build_family("clean")

@@ -531,6 +531,8 @@ class RepairRun:
         # Native tools act before the general Manifold fallback.
         index = actions.index("manifold_merge") if "manifold_merge" in actions else len(actions)
         actions[index:index] = [name for name in native if name in self.native_tools]
+        if d.open_edges:
+            actions.append("close_boundary_loops")
         return actions
 
     def frontier_priority(self, node: Node) -> tuple:
