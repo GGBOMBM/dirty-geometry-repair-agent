@@ -161,3 +161,13 @@ python -m benchmarks.run --picks benchmarks/thingi10k/picks-near3.txt --meshes <
 ## 与当前验收器的关系
 
 上表产生于 `surface-v2-libigl` 验收器。2026-12-15 起 `Diagnostics` 增加 `nonmanifold_vertices`，二档要求边与顶点都可流形，验收器版本升为 `surface-v3-libigl`。旧结果不自动失效（它记录的是当时的档位），但新配置重跑或复用旧案例前需要按新验收器复验；旧案例库中的 `surface-v2-libigl` 记录不会进入新的检索。
+
+
+## 清空案例库后的 20 例全量重跑（2026-12-18）
+
+- 清空默认案例库 `logs/repair.sqlite3` 的 `cases` / `case_profiles` / `case_embeddings`（备份 `logs/repair.sqlite3.backup-before-clear-20261218`）；`[rag]` 与案例检索接入保持开启（本轮各分片使用新 store，库为空 → 不会命中历史案例，接受后保存新案例）。
+- 配置：Planner / Executor 各 `max_calls = 50`、`extra_calls = 10`、`extra_grants = 5`（续批 5 次 × 10 轮）、`stall_calls = 0`、`extension_budget = 10`、源码镜像 `mesh-repair-source:full-evolution`、RAG 启用（BGE-M3）；工具预算 24；5 分片。
+- 结果：**18/20 accepted（二档）**，`needs_review` 2 例：**39370**（最佳只剩 S=12，闭合流形；尝试 bulk `cgal_remove_self_intersections` 未继续）与 **42327**（最佳 O=6、退化面 2、S=1）。两例都**没有用完预算**（分别 18 / 14 次模型调用，续批 0 次），是 Planner 后续没有给出可执行动作后结束。
+- 合计 **1,825,915 token**（输入 1,753,793 + 输出 72,122）、278 次模型请求、5 分片墙钟约 14 分钟（结果逐例 `elapsed_s` 合计 3,115.5 s）。
+- 有趣数据：`52310` 在干净重跑中由 Planner 自主修到二档（6 次工具、176.7 秒、147,386 token）；18 个 accepted 都没有触发续批（`extra_calls` 基本没用到），说明当前瓶颈更多是 Planner 的“无可用动作”而非调用预算。
+- 结果文件：`logs/bench-clean20-20261218/results-*.jsonl`，运行日志 `logs/bench-clean20-20261218/*runs-*/`。
