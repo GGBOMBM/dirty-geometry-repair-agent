@@ -119,6 +119,8 @@ def dropped_source_shells(source: Mesh, repaired: Mesh, *, tolerance: float,
     which a one-sided deviation score would accept. Shells smaller than
     ``MIN_DROPPED_SHELL_AREA`` of the source area are ignored, and replacing an
     overlapping patch keeps its shell (most of it still matches the result).
+    ``lost_outside_fraction`` sums the away-and-outside part of every shell, so a
+    partially lost surface (detail cut away while the shell survives) is visible too.
     """
     import igl
 
@@ -133,8 +135,10 @@ def dropped_source_shells(source: Mesh, repaired: Mesh, *, tolerance: float,
     areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
     total = float(areas.sum())
     if total <= 0 or not len(right.faces):
-        return {"status": "unavailable", "dropped_area_fraction": 0.0, "shells": []}
+        return {"status": "unavailable", "dropped_area_fraction": 0.0,
+                "lost_outside_fraction": 0.0, "shells": []}
     shells = []
+    lost_outside = 0.0
     for component in face_components(edges(faces), range(len(faces))):
         component = np.asarray(sorted(component), dtype=np.int64)
         fraction = float(areas[component].sum()) / total
@@ -155,6 +159,11 @@ def dropped_source_shells(source: Mesh, repaired: Mesh, *, tolerance: float,
         # outside the repaired solid. Replacing an overlapping patch keeps the shell
         # (most of it still in place); dropping a shell leaves the majority outside.
         outside_fraction = float((np.abs(winding) < 0.5).sum()) / len(points)
+        # Even when the shell mostly survives, losing a sizable patch of its surface
+        # (far from the result and outside the repaired solid) is a detail loss, not a
+        # repair. ``dropped_area_fraction`` stays whole-shell; this accumulates the
+        # partial loss over all shells so the gate can reject it too.
+        lost_outside += outside_fraction * fraction
         if outside_fraction >= 0.5:
             shells.append({"faces": int(len(component)), "area_fraction": round(fraction, 4),
                            "covered_fraction": round(covered, 4),
@@ -162,4 +171,5 @@ def dropped_source_shells(source: Mesh, repaired: Mesh, *, tolerance: float,
     shells.sort(key=lambda item: -item["area_fraction"])
     return {"status": "measured",
             "dropped_area_fraction": round(float(sum(item["area_fraction"] for item in shells)), 5),
+            "lost_outside_fraction": round(float(lost_outside), 5),
             "shells": shells[:8]}

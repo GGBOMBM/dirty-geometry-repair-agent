@@ -74,6 +74,23 @@ class DroppedShellTests(unittest.TestCase):
         self.assertEqual(dropped_source_shells(crossing, merged, tolerance=1e-4)["dropped_area_fraction"], 0)
         self.assertGreater(dropped_source_shells(crossing, Mesh(POINTS, FACES), tolerance=1e-4)["dropped_area_fraction"], 0.2)
 
+    def test_a_partially_lost_shell_is_seen(self):
+        # Indenting one side of a cube keeps the shell but removes a visible patch of
+        # the original surface. The whole-shell metric stays zero; the outside-loss
+        # metric must still report it so the gate can reject the result.
+        corners = np.array([[x, y, z] for x in (0.0, 1.0) for y in (0.0, 1.0) for z in (0.0, 1.0)])
+        faces = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                          [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+
+        def cube(top):
+            points = corners.copy()
+            points[points[:, 2] > 0.5, 2] = top
+            return Mesh(points, faces)
+
+        report = dropped_source_shells(cube(1.0), cube(0.6), tolerance=1e-4)
+        self.assertEqual(report["dropped_area_fraction"], 0.0)
+        self.assertGreater(report["lost_outside_fraction"], 0.1)
+
 
 class GateTests(unittest.TestCase):
     def run_engine(self, drifted, max_deviation):

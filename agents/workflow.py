@@ -298,7 +298,8 @@ class RepairRun:
                     self.snapshots.load(self.root_artifact), self.snapshots.load(artifact), tolerance=limit)
             except Exception as exc:
                 self.dropped_shells[key] = {"status": "error", "error": type(exc).__name__,
-                                            "dropped_area_fraction": 0.0, "shells": []}
+                                            "dropped_area_fraction": 0.0,
+                                            "lost_outside_fraction": 0.0, "shells": []}
         return self.dropped_shells[key]
 
     def acceptable(self, node: Node) -> bool:
@@ -316,6 +317,10 @@ class RepairRun:
         if limit is not None and self.root_artifact is not None and node.artifact != self.root_artifact:
             report = self.dropped_source_report(node.artifact, limit)
             if report.get("dropped_area_fraction", 0.0) > self.dropped_shell_area_limit:
+                return False
+            # A shell that mostly survives can still have a large visible patch cut off
+            # (e.g. a coarse volume rebuild whose solid misses thin or folded sheets).
+            if report.get("lost_outside_fraction", 0.0) > self.dropped_shell_area_limit:
                 return False
         return True
 
