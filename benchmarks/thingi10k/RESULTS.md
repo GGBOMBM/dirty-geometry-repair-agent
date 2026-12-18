@@ -178,3 +178,10 @@ python -m benchmarks.run --picks benchmarks/thingi10k/picks-near3.txt --meshes <
 - `42327`（续自 `91e25202`）：**accepted 二档**——3 次工具、6 次模型调用、61,979 token、119.9 秒。
 - `39370`（续自 `060c5a41`）：第一次续跑把自交 12→**3**（最好状态 F4062、O0/NV0/R0/S3、水密），但用尽 24 次工具预算（43 次模型调用、518,169 token、967 秒）；第二次续跑（工具预算 16）没有继续改善（5 工具、27 次调用、274,250 token、464 秒），`cgal_rebuild_intersection_patch` 多次被拒、`cgal_remove_self_intersections` no_change，Planner 曾把 `voxel_rebuild` 提为“剩余批量兜底”，但没有产生执行节点，最终给出空计划。
 - 因此清空案例库后的 20 例成绩更新为 **19/20**；仅 `39370` 还差最后 3 对自交。
+
+
+## 2026-12-18 恢复源码沙箱后收尾 39370
+
+- 之前三次续跑失败的直接原因补齐：本机 WSL 内的 Docker daemon 在一次会话后停止，`docker image inspect` 失败导致 `source_tools=unavailable`（Planner 不能写源码工具）；同时模型服务出现过两次 `model connection failed`。
+- 以 root 在 WSL 内重启 `dockerd`（`source-runtime/start-wsl.sh`）后，`source_tools=available`；从 `7195bb42` 的 S=3 快照续跑（Planner/Executor 50+5×10、工具预算 32、扩展预算 16、RAG 开启、案例库为空）：**accepted 二档**——4062 面，O/NV/R/D/S 全 0，`agreement_max=0.00764`、`symmetric_max=0.00891`；4 次工具、12 次模型调用、4 次扩展提议、**126,486 token**、257.9 秒。最终胜出节点是由 Planner 自己写的源码工具 `ext_9d4b2c25…`（节点 85，F4062、全缺陷 0）。
+- 至此，**清空案例库后的 20 例：首轮 18/20，续跑 42327 与 39370 后 20/20**；两例首轮失败均为服务端连接 / 沙箱基础设施问题，而非调用次数不足。
