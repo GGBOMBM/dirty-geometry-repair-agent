@@ -82,6 +82,7 @@ REGION_ATTEMPTS = 2
 # was already there. Measured on print models: 2.5e-6 when the overlap is shallow,
 # 4.2e-2 when it is deep.
 RESHAPING_ACTIONS = frozenset({"cgal_remove_self_intersections", "voxel_rebuild"})
+VOXEL_REBUILD_MIN_FACES = 100
 RESHAPING_TOLERANCE = 5e-2
 
 # A trial probe may discard at most this fraction of the snapshot's triangles.
@@ -165,7 +166,9 @@ class PlanningAgent:
             actions.append("manifold_merge")
         if d.open_edges:
             actions.append("close_boundary_loops")
-        if d.tier < 2:
+        # A voxel rebuild is a reshaping fallback for substantial surfaces; a tiny
+        # fragment (a couple of triangles) must not be inflated into a solid.
+        if d.tier < 2 and d.faces >= VOXEL_REBUILD_MIN_FACES:
             actions.append("voxel_rebuild")
         return actions
 
