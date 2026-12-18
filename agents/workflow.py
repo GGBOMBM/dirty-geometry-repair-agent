@@ -318,9 +318,12 @@ class RepairRun:
             report = self.dropped_source_report(node.artifact, limit)
             if report.get("dropped_area_fraction", 0.0) > self.dropped_shell_area_limit:
                 return False
-            # A shell that mostly survives can still have a large visible patch cut off
-            # (e.g. a coarse volume rebuild whose solid misses thin or folded sheets).
-            if report.get("lost_outside_fraction", 0.0) > self.dropped_shell_area_limit:
+            # A shell that mostly survives can still have a large visible patch cut off.
+            # That is the failure mode of a reshaping rebuild whose solid misses thin or
+            # folded sheets; ordinary patch replacement is expected to move a patch and
+            # keeps its strict 1e-4 bound, so only apply this to a relaxed limit.
+            if (limit > self.max_deviation
+                    and report.get("lost_outside_fraction", 0.0) > self.dropped_shell_area_limit):
                 return False
         return True
 
