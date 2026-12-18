@@ -1,7 +1,7 @@
 flowchart TD
     S((START)) --> ECO{"economy?"}
     ECO -->|是| TE["try_economy"]
-    ECO -->|否| RC["replay_cases"]
+    ECO -->|否| RC["replay_cases<br/>案例检索 case_hints（RAG）"]
     TE -->|胜出| E((END))
     TE -->|未胜出| ER["enter_react"]
     ER -->|economy_route 为 react| RC
@@ -11,7 +11,7 @@ flowchart TD
     SS -->|frontier 为空| E
     SS -->|选到快照| LD["locate_defects"]
     LD --> AD["analyze_defects"]
-    AD --> PS["plan_snapshot"]
+    AD --> PS["plan_snapshot<br/>root_cause 证据 + 候选动作"]
     PS -->|halt| E
     PS -->|inspection_request| OP["observe_plan"]
     OP --> PS

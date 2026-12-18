@@ -1,5 +1,5 @@
 flowchart LR
-    P["Planner 提议<br/>配方 / 表面程序 / 源码"] --> T["隔离试跑<br/>独立 MCP worker"]
+    P["Planner 提议<br/>配方 / 表面程序 / 源码<br/>（Python / C++：CGAL、OCCT…）"] --> T["隔离试跑<br/>独立 MCP worker"]
     T -->|缺陷改善且无新增| R["注册 ext_*<br/>绑定当前快照"]
     T -->|失败原因| P
     R --> CAT["SQLite 工具候选库<br/>版本 · 缺陷范围 · 指纹"]

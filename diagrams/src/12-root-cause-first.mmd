@@ -1,0 +1,13 @@
+flowchart TD
+    D["当前快照<br/>inspect + localize"] --> R["全量壳级 root_cause<br/>跨壳/同壳对数 · 壳状态<br/>最大开放壳 · flat_shell_pairs"]
+    R --> P["Planner 先写 root_cause<br/>单一主导根因与规模，再选动作"]
+    P -->|跨壳相交主导且壳闭合| U["壳级并集<br/>manifold_union_components<br/>（先补清理/闭合前置条件）"]
+    P -->|扁平薄片贡献多数<br/>flat_shell_pairs ≥ 25%| F["remove_flat_shells"]
+    P -->|表面级闭合受阻<br/>（开放 / 绕向不一致大壳）| V["重整形后备<br/>voxel_rebuild（面数 ≥ 100）"]
+    P -->|局部补片 / 绕向 / 边界| L["局部源码工具或配方<br/>align · orient_min_conflict<br/>close_boundary_loops …"]
+    U --> N["新快照：重新计算 root_cause<br/>根因变化则重新规划"]
+    F --> N
+    V --> N
+    L --> N
+    N --> P
+    N -->|目标档 + 保真度 + 删壳保护| W["accepted / 导出"]

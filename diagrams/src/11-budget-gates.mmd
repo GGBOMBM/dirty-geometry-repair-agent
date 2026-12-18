@@ -1,8 +1,8 @@
 flowchart TD
     A["进入一轮规划"] --> B{"调用数达到上限？"}
     B -->|否| D{"连续 stall_calls 次<br/>没有变好？"}
-    B -->|是| C{"最佳快照比上次<br/>续批时严格变好？"}
-    C -->|是| E["grant_budget<br/>加 extra_calls 次"]
+    B -->|是| C{"最佳快照比上次续批时严格变好<br/>或期间有新的中间态被接受？"}
+    C -->|是| E["grant_budget<br/>加 extra_calls 次<br/>（最多 extra_grants 次）"]
     E --> D
     C -->|否| Z["该角色停止<br/>保留最佳快照"]
     D -->|是| Z

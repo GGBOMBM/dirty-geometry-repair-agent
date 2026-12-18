@@ -15,6 +15,7 @@
 | `09-tool-evolution` | 生成工具的评估和发布 |
 | `10-resume-run` | 续跑与恢复（`--resume`） |
 | `11-budget-gates` | 调用预算与停止条件 |
+| `12-root-cause-first` | 根因优先与批量处理 |
 
 修改 `src/*.mmd` 后在仓库根目录重新生成：
 

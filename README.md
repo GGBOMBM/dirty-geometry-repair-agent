@@ -17,7 +17,7 @@ uv pip install -r requirements.txt
 
 档位只判定拓扑，因此一个把表面整体重采样或体素化的"修复"也能达到第二档。所以每个快照还会与本次运行的原始输入比较表面偏差：两侧各取两万个面积加权采样点，用 libigl 的精确点到三角形距离计算，并按输入包围盒最长边归一化。只看一个方向会误伤正常操作——补洞只增加表面（修复→输入变大），相交壳并集只删除内部表面（输入→修复变大）——因此判据取两个方向的较小值，它只在表面被整体替换时才会变大。仅有这个单侧判据时，悄悄删掉一整个外壳再留下水密的子集也能通过（曾真实发生过：42327 只剩 618 面/原始 4626 面仍被记为二档）；现在 `acceptable` 另加一道检查 `dropped_source_shells`：逐个源壳采样，求落在结果表面容差之外且位于结果实体之外的面积占该壳面积之比，多数（≥50%）满足即视为被整壳删掉；被删壳的总面积占源面积超过 2% 就拒绝。内外用 libigl 的广义绕数判定。并集删掉的隐藏内部表面在实体之内，不受影响；替换重叠平面补片时该壳大部分仍与结果重合，也不受影响。默认上限 `[repair_policy].max_deviation = 1e-4`；实测重连、定向、补洞、并集都低于 `1e-12`，而把顶点量化到 1/20 已达 `5.5e-4`。导出前会对重新读入的文件再查一次，超限即拒绝发布。
 
-主 Agent 根据诊断选择动作，从 Agent 通过 MCP 调用隔离的本地工具进程。同一次运行复用同一个工具进程，避免每次调用都重新加载解释器和几何依赖；工具自身报错不影响该进程，只有传输失败才会重建。当前工具覆盖清理、定向、小孔填补、移除挂片、移除扁平薄片壳、Manifold 合并和相交封闭分量并集。并集把相交的封闭壳视为同一个实体：先忽略退化面与完全重复面，向内绕向的壳自动翻转，零体积（扁平）壳跳过；非扁平的开放或绕向不一致壳会报错而不是被悄悄丢掉（应先清理或缝合边界）。它一步删掉被包住的内部表面，保真度按双向较小值判据放行。自交检测使用浮点几何与按包围盒归一化的容差。复杂的单壳自交、大孔和需要保留属性的修复仍需要后续工具。
+主 Agent 根据诊断选择动作，从 Agent 通过 MCP 调用隔离的本地工具进程。同一次运行复用同一个工具进程，避免每次调用都重新加载解释器和几何依赖；工具自身报错不影响该进程，只有传输失败才会重建。当前工具覆盖清理、定向、小孔填补、移除挂片、移除扁平薄片壳、闭合简单平面边界环（`close_boundary_loops`）、Manifold 合并、相交封闭分量并集与重整形体积重建（`voxel_rebuild`）。`voxel_rebuild` 按壳的广义绕数绝对值求和重建闭合流形，候选要求当前快照面数 ≥100，接受它的轨迹按 5e-2 重整形上限验保真度；并集把相交的封闭壳视为同一个实体：先忽略退化面与完全重复面，向内绕向的壳自动翻转，零体积（扁平）壳跳过；非扁平的开放或绕向不一致壳会报错而不是被悄悄丢掉（应先清理或缝合边界）。它一步删掉被包住的内部表面，保真度按双向较小值判据放行。自交检测使用浮点几何与按包围盒归一化的容差。复杂的单壳自交、大孔和需要保留属性的修复仍需要后续工具。
 
 命令行入口 `main.py` 和 `mesh_repair.py` 位于仓库根目录，其他源码按职责归档。
 
@@ -81,6 +81,12 @@ uv pip install -r requirements.txt --torch-backend cpu
 ![修复流程](diagrams/01-repair-flow.svg)
 
 每次工具调用后都会重新诊断并写入新节点；分支搜索（LangGraph 状态机）可在旧快照上继续尝试其他候选。
+
+### 根因优先与批量处理
+
+![根因优先与批量处理](diagrams/12-root-cause-first.svg)
+
+Planner 先读全量壳级 `root_cause`（跨壳/同壳相交对、壳状态、最大开放壳、`flat_shell_pairs`），写好 `root_cause` 再选动作：跨壳重叠且壳闭合走 `manifold_union_components`；扁平薄片贡献多数时 `remove_flat_shells`；局部补片、绕向或边界问题用局部源码工具或配方（如 `orient_min_conflict`、`close_boundary_loops`）；表面级闭合被开放大壳阻塞时用重整形后备 `voxel_rebuild`。每个新快照都会重算 `root_cause`，根因变化就重新规划。
 
 ### LangGraph 节点与路由
 
@@ -187,7 +193,9 @@ python -m storage.tool_trials rollback <已发布候选ID>
 
 运行 JSON 的 `model_usage` 和 SQLite 的 `run_model_usage` 表记录按角色、模型及单次请求统计的输入、缓存命中、输出和推理 token。按实际套餐填写 `[repair_agent.pricing]` 和 `[execution_agent.pricing]`，单位为每百万 token 的美元价格。`cost_usd` 是按配置估算的总额。定价或服务端用量缺失时，该字段为 `null`，`known_cost_usd` 保留有依据的部分。历史日志无法补出当时未记录的 token。使用 `python -m storage.cost_report` 逐行汇总默认库，或用 `--store <批跑目录>` 汇总指定库。
 
-规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。Planner 还会收到 `root_cause`：按壳（先去掉退化面与完全重复面）统计全部自交对的跨壳/同壳分布、涉及扁平壳的对数（`flat_shell_pairs`）、最大的壳对、壳状态（闭合外向 / 闭合内向 / 开放 / 扁平）与最大壳列表；它补上了 128 对抽样在规模上的盲区。扁平小片（每个面积 ≤1% 且非扁平壳占面积多数）通常占掉大部分自交对，`remove_flat_shells` 会先成批移除这些薄片壳，不改动扁平板模型。双模型 Planner 每次必须先给出 `root_cause` 字段（单一主导根因及其规模），再选能在批量上消除该根因的动作；若被开放壳或退化面等前置条件挡住，先修前置条件并在 `reason` 中说明。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。自交区域还附带相交线段端点与长度、两个面顶点到对侧平面的有符号距离、共享顶点、最近顶点对，以及接触类别 `crossing` / `point` / `coplanar` / `unresolved`（求交无法分类时）；`local_analysis.intersection_groups` 按共享相交三角面把采样对归组并按最长交线排序（最多 8 组）。一次只读观察最多返回 8 个区域（可按 `offset` 翻页），每个快照最多 2 次。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
+规划前，LangGraph 先定位当前快照中的边界、非流形边、面朝向冲突、重复或退化面，以及有代表性的自交面片对，再分析各区域的证据与可能原因。Planner 还会收到 `root_cause`：按壳（先去掉退化面与完全重复面）统计全部自交对的跨壳/同壳分布、涉及扁平壳的对数（`flat_shell_pairs`）、最大的壳对、壳状态（闭合外向 / 闭合内向 / 开放 / 扁平）、最大壳与最大开放壳（`largest_open`，带开边/反向边数）以及跨壳相交主导时开放壳阻塞并集的说明；它补上了 128 对抽样在规模上的盲区。扁平小片（每个面积 ≤1% 且非扁平壳占面积多数）通常占掉大部分自交对，`remove_flat_shells` 会先成批移除这些薄片壳，不改动扁平板模型。双模型 Planner 每次必须先给出 `root_cause` 字段（单一主导根因及其规模），再选能在批量上消除该根因的动作；若被开放壳或退化面等前置条件挡住，先修前置条件并在 `reason` 中说明；表面级闭合确实受阻时允许写整网源码工具（C++/Python），`voxel_rebuild` 是重整形后备。`analyses` 表按节点记录面索引、边端点、归一化包围盒和推断依据。自交区域还附带相交线段端点与长度、两个面顶点到对侧平面的有符号距离、共享顶点、最近顶点对，以及接触类别 `crossing` / `point` / `coplanar` / `unresolved`（求交无法分类时）；`local_analysis.intersection_groups` 按共享相交三角面把采样对归组并按最长交线排序（最多 8 组）。一次只读观察最多返回 8 个区域（可按 `offset` 翻页），每个快照最多 2 次。历史路线重放也会在执行前重新检查局部证据。完全重合的开边优先考虑焊接，补小孔只处理没有重合开边、方向一致的三角或四边闭环。
+
+当前基准记录（2026-12-18）：Thingi10K 固定 20 例在清空案例库后全量重跑，首轮 **18/20 accepted**（两例 `needs_review` 是 Planner 模型连续两次连接失败，非预算）；续跑 42327（3 工具 / 6 调用 / 61,979 token）与恢复 WSL Docker 源码沙箱后续跑 39370（4 工具 / 12 调用 / 126,486 token，由 Planner 自写源码工具 `ext_9d4b2c25…` 收尾）均收到二档，累计 **20/20**。首轮合计 1,825,915 token、278 次请求（5 分片约 14 分钟）。两例失败都不是调用次数不足：20 例均未用满 50+5×10 的模型预算。详见 [RESULTS.md](benchmarks/thingi10k/RESULTS.md) 与 [2026-12-18 实验总记录](docs/2026-12-18-experiment-results.md)。
 
 ## CGAL、Geogram 和 OCCT
 
@@ -217,7 +225,7 @@ python -m storage.tool_trials rollback <已发布候选ID>
 
 ### 合成缺陷语料与内核回归
 
-`geometry/synthetic.py` 提供确定性的合成缺陷族：开洞、翻面、重复面、非流形边/顶点、脱离补片、交叉片、多壳、重叠壳、环面与莫比乌斯带等。`tests/test_synthetic_defects.py` 校验各族的预期缺陷签名、对刚体变换与顶点/面重索引的不变性，以及清理、绕向修复、补洞、`orient_min_conflict` 与重复去自交等算子的性质；`python -m benchmarks.kernel_suite --out <json>` 不调用模型，对全部族运行全部内置算子并记录前后缺陷计数。新算子应先通过这套语料或等价的属性测试，再接入 Planner。
+`geometry/synthetic.py` 提供确定性的合成缺陷族：开洞、翻面、重复面、非流形边/顶点、脱离补片、交叉片、多壳、重叠壳、环面与莫比乌斯带等。`tests/test_synthetic_defects.py` 校验各族的预期缺陷签名、对刚体变换与顶点/面重索引的不变性，以及清理、绕向修复、补洞、`orient_min_conflict`、`remove_flat_shells`、`close_boundary_loops`、`voxel_rebuild`、重复去自交等算子的性质；`python -m benchmarks.kernel_suite --out <json>` 不调用模型，对全部族运行全部内置算子并记录前后缺陷计数。新算子应先通过这套语料或等价的属性测试，再接入 Planner。
 
 ### 逐步接入新的 C++ 算子
 
@@ -234,7 +242,7 @@ python -m storage.tool_trials rollback <已发布候选ID>
 
 ### 让 Planner 直接调用依赖库函数
 
-本地 Linux 容器镜像可用时，双模型 Planner 可以提交 `extension.source_tool`，包含 `language`、`code` 和 `purpose`。Python 实现 `repair(points, faces)` 并返回两个 NumPy 数组。C++ 实现 `MeshData repair(const MeshData& mesh)`，使用 `protocol.hpp` 的三角网格类型。可调用镜像内安装的几何库提供的函数，新函数无需逐项登记为算子。编译和运行只在容器内发生。函数和版本取决于镜像实际安装的依赖。
+本地 Linux 容器镜像可用时，双模型 Planner 可以提交 `extension.source_tool`，包含 `language`、`code` 和 `purpose`。Python 实现 `repair(points, faces)` 并返回两个 NumPy 数组。C++ 实现 `MeshData repair(const MeshData& mesh)`，使用 `protocol.hpp` 的三角网格类型。可调用镜像内安装的几何库提供的函数，新函数无需逐项登记为算子。编译和运行只在容器内发生。函数和版本取决于镜像实际安装的依赖：镜像本地标签写明 Python 侧含 NumPy、SciPy、libigl、Trimesh、Manifold、meshio、Shapely、earcut、triangle、NetworkX，C++ 侧含 CGAL、Geogram、OCCT modeling、Eigen（C++17），`MESH_SOURCE_CPP_FLAGS` 包含 OCCT `TKOffset`。源码沙箱依赖本机 Docker；本仓库运行时使用 WSL 内的 dockerd（`.mesh-repair/source-runtime/start-wsl.sh`），daemon 未启动时 `source_tools` 报 `unavailable`，Planner 只能使用内置/原生算子与配方。
 
 ```powershell
 docker build -f mcp_servers/source_sandbox/Dockerfile -t mesh-repair-source:local .

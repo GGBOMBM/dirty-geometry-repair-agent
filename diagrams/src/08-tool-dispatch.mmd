@@ -1,8 +1,9 @@
 flowchart LR
-    DEF["当前快照：<br/>缺陷 + 局部证据"] --> FIL["eligible_actions<br/>缺陷 / 前置条件<br/>已安装 / 未尝试"]
+    DEF["当前快照：<br/>缺陷 + 局部证据 +<br/>root_cause（跨壳/同壳、<br/>壳状态、flat_shell_pairs、<br/>最大开放壳）"] --> FIL["eligible_actions<br/>缺陷 / 前置条件<br/>已安装 / 未尝试<br/>（含内置 / 原生 / ext_*）"]
+    KER["批量内核候选<br/>remove_flat_shells /<br/>close_boundary_loops /<br/>voxel_rebuild（面数≥100）"] --> FIL
     NAT["NATIVE_SPECS<br/>discover_native：<br/>二进制 +<br/>--capabilities"] --> FIL
     EXT["本次注册的 ext_*"] --> FIL
-    FIL --> CTX["Planner 上下文<br/>candidate_tools /<br/>extension_operators"]
+    FIL --> CTX["Planner 上下文<br/>candidate_tools /<br/>root_cause /<br/>extension_operators / case_hints"]
     CTX --> P["Planner（LLM）"]
     P --> ECTX["Executor 上下文<br/>proposed_tools"]
     ECTX --> C["MCP 客户端<br/>session.call_tool"]
