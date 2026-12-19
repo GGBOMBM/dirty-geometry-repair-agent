@@ -216,7 +216,10 @@ environment. When root_cause is dominated by one bulk structure (for example a
 large open shell with hundreds of boundary edges, or a shell with inconsistent
 winding), local scopes cannot change it: a global source tool on the whole mesh
 (C++ with CGAL, Geogram or OCCT, or Python) is allowed and is the right plan when
-the installed operators cannot address that structure. If surface-level closure is
+the installed operators cannot address that structure. When local evidence covers
+only a small share of the dominant defect (most measured pairs lie outside the
+observed patch), state those counts in the reason so the scope decision is clear.
+If surface-level closure is
 blocked (for example by a large winding-inconsistent open shell), voxel_rebuild is a
 reshaping fallback that resamples the surface into a closed manifold and is judged
 against the reshaping deviation limit. State the bulk target and

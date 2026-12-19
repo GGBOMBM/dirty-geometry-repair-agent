@@ -1302,7 +1302,9 @@ class RepairRun:
                         "snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
                         "status": "review_untried_local_evidence",
                         "reason": "Choose a measurable scoped source trial using the local evidence, or identify "
-                                  "the specific constraint that makes the local trial infeasible.",
+                                  "the specific constraint that makes the local trial infeasible. If most measured "
+                                  "pairs lie outside the observed patch, state those counts: a global source tool "
+                                  "is then acceptable.",
                     }
                     self.feedback.append(review)
                     self.journal.agent_event(self.id, parent.id, "planner_review", review)
