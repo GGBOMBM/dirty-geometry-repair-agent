@@ -111,6 +111,34 @@ class GateTests(unittest.TestCase):
                 winner, best = asyncio.run(engine.search(root, "drift"))
                 return engine, winner, best, target
 
+    def test_a_reshaping_result_that_drops_surface_is_rejected(self):
+        corners = np.array([[x, y, z] for x in (0.0, 1.0) for y in (0.0, 1.0) for z in (0.0, 1.0)])
+        faces = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                          [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+
+        def cube(top):
+            points = corners.copy()
+            points[points[:, 2] > 0.5, 2] = top
+            return Mesh(points, faces)
+
+        with tempfile.TemporaryDirectory() as directory:
+            snapshots = Snapshots(Path(directory))
+            root = snapshots.save(cube(1.0))
+            target = snapshots.save(cube(0.6))
+            with closing(sqlite3.connect(":memory:")) as db:
+                engine = RepairRun(Journal(db), snapshots, 2, 2, 5, "tetgen",
+                                   native_dir=Path(directory) / "no-native",
+                                   max_deviation=DEFAULT_TOLERANCE)
+                engine.root_artifact = root
+                # Pretend the sampled agreement is inside the relaxed bound: the gate
+                # must still reject the lost surface on its own.
+                engine.within_fidelity = lambda artifact, limit=None: True
+                node = Node(1, target, None, [{"name": "voxel_rebuild", "version": 1}], 2)
+                self.assertFalse(engine.acceptable(node))
+                report = engine.dropped_source_report(target, RESHAPING_TOLERANCE)
+                self.assertEqual(report["dropped_area_fraction"], 0.0)
+                self.assertGreater(report["lost_outside_fraction"], 0.1)
+
     def test_a_valid_but_drifted_repair_does_not_win(self):
         engine, winner, best, target = self.run_engine(Mesh(POINTS * 1.05, FACES), DEFAULT_TOLERANCE)
         self.assertIsNone(winner)

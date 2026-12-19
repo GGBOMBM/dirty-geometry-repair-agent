@@ -1457,9 +1457,26 @@ class RepairRun:
             elif result is not None and result.tier < self.target:
                 issue = "target_not_met"
             elif result is not None and not self.acceptable(result):
-                issue = "fidelity_limit"
-                detail = (f"Deviation from the original input: {self.fidelity(result.artifact)['agreement_max']:.6g}; "
-                          f"limit: {self.fidelity_limit(result):.6g}")
+                limit = self.fidelity_limit(result)
+                if limit is not None and self.within_fidelity(result.artifact, limit):
+                    # Agreement is inside the bound, so the rejection came from the
+                    # surface-preservation guard. Name the actual metric instead of
+                    # reporting a fidelity_limit the Planner can only read as a bug.
+                    report = self.dropped_source_report(result.artifact, limit)
+                    issue = "surface_loss"
+                    detail = (
+                        f"Lost source surface: {report.get('lost_outside_fraction', 0.0) * 100:.2f}% of the "
+                        f"original area is away from the result and outside it "
+                        f"(limit {self.dropped_shell_area_limit * 100:.0f}%); whole shells dropped "
+                        f"{report.get('dropped_area_fraction', 0.0) * 100:.2f}%. Agreement "
+                        f"{self.fidelity(result.artifact)['agreement_max']:.6g} <= {limit:.6g} is NOT enough: "
+                        "the result omitted or moved away from real source surface. Choose a "
+                        "detail-preserving method instead of repeating that rebuild."
+                    )
+                else:
+                    issue = "fidelity_limit"
+                    detail = (f"Deviation from the original input: {self.fidelity(result.artifact)['agreement_max']:.6g}; "
+                              f"limit: {limit:.6g}" if limit is not None else "Surface-preservation guard rejected the result.")
         improved = result is not None and self.planner.priority(result) < self.planner.priority(parent)
         self.region_attempts[parent.artifact] = 0 if improved else self.region_attempts[parent.artifact] + 1
         feedback = {"snapshot_node": parent.id, "snapshot_artifact": parent.artifact,

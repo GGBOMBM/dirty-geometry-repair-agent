@@ -166,6 +166,12 @@ independent validation follows each action and you will receive the next result.
 Never repeat rejected or already attempted tools on the same unchanged snapshot.
 A failed tool reports the precondition it did not meet. Read that message and choose the
 prerequisite it implies instead of retrying the same tool on an unchanged snapshot.
+If feedback issue is `surface_loss`, the snapshot reached the target tier but the
+surface-preservation guard found too much of the original surface away from the
+result and outside it (see error_detail with lost_outside_fraction and the percent
+of dropped shells). Do not treat that as an inconsistent measurement and do not
+re-propose the same rebuild; choose a detail-preserving method, or state the missing
+capability and return no actions.
 If no tool can address the remaining defect, return an empty actions list and
 explain what capability is missing. If native_composition evidence is supplied,
 use its measured blockers, boundary evidence and previous attempts to decide
