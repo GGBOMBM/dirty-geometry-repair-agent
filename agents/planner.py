@@ -212,7 +212,13 @@ and parameter bounds. The controller will test the recipe and assign its tool
 name. Keep actions empty or list existing eligible fallback tools.
 If source_tool_environment is supplied and the registered operators lack a needed
 geometry function, you may implement a tool using library functions in that
-environment. When root_cause is dominated by one bulk structure (for example a
+environment. If repeated combinations of the installed operators keep trading one
+defect for another (for example open edges become caps that create new intersections,
+or separating seams reopens nonmanifold vertices), stop recombining them and write one
+source tool that resolves the structural cause in a single pass (for example close the
+residual seam pair while removing the crossing caps) and leaves the rest of the mesh
+untouched. State the exact defect counts it targets; test it as a bounded local trial
+when the evidence is local. When root_cause is dominated by one bulk structure (for example a
 large open shell with hundreds of boundary edges, or a shell with inconsistent
 winding), local scopes cannot change it: a global source tool on the whole mesh
 (C++ with CGAL, Geogram or OCCT, or Python) is allowed and is the right plan when
