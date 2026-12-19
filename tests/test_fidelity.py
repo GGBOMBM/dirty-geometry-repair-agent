@@ -195,6 +195,12 @@ class ReshapingToleranceTests(unittest.TestCase):
         limit = self.limit_for([{"name": "cgal_remove_self_intersections", "version": "v"}])
         self.assertEqual(limit, RESHAPING_TOLERANCE)
 
+    def test_a_reshaping_operator_inside_a_recipe_relaxes_the_limit(self):
+        trace = [{"name": "ext_abc", "version": "v",
+                  "extension": {"steps": [{"op": "close_boundary_loops"},
+                                          {"op": "cgal_remove_self_intersections"}]}}]
+        self.assertEqual(self.limit_for(trace), RESHAPING_TOLERANCE)
+
     def test_the_relaxation_survives_later_steps(self):
         """A cleanup after the repair must not be judged as an untouched surface."""
         limit = self.limit_for([{"name": "cgal_remove_self_intersections", "version": "v"},

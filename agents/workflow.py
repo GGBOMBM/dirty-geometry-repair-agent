@@ -85,6 +85,23 @@ RESHAPING_ACTIONS = frozenset({"cgal_remove_self_intersections", "voxel_rebuild"
 VOXEL_REBUILD_MIN_FACES = 100
 RESHAPING_TOLERANCE = 5e-2
 
+
+def trace_reshapes(trace: list[dict]) -> bool:
+    """Whether any step, including an operator inside an extension recipe, reshaped the surface.
+
+    A recipe such as close_boundary_loops + cgal_remove_self_intersections is a
+    reshaping just as much as the same operator used as a direct action; the
+    relaxation must follow the operators, not only the action name.
+    """
+    for step in trace:
+        if step.get("name") in RESHAPING_ACTIONS:
+            return True
+        extension = step.get("extension") or {}
+        for op in extension.get("steps") or []:
+            if isinstance(op, dict) and op.get("op") in RESHAPING_ACTIONS:
+                return True
+    return False
+
 # A trial probe may discard at most this fraction of the snapshot's triangles.
 # A bounded cut is a legitimate repair step; the final export still checks the
 # cumulative surface against the original input.
@@ -334,7 +351,7 @@ class RepairRun:
         # Any reshaping step in the chain relaxes the bound, not only the last one: a
         # cleanup that follows a self-intersection repair must not be judged as though
         # the surface had never been reshaped.
-        if any(step["name"] in RESHAPING_ACTIONS for step in node.trace):
+        if trace_reshapes(node.trace):
             return max(self.max_deviation, RESHAPING_TOLERANCE)
         return self.max_deviation
 
