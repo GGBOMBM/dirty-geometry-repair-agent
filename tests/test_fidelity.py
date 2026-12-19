@@ -139,10 +139,39 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(report["dropped_area_fraction"], 0.0)
                 self.assertGreater(report["lost_outside_fraction"], 0.1)
 
+    def test_a_rejected_target_tier_snapshot_ranks_below_ordinary_progress(self):
+        corners = np.array([[x, y, z] for x in (0.0, 1.0) for y in (0.0, 1.0) for z in (0.0, 1.0)])
+        faces = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                          [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+
+        def cube(top, keep=12):
+            points = corners.copy()
+            points[points[:, 2] > 0.5, 2] = top
+            return Mesh(points, faces[:keep])
+
+        with tempfile.TemporaryDirectory() as directory:
+            snapshots = Snapshots(Path(directory))
+            root = snapshots.save(cube(1.0))
+            bad_artifact = snapshots.save(cube(0.6))
+            alt_artifact = snapshots.save(cube(1.0, keep=10))
+            with closing(sqlite3.connect(":memory:")) as db:
+                engine = RepairRun(Journal(db), snapshots, 2, 2, 5, "tetgen",
+                                   native_dir=Path(directory) / "no-native",
+                                   max_deviation=DEFAULT_TOLERANCE)
+                engine.root_artifact = root
+                d_bad, tier_bad, _ = engine.validate(bad_artifact)
+                d_alt, tier_alt, _ = engine.validate(alt_artifact)
+                bad = Node(1, bad_artifact, d_bad, [{"name": "voxel_rebuild", "version": 1}], tier_bad)
+                alt = Node(2, alt_artifact, d_alt, [], tier_alt)
+                self.assertEqual(tier_bad, 2)
+                self.assertLess(tier_alt, 2)
+                self.assertFalse(engine.acceptable(bad))
+                self.assertLess(engine.priority(alt), engine.priority(bad))
+
     def test_a_valid_but_drifted_repair_does_not_win(self):
         engine, winner, best, target = self.run_engine(Mesh(POINTS * 1.05, FACES), DEFAULT_TOLERANCE)
         self.assertIsNone(winner)
-        self.assertEqual(best.tier, 2)               # topology alone would have passed
+        self.assertLess(best.tier, 2)                # a rejected drifted target is not progress
         self.assertFalse(engine.within_fidelity(target))
 
     def test_disabling_the_gate_accepts_the_same_repair(self):

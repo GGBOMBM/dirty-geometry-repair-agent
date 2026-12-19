@@ -355,6 +355,22 @@ class RepairRun:
             return max(self.max_deviation, RESHAPING_TOLERANCE)
         return self.max_deviation
 
+    def priority(self, node: Node) -> tuple:
+        """Rank snapshots for search, progress grants and the reported best node.
+
+        A snapshot at or above the target tier that still fails acceptance (for
+        example a volume rebuild that lost much of the surface) is a dead end, not
+        progress. Ranking it below ordinary candidates keeps the geometry-preserving
+        branch selected and lets its improvements count for budget grants instead of
+        treating the rejected rebuild as the best snapshot.
+        """
+        base = self.planner.priority(node)
+        if node.tier >= self.target and not self.acceptable(node):
+            # Same tuple shape as the ordinary ranking (so stored markers stay
+            # comparable), but below every node still below the target tier.
+            return (self.target, *base[1:])
+        return base
+
     def validate(self, artifact: str) -> tuple[Diagnostics, int, dict | None]:
         if artifact not in self.diagnostics:
             mesh = self.snapshots.load(artifact)
@@ -566,7 +582,7 @@ class RepairRun:
         return actions
 
     def frontier_priority(self, node: Node) -> tuple:
-        rank = self.planner.priority(node)
+        rank = self.priority(node)
         if self.frontier_order == "open-edges":
             return (*rank[:2], node.diagnostics.open_edges, *rank[2:])
         return rank
@@ -598,7 +614,7 @@ class RepairRun:
         if extra_calls <= 0 or grants >= extra_grants or marker is None or best is None:
             return False
         progressed = self.intermediate_progress > self.progress_marks.get(role, 0)
-        priority = self.planner.priority(best)
+        priority = self.priority(best)
         better = priority < marker
         if not (better or progressed):
             return False
@@ -624,7 +640,7 @@ class RepairRun:
         best = state.get("best") if state is not None else None
         if limit <= 0 or best is None:
             return False
-        priority = self.planner.priority(best)
+        priority = self.priority(best)
         marker, count = self.stall.get(role, (None, 0))
         count = count + 1 if marker is not None and priority >= marker else 0
         self.stall[role] = (priority, count)
@@ -761,9 +777,9 @@ class RepairRun:
                 if node is not None:
                     if self.acceptable(node):
                         return {"winner": node}
-                    rank = self.planner.priority(node)
+                    rank = self.priority(node)
                     heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
-                    if rank < self.planner.priority(best):
+                    if rank < self.priority(best):
                         best = node
         analysis = self.analyze_node(root, self.localize_node(root)) if self.semantic or self.dual_agents else None
         released = self.released_tools(root, analysis) if self.dual_agents else []
@@ -828,9 +844,9 @@ class RepairRun:
                 if self.acceptable(node):
                     self.replayed_case = case_id
                     return {"winner": node}
-                rank = self.planner.priority(node)
+                rank = self.priority(node)
                 heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
-                if rank < self.planner.priority(best):
+                if rank < self.priority(best):
                     best = node
                 current = node
         return {"frontier": frontier, "best": best}
@@ -1496,7 +1512,7 @@ class RepairRun:
                     issue = "fidelity_limit"
                     detail = (f"Deviation from the original input: {self.fidelity(result.artifact)['agreement_max']:.6g}; "
                               f"limit: {limit:.6g}" if limit is not None else "Surface-preservation guard rejected the result.")
-        improved = result is not None and self.planner.priority(result) < self.planner.priority(parent)
+        improved = result is not None and self.priority(result) < self.priority(parent)
         self.region_attempts[parent.artifact] = 0 if improved else self.region_attempts[parent.artifact] + 1
         feedback = {"snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
                     "action": action, "status": status,
@@ -1541,7 +1557,7 @@ class RepairRun:
 
         frontier, best = state["frontier"].copy(), state["best"]
         if result is not None:
-            rank = self.planner.priority(result)
+            rank = self.priority(result)
             staged = self.extensions.get((parent.artifact, action)) if action is not None else None
             if staged is not None and staged.intermediate:
                 # The planner deliberately accepted an intermediate snapshot.
@@ -1550,7 +1566,7 @@ class RepairRun:
                 heapq.heappush(frontier, ((-4,), result.id, result))
             else:
                 heapq.heappush(frontier, (self.frontier_priority(result), result.id, result))
-            if rank < self.planner.priority(best):
+            if rank < self.priority(best):
                 best = result
         if self.remaining_actions(parent, state["analysis"]) or self.extension_proposals < self.extension_budget:
             heapq.heappush(frontier, (self.frontier_priority(parent), parent.id, parent))
@@ -1566,12 +1582,12 @@ class RepairRun:
         frontier = state["frontier"].copy()
         best, preferred = state["best"], state["preferred_child"]
         if node is not None:
-            rank = self.planner.priority(node)
+            rank = self.priority(node)
             heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
-            if rank < self.planner.priority(best):
+            if rank < self.priority(best):
                 best = node
-            if rank < self.planner.priority(parent) and (
-                preferred is None or rank < self.planner.priority(preferred)
+            if rank < self.priority(parent) and (
+                preferred is None or rank < self.priority(preferred)
             ):
                 preferred = node
         if len(self.attempts) >= self.budget:
@@ -1671,8 +1687,8 @@ class RepairRun:
             # so fidelity relaxation and the planner's current_trace stay truthful.
             trace = self.journal.trace_for(origin[0], origin[1]) if origin is not None else []
             root = self.record(None, artifact, None, "input", trace)
-            self.budget_markers = {"planner": self.planner.priority(root),
-                                   "executor": self.planner.priority(root)}
+            self.budget_markers = {"planner": self.priority(root),
+                                   "executor": self.priority(root)}
             if self.acceptable(root):
                 return root, root
             branches = [root]
@@ -1707,7 +1723,7 @@ class RepairRun:
             frontier = [(self.frontier_priority(node), node.id, node) for node in branches]
             heapq.heapify(frontier)
             best = min(branches, key=self.planner.priority)
-            self.start_priority = self.planner.priority(best)
+            self.start_priority = self.priority(best)
             state = await self.build_graph().ainvoke(
                 {"root": root, "best": best, "explored": {},
                  "frontier": frontier, "resume_branches": branches[1:]},

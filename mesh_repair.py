@@ -216,7 +216,7 @@ def main(argv=None) -> int:
                               diagnostics=root_or_best.diagnostics.report(), tetgen=tetgen,
                               model_budget_exhausted=engine.budget_stop,
                               round_progress=(engine.start_priority is not None and
-                                              engine.planner.priority(root_or_best) < engine.start_priority)
+                                              engine.priority(root_or_best) < engine.start_priority)
                               or engine.intermediate_progress > 0)
             else:
                 exported, validation = publish(snapshots.load(winner.artifact), args.out, engine,
