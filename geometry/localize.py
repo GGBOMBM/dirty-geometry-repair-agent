@@ -34,12 +34,15 @@ def face_normals(points, faces):
     return normals / lengths[:, None]
 
 
-def boundary_regions(incidence, points, vertex_keys=None, face_normals=None):
+def boundary_regions(incidence, points, vertex_keys=None, face_normals=None, faces=None):
     """Summarize each boundary loop. Callers that already deduplicated the point
     array pass ``vertex_keys`` to avoid repeating the same lexicographic sort.
     With ``face_normals`` (unit normal per face) every closed, consistently wound,
-    simple loop also reports its oriented cap normal and how that normal agrees
-    with the faces that border the loop."""
+    simple loop also reports its oriented cap normal, how that normal agrees with
+    the faces that border the loop, how the surrounding normals vary along the loop
+    (spread and a linear normal-trend fit), and whether the whole neighbourhood is
+    coplanar with the loop (``design_like``: a designed planar opening such as a
+    window or porthole that must not be closed)."""
     if vertex_keys is None:
         _, vertex_keys = np.unique(points, axis=0, return_inverse=True)
     graph = defaultdict(set)
@@ -101,11 +104,54 @@ def boundary_regions(incidence, points, vertex_keys=None, face_normals=None):
                         # is -Newell when the boundary edges follow the loop order.
                         cap = -normal if all(flags) else normal
                         dots = np.asarray(adjacent) @ cap
-                        evidence.update({
+                        adjacent_faces = []
+                        for index in range(len(loop)):
+                            a, b = loop[index], loop[(index + 1) % len(loop)]
+                            key = (a, b) if a < b else (b, a)
+                            adjacent_faces.append(incidence[key][0][0])
+                        stats = {
                             "cap_normal": [round(float(value), 4) for value in cap],
                             "normal_agreement_mean": round(float(dots.mean()), 3),
                             "normal_agreement_min": round(float(dots.min()), 3),
-                        })
+                        }
+                        normal_array = np.asarray(adjacent)
+                        cosine = normal_array @ normal_array.T
+                        stats["normal_spread_deg"] = round(
+                            float(np.degrees(np.arccos(np.clip(cosine.min(), -1.0, 1.0)))), 2)
+                        if faces is not None:
+                            span = max(float(np.ptp(points, axis=0).max()), 1e-300)
+                            loop_flat = float(np.abs((loop_points - loop_points[0]) @ normal).max())
+                            flat_faces = True
+                            for face in adjacent_faces:
+                                vertices3 = points[faces[face]]
+                                if float(np.abs((vertices3 - loop_points[0]) @ normal).max()) > 1e-6 * span:
+                                    flat_faces = False
+                                    break
+                                if abs(float(face_normals[face] @ normal)) < 0.999:
+                                    flat_faces = False
+                                    break
+                            stats["loop_planar"] = bool(loop_flat <= 1e-6 * span)
+                            stats["planar_surround"] = bool(flat_faces and stats["loop_planar"])
+                            stats["design_like"] = bool(stats["planar_surround"])
+                            if len(adjacent_faces) >= 3:
+                                centroids = np.asarray([points[faces[face]].mean(axis=0)
+                                                        for face in adjacent_faces])
+                                offset = centroids - centroids.mean(axis=0)
+                                target = normal_array - normal_array.mean(axis=0)
+                                gradient, *_ = np.linalg.lstsq(offset, target, rcond=None)
+                                predicted = normal_array.mean(axis=0) + offset @ gradient
+                                residual = float(np.sqrt(np.mean(np.sum((normal_array - predicted) ** 2, axis=1))))
+                                diameter = float(np.linalg.norm(loop_points.max(axis=0) - loop_points.min(axis=0)))
+                                stats["normal_trend_slope_deg"] = round(
+                                    float(np.degrees(np.linalg.norm(gradient, ord="fro") * diameter)), 2)
+                                stats["normal_trend_residual_deg"] = round(float(np.degrees(residual)), 2)
+                                direction = loop_points.mean(axis=0) - centroids.mean(axis=0)
+                                ahead = normal_array.mean(axis=0) + direction @ gradient
+                                ahead_length = float(np.linalg.norm(ahead))
+                                if ahead_length > 1e-12:
+                                    stats["normal_trend_prediction_cos"] = round(
+                                        float(cap @ (ahead / ahead_length)), 3)
+                        evidence.update(stats)
         yield frozenset(vertices), [face for face, _ in neighbors], evidence
 
 
@@ -240,6 +286,7 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
     if not len(mesh.faces):
         return {"regions": [], "total_regions": 0, "fillable_boundary_count": 0,
                 "boundary_count": 0, "cgal_fillable_boundary_count": 0,
+                "design_like_boundary_count": 0,
                 "sampled_intersections": 0, "total_intersections": total_intersections,
                 "seam_split_count": 0, "face_components": 0, "cross_component_pairs": 0,
                 "same_component_pairs": 0, "region_counts": {}, "matched_regions": 0,
@@ -257,6 +304,7 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
         seam_starts[seam.start] += 3
     _, vertex_keys = np.unique(mesh.points, axis=0, return_inverse=True)
     regions, total, fillable, boundary_count, cgal_fillable = [], 0, 0, 0, 0
+    design_like = 0
     counts = Counter()
     matched = 0
     requested = set(region_ids)
@@ -281,9 +329,10 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
             normalized_offset=seam.normalized_offset, segment_fraction=seam.segment_fraction)
 
     for vertices, ids, evidence in boundary_regions(incidence, mesh.points, vertex_keys,
-                                                    face_normals(mesh.points, mesh.faces)):
+                                                    face_normals(mesh.points, mesh.faces), mesh.faces):
         fillable += is_small_hole(evidence)
         cgal_fillable += is_cgal_hole(evidence)
+        design_like += bool(evidence.get("design_like", False))
         boundary_count += 1
         add("boundary", ids, t_junction_edge_count=sum(seam_starts[v] for v in vertices), **evidence)
 
@@ -353,6 +402,7 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
     return {
         "regions": regions, "total_regions": total, "fillable_boundary_count": fillable,
         "boundary_count": boundary_count, "cgal_fillable_boundary_count": cgal_fillable,
+        "design_like_boundary_count": design_like,
         "seam_split_count": len(seams),
         "sampled_intersections": len(intersection_pairs), "total_intersections": total_intersections,
         "face_components": len(groups), "cross_component_pairs": cross,

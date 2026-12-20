@@ -228,14 +228,31 @@ class SyntheticOperatorTests(unittest.TestCase):
                           [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
         frame = Mesh(points, faces)
         evidence = [item[2] for item in boundary_regions(
-            edges(frame.faces), frame.points, face_normals=face_normals(frame.points, frame.faces))]
+            edges(frame.faces), frame.points, face_normals=face_normals(frame.points, frame.faces),
+            faces=frame.faces)]
         agreements = sorted(round(item["normal_agreement_mean"], 3) for item in evidence)
         self.assertEqual(agreements, [-1.0, 1.0])
+        # Both loops sit in a flat sheet with coplanar surroundings: designed-looking
+        # openings are protected instead of being closed.
+        self.assertTrue(all(item["design_like"] for item in evidence))
+        self.assertTrue(all("normal_spread_deg" in item for item in evidence))
+        self.assertTrue(all(item["normal_trend_residual_deg"] >= 0 for item in evidence))
         closed = close_boundary_loops(frame)
-        # The inner hole's cap continues the sheet; the outer rim's cap would fold
-        # the sheet back onto itself and is refused.
-        self.assertEqual(len(closed.faces), len(frame.faces) + 2)
-        self.assertEqual(inspect(closed).open_edges, 4)
+        self.assertEqual(len(closed.faces), len(frame.faces))
+        self.assertEqual(inspect(closed).open_edges, inspect(frame).open_edges)
+        self.assertEqual(len(fill_small_holes(frame).faces), len(frame.faces))
+
+    def test_curved_hole_keeps_normal_trend_evidence_and_is_filled(self):
+        hole = build_family("hole_removed_face")
+        evidence = [item[2] for item in boundary_regions(
+            edges(hole.faces), hole.points, face_normals=face_normals(hole.points, hole.faces),
+            faces=hole.faces)]
+        self.assertEqual(len(evidence), 1)
+        self.assertFalse(evidence[0]["design_like"])
+        self.assertGreater(evidence[0]["normal_spread_deg"], 0.0)
+        self.assertIn("normal_trend_slope_deg", evidence[0])
+        closed = close_boundary_loops(hole)
+        self.assertEqual(inspect(closed).open_edges, 0)
 
     def test_remove_flat_shells_drops_only_sliver_debris(self):
         cube = build_family("clean")

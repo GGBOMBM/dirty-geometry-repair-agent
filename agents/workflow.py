@@ -556,7 +556,8 @@ class RepairRun:
         native = []
         if d.tier < 2:
             if d.open_edges:
-                if analysis.get("cgal_fillable_boundary_count", 0) == analysis.get("boundary_count", 0) > 0:
+                if (analysis.get("cgal_fillable_boundary_count", 0) == analysis.get("boundary_count", 0) > 0
+                        and not analysis.get("design_like_boundary_count", 0)):
                     native.append("cgal_fill_holes")
                 native.extend(("occ_sew_faces", "occ_shape_fix"))
             if d.nonmanifold_edges or d.nonmanifold_vertices:
@@ -1279,7 +1280,9 @@ class RepairRun:
                     extension_operators={name: description for name, description in OPERATORS.items()
                                          if (name not in NATIVE_OPERATORS or name in self.native_registry)
                                          and (name != PATCH_REBUILD or d.self_intersections <= PATCH_MAX_PAIRS)
-                                         and (name != "cgal_fill_holes" or analysis["cgal_fillable_boundary_count"])},
+                                         and (name != "cgal_fill_holes"
+                                              or (analysis["cgal_fillable_boundary_count"]
+                                                  and not analysis.get("design_like_boundary_count", 0)))},
                     extension_max_steps=MAX_STEPS,
                     extension_evidence=evidence,
                 )

@@ -211,6 +211,15 @@ opening is bounded by a closed rim instead of an open boundary (a through-openin
 in a watertight mesh), filling it needs a cut along the rim and a cover whose face
 normals follow the adjacent sheet: write that as a source tool when no listed
 operator does it, and never merely sew the thin rim slits.
+Boundary regions also report normal_spread_deg (how much the surrounding normals
+turn around the loop) and a linear normal-trend fit: normal_trend_slope_deg (how
+fast the normals rotate across the opening), normal_trend_residual_deg (how smooth
+that trend is) and normal_trend_prediction_cos (whether the extrapolated trend
+agrees with the cap normal). A cap must match both the mean normal and that trend;
+if the trend contradicts the cap, do not force a planar cover. Openings with
+planar_surround / design_like true sit in a flat sheet (windows, portholes,
+doorways): they are normal features, not defects — never fill or close them, and
+do not propose cgal_fill_holes while design-like loops exist.
 Other eligible recipe operators include flap removal, small-hole filling and
 Manifold conversion. Use component union only when distinct outward closed shells
 intersect and the evidence supports treating them as one solid. Conditions inside a

@@ -214,6 +214,17 @@ def close_boundary_loops(mesh: Mesh) -> Mesh:
         span = max(float(np.ptp(points, axis=0).max()), 1e-300)
         if float(np.abs((loop_points - loop_points[0]) @ normal).max()) > 1e-6 * span:
             continue  # a non-planar loop would fold a projected cap; leave it for a seam/closure kernel
+        surrounding = []
+        for index in range(len(loop)):
+            a, b = loop[index], loop[(index + 1) % len(loop)]
+            key = (a, b) if a < b else (b, a)
+            surrounding.append(incidence[key][0][0])
+        if all(float(np.abs((points[faces[face]] - loop_points[0]) @ normal).max()) <= 1e-6 * span
+               and abs(float(surface_normals[face] @ normal)) >= 0.999 for face in surrounding):
+            # The whole neighbourhood is coplanar with the loop: a designed planar
+            # opening (window, porthole, doorway). Filling it would erase a normal
+            # feature; leave it open.
+            continue
         loop_edges = {tuple(sorted((loop[i], loop[(i + 1) % len(loop)]))) for i in range(len(loop))}
         existing = {tuple(sorted((int(a), int(b)))) for a, b in edges(faces)}
         axis = np.array([1.0, 0.0, 0.0]) if abs(normal[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
@@ -272,11 +283,13 @@ def close_boundary_loops(mesh: Mesh) -> Mesh:
 
 def fill_small_holes(mesh: Mesh) -> Mesh:
     valid = ~degenerate_mask(mesh.normalized(), mesh.faces)
-    incidence = edges(mesh.faces[valid])
-    surface_normals = face_normals(mesh.points, mesh.faces[valid])
+    valid_faces = mesh.faces[valid]
+    incidence = edges(valid_faces)
+    surface_normals = face_normals(mesh.points, valid_faces)
     eligible = {vertices for vertices, _, evidence in boundary_regions(
-                    incidence, mesh.points, face_normals=surface_normals)
-                if is_small_hole(evidence) and evidence.get("normal_agreement_mean", 0.0) >= -0.5}
+                    incidence, mesh.points, face_normals=surface_normals, faces=valid_faces)
+                if is_small_hole(evidence) and evidence.get("normal_agreement_mean", 0.0) >= -0.5
+                and not evidence.get("design_like", False)}
     if not eligible:
         return mesh
     surface = Trimesh(vertices=mesh.points, faces=mesh.faces[valid].copy(), process=False)
