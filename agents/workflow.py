@@ -1361,7 +1361,8 @@ class RepairRun:
                         self.journal.agent_event(self.id, parent.id, "planner_observation", {
                             "tool": "visual", "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
                 if (not actions and parent.artifact not in self.visual_followups
-                        and any(item.get("tool") == "visual" for item in observations)
+                        and (parent.artifact in self.visual_inspections
+                             or any(item.get("tool") == "visual" for item in observations))
                         and self.source_sandbox is not None
                         and self.model_calls + 1 < self.call_limit("planner")):
                     self.visual_followups.add(parent.artifact)
