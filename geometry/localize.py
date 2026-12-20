@@ -25,9 +25,21 @@ def _region(points, mesh, kind, face_ids, **evidence):
     }
 
 
-def boundary_regions(incidence, points, vertex_keys=None):
+def face_normals(points, faces):
+    """Unit normal per triangle (zero for degenerate triangles)."""
+    triangles = points[faces]
+    normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+    lengths = np.linalg.norm(normals, axis=1)
+    lengths[lengths == 0] = 1.0
+    return normals / lengths[:, None]
+
+
+def boundary_regions(incidence, points, vertex_keys=None, face_normals=None):
     """Summarize each boundary loop. Callers that already deduplicated the point
-    array pass ``vertex_keys`` to avoid repeating the same lexicographic sort."""
+    array pass ``vertex_keys`` to avoid repeating the same lexicographic sort.
+    With ``face_normals`` (unit normal per face) every closed, consistently wound,
+    simple loop also reports its oriented cap normal and how that normal agrees
+    with the faces that border the loop."""
     if vertex_keys is None:
         _, vertex_keys = np.unique(points, axis=0, return_inverse=True)
     graph = defaultdict(set)
@@ -50,11 +62,51 @@ def boundary_regions(incidence, points, vertex_keys=None):
         for a, b in border:
             key = tuple(sorted((vertex_keys[a], vertex_keys[b])))
             matching_edges += coincident[key] > 1
-        yield frozenset(vertices), [face for face, _ in neighbors], {
+        evidence = {
             "edge_count": len(border), "vertex_count": len(vertices), "closed_loop": closed,
             "consistent_winding": directed, "coincident_boundary_edges": matching_edges,
             "edge_vertex_ids": sorted(border)[:32],
         }
+        if face_normals is not None and closed and directed and len(border) == len(vertices):
+            start = min(vertices)
+            loop = [start]
+            previous, current = None, start
+            while True:
+                following = next(vertex for vertex in graph[current] if vertex != previous)
+                if following == start:
+                    break
+                loop.append(following)
+                previous, current = current, following
+            if len(loop) == len(vertices):
+                loop_points = points[loop]
+                normal = np.zeros(3)
+                for index in range(len(loop)):
+                    a, b = loop_points[index], loop_points[(index + 1) % len(loop)]
+                    normal += np.array([(a[1] - b[1]) * (a[2] + b[2]),
+                                        (a[2] - b[2]) * (a[0] + b[0]),
+                                        (a[0] - b[0]) * (a[1] + b[1])])
+                length = float(np.linalg.norm(normal))
+                if length > 1e-12:
+                    normal /= length
+                    flags = []
+                    adjacent = []
+                    for index in range(len(loop)):
+                        a, b = loop[index], loop[(index + 1) % len(loop)]
+                        key = (a, b) if a < b else (b, a)
+                        face, direction = incidence[key][0]
+                        flags.append(direction if a < b else not direction)
+                        adjacent.append(face_normals[face])
+                    if all(flags) or not any(flags):
+                        # Same orientation rule as close_boundary_loops: the cap normal
+                        # is -Newell when the boundary edges follow the loop order.
+                        cap = -normal if all(flags) else normal
+                        dots = np.asarray(adjacent) @ cap
+                        evidence.update({
+                            "cap_normal": [round(float(value), 4) for value in cap],
+                            "normal_agreement_mean": round(float(dots.mean()), 3),
+                            "normal_agreement_min": round(float(dots.min()), 3),
+                        })
+        yield frozenset(vertices), [face for face, _ in neighbors], evidence
 
 
 def is_small_hole(evidence: dict) -> bool:
@@ -228,7 +280,8 @@ def localize(mesh: Mesh, intersection_pairs, total_intersections: int, *,
             long_edge_face=seam.face, opposing_faces=seam.opposing_faces,
             normalized_offset=seam.normalized_offset, segment_fraction=seam.segment_fraction)
 
-    for vertices, ids, evidence in boundary_regions(incidence, mesh.points, vertex_keys):
+    for vertices, ids, evidence in boundary_regions(incidence, mesh.points, vertex_keys,
+                                                    face_normals(mesh.points, mesh.faces)):
         fillable += is_small_hole(evidence)
         cgal_fillable += is_cgal_hole(evidence)
         boundary_count += 1

@@ -27,7 +27,7 @@ TOOL_DESCRIPTIONS = {
     "orient_min_conflict": "Flip faces to minimize conflicting shared-edge winding constraints; never fails on contradictory constraints.",
     "remove_flaps": "Remove faces with two open edges attached to a nonmanifold edge.",
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
-    "close_boundary_loops": "Cap every simple, consistently wound boundary loop of any length with a planar patch; branched, coincident or winding-inconsistent loops are left untouched.",
+    "close_boundary_loops": "Cap every simple, consistently wound boundary loop of any length with a planar patch; branched, coincident, winding-inconsistent loops and caps whose normal points strongly against the surrounding faces (folded seam slits) are left untouched.",
     "voxel_rebuild": "Resample the surface from a per-shell winding field into a closed, consistently oriented manifold (reshapes the geometry; for open or inconsistently wound shells that surface-level tools cannot close).",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
     "remove_flat_shells": "Drop planar sliver shells (each at most 1% of the surface area) that overlap the object while non-flat shells own the surface. Does not touch flat sheet models.",
@@ -200,6 +200,17 @@ reduce the intersection count. Before proposing cgal_fill_holes, compare
 native_composition.boundary_loops with cgal_fillable_loops; the step fails unless
 every loop is separate, consistently wound, has at most 4096 edges and no
 coincident seams.
+Boundary regions now carry cap_normal together with the dot products against the
+faces that border the loop (normal_agreement_mean / normal_agreement_min) and local
+observations carry face_normals. Use them when filling a hole: the cap must continue
+the surrounding sheet. A hole in a closed surface gives a positive agreement, a
+convex corner (a box face) can sit near zero, and a cap strongly opposed to the
+surrounding faces (agreement below -0.5) would fold the surface back; the fillers
+skip such loops, which are folded seam slits rather than holes. When a visible
+opening is bounded by a closed rim instead of an open boundary (a through-opening
+in a watertight mesh), filling it needs a cut along the rim and a cover whose face
+normals follow the adjacent sheet: write that as a source tool when no listed
+operator does it, and never merely sew the thin rim slits.
 Other eligible recipe operators include flap removal, small-hole filling and
 Manifold conversion. Use component union only when distinct outward closed shells
 intersect and the evidence supports treating them as one solid. Conditions inside a

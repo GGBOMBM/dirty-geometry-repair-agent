@@ -6,7 +6,7 @@ from importlib.metadata import version
 import numpy as np
 from trimesh import Trimesh, repair
 
-from geometry.localize import boundary_regions, is_small_hole
+from geometry.localize import boundary_regions, face_normals, is_small_hole
 from geometry.mesh import Mesh, degenerate_mask, edges
 from geometry.rebuild import voxel_rebuild
 from geometry.seams import find_seam_splits, surface_incidence
@@ -160,6 +160,7 @@ def close_boundary_loops(mesh: Mesh) -> Mesh:
     faces = mesh.faces
     if not len(faces):
         return mesh
+    surface_normals = face_normals(mesh.points, faces)
     incidence = edges(faces)
     adjacency = defaultdict(set)
     for (a, b), items in incidence.items():
@@ -242,9 +243,28 @@ def close_boundary_loops(mesh: Mesh) -> Mesh:
         if not valid:
             continue  # the cap would reuse an interior edge and create a nonmanifold edge
         reverse = all(forward)
+        oriented = []
         for triangle in triangles:
             patch = [loop[index] for index in triangle]
-            caps.append(patch[::-1] if reverse else patch)
+            oriented.append(patch[::-1] if reverse else patch)
+        # Cap normal compared with the faces around the loop: a cap that points
+        # against the surrounding sheet folds the surface back instead of filling
+        # the hole. Convex corners (box/tetra holes) legitimately score near zero
+        # or slightly negative; only a strongly opposed cap is refused.
+        cap_points = mesh.points[np.asarray(oriented)]
+        cap_normal = np.cross(cap_points[:, 1] - cap_points[:, 0],
+                              cap_points[:, 2] - cap_points[:, 0]).sum(axis=0)
+        cap_length = float(np.linalg.norm(cap_normal))
+        if cap_length > 0:
+            adjacent = []
+            for index in range(len(loop)):
+                a, b = loop[index], loop[(index + 1) % len(loop)]
+                key = (a, b) if a < b else (b, a)
+                adjacent.append(surface_normals[incidence[key][0][0]])
+            agreement = float(np.mean(np.asarray(adjacent) @ (cap_normal / cap_length)))
+            if agreement < -0.5:
+                continue
+        caps.extend(oriented)
     if not caps:
         return mesh
     return Mesh(mesh.points, np.vstack((faces, np.asarray(caps, dtype=np.int64))))
@@ -253,8 +273,10 @@ def close_boundary_loops(mesh: Mesh) -> Mesh:
 def fill_small_holes(mesh: Mesh) -> Mesh:
     valid = ~degenerate_mask(mesh.normalized(), mesh.faces)
     incidence = edges(mesh.faces[valid])
-    eligible = {vertices for vertices, _, evidence in boundary_regions(incidence, mesh.points)
-                if is_small_hole(evidence)}
+    surface_normals = face_normals(mesh.points, mesh.faces[valid])
+    eligible = {vertices for vertices, _, evidence in boundary_regions(
+                    incidence, mesh.points, face_normals=surface_normals)
+                if is_small_hole(evidence) and evidence.get("normal_agreement_mean", 0.0) >= -0.5}
     if not eligible:
         return mesh
     surface = Trimesh(vertices=mesh.points, faces=mesh.faces[valid].copy(), process=False)

@@ -81,7 +81,10 @@ def neighborhood(mesh: Mesh, pairs, face_ids, edge, rings: int, *, bounded_halo:
             blockers.append("no_intersections_inside_isolated_patch")
     else:
         blockers.append("no_editable_faces")
+    unit_normals = {int(face): (vector / max(float(np.linalg.norm(vector)), 1e-30)).round(4).tolist()
+                    for face, vector in normals.items()}
     return {"face_ids": ids, "faces": mesh.faces[ids].tolist(), "edges": junction_edges,
+            "face_normals": unit_normals,
             "rings": actual_rings,
             "isolated_face_ids": editable, "isolated_vertex_ids": used.tolist(), "isolated_intersections": isolated_pairs,
             "isolated_native_blockers": blockers,

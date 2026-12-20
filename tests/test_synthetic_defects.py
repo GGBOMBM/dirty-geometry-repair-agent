@@ -4,8 +4,8 @@ import unittest
 
 import numpy as np
 
-from geometry.localize import localize
-from geometry.mesh import Mesh, inspect
+from geometry.localize import boundary_regions, face_normals, localize
+from geometry.mesh import Mesh, edges, inspect
 from geometry.root_cause import root_cause_summary
 from geometry.synthetic import (
     DEFECT_FAMILIES,
@@ -220,6 +220,22 @@ class SyntheticOperatorTests(unittest.TestCase):
         same = close_boundary_loops(mobius)
         self.assertEqual(len(same.faces), len(mobius.faces))
         self.assertEqual(inspect(same).open_edges, inspect(mobius).open_edges)
+
+    def test_boundary_normal_evidence_and_the_folded_cap_gate(self):
+        points = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0],
+                           [.5, .5, 0], [1.5, .5, 0], [1.5, 1.5, 0], [.5, 1.5, 0]], float)
+        faces = np.array([[0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                          [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+        frame = Mesh(points, faces)
+        evidence = [item[2] for item in boundary_regions(
+            edges(frame.faces), frame.points, face_normals=face_normals(frame.points, frame.faces))]
+        agreements = sorted(round(item["normal_agreement_mean"], 3) for item in evidence)
+        self.assertEqual(agreements, [-1.0, 1.0])
+        closed = close_boundary_loops(frame)
+        # The inner hole's cap continues the sheet; the outer rim's cap would fold
+        # the sheet back onto itself and is refused.
+        self.assertEqual(len(closed.faces), len(frame.faces) + 2)
+        self.assertEqual(inspect(closed).open_edges, 4)
 
     def test_remove_flat_shells_drops_only_sliver_debris(self):
         cube = build_family("clean")
