@@ -1340,7 +1340,9 @@ class RepairRun:
                         and self.source_sandbox is not None and self.model_calls + 1 < self.call_limit("planner")):
                     self.visual_inspections.add(parent.artifact)
                     try:
-                        from geometry.render import render_views
+                        import numpy as np
+
+                        from geometry.render import render_view, render_views
                         visual_dir = Path(self.snapshots.root).parent / "visual"
                         views = [render_views(self.snapshots.load(self.root_artifact), visual_dir,
                                               f"{self.id}-{parent.id}-auto-before", size=480)]
@@ -1349,8 +1351,23 @@ class RepairRun:
                                                       f"{self.id}-{parent.id}-auto-after", size=480))
                         labels = ["before side", "before front", "before top"]
                         labels += ["after side", "after front", "after top"] if len(views) > 1 else []
+                        parent_mesh = self.snapshots.load(parent.artifact)
+                        span = max(float(np.ptp(parent_mesh.points, axis=0).max()), 1e-300)
+                        centers, radius = self.visual_closeups(parent_mesh, self.intersection_pairs.get(parent.artifact, []), span)
+                        zoom_images = []
+                        for index, center in enumerate(centers):
+                            zoom_images.append(render_view(self.snapshots.load(self.root_artifact), visual_dir,
+                                                           f"{self.id}-{parent.id}-auto-before-zoom{index}", "side",
+                                                           size=480, center=tuple(center), radius=radius))
+                            if self.root_artifact != parent.artifact:
+                                zoom_images.append(render_view(parent_mesh, visual_dir,
+                                                               f"{self.id}-{parent.id}-auto-after-zoom{index}", "side",
+                                                               size=480, center=tuple(center), radius=radius))
+                            labels += ["before zoom site " + str(index)] + (["after zoom site " + str(index)]
+                                                                           if self.root_artifact != parent.artifact else [])
                         observation = {"tool": "visual", "labels": labels,
-                                       "images": [str(path) for group in views for path in group],
+                                       "images": [str(path) for group in views for path in group]
+                                                 + [str(path) for path in zoom_images],
                                        "note": "No text candidate was left. Look at these views, identify how the "
                                                "remaining defect arose, then propose the operation that removes that cause."}
                         observations = [*observations, observation]
@@ -1439,12 +1456,35 @@ class RepairRun:
                 "plan_diagnosis": diagnosis, "plan_reason": reason, "inspection_request": None,
                 "focus_region": focus["region_id"] if focus else None}
 
+    def visual_closeups(self, mesh, pairs, span, radius_scale=0.035, max_centers=2):
+        """Centres of the small defect sites (open edges, then intersection pairs)."""
+        import numpy as np
+
+        from geometry.mesh import edges
+        points, faces = mesh.points, mesh.faces
+        incidence = edges(faces)
+        mids = [((points[a] + points[b]) * 0.5, a, b) for (a, b), items in incidence.items()
+                if len(items) == 1]
+        if not mids and pairs:
+            mids = [(points[faces[a]].mean(axis=0), None, None) for a, _ in pairs[:4]
+                    if len(np.unique(faces[a])) == 3]
+        radius = max(radius_scale * span, 1e-9)
+        centers = []
+        for middle, _, _ in mids:
+            if all(np.linalg.norm(middle - center) > radius for center in centers):
+                centers.append(middle)
+            if len(centers) >= max_centers:
+                break
+        return centers, radius
+
     async def observe_plan(self, state: SearchState) -> SearchState:
         parent = state["parent"]
         request = state["inspection_request"]
         if (request.kind == "visual" and not (request.region_ids or request.face_ids
                                               or request.edge or request.zone_id or request.offset)):
-            from geometry.render import render_views
+            import numpy as np
+
+            from geometry.render import render_view, render_views
             visual_dir = Path(self.snapshots.root).parent / "visual"
             views = [render_views(self.snapshots.load(self.root_artifact), visual_dir,
                                   f"{self.id}-{parent.id}-before", size=480)]
@@ -1453,8 +1493,23 @@ class RepairRun:
                                           f"{self.id}-{parent.id}-after", size=480))
             labels = ["before side", "before front", "before top"]
             labels += ["after side", "after front", "after top"] if len(views) > 1 else []
+            parent_mesh = self.snapshots.load(parent.artifact)
+            span = max(float(np.ptp(parent_mesh.points, axis=0).max()), 1e-300)
+            centers, radius = self.visual_closeups(parent_mesh, self.intersection_pairs.get(parent.artifact, []), span)
+            zoom_images = []
+            for index, center in enumerate(centers):
+                zoom_images.append(render_view(self.snapshots.load(self.root_artifact), visual_dir,
+                                               f"{self.id}-{parent.id}-before-zoom{index}", "side",
+                                               size=480, center=tuple(center), radius=radius))
+                if self.root_artifact != parent.artifact:
+                    zoom_images.append(render_view(parent_mesh, visual_dir,
+                                                   f"{self.id}-{parent.id}-after-zoom{index}", "side",
+                                                   size=480, center=tuple(center), radius=radius))
+                labels += ["before zoom site " + str(index)] + (["after zoom site " + str(index)]
+                                                               if self.root_artifact != parent.artifact else [])
             observation = {"tool": "visual", "labels": labels,
-                           "images": [str(path) for group in views for path in group]}
+                           "images": [str(path) for group in views for path in group]
+                                     + [str(path) for path in zoom_images]}
             self.journal.agent_event(self.id, parent.id, "planner_observation", {
                 "tool": "visual", "images": observation["images"]})
             return {'observations': [*state.get('observations', []), observation],
