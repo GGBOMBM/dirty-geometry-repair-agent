@@ -60,6 +60,7 @@ OPERATORS = {
     "orient_components": "Correct winding per edge-connected component, preserving contradictory components and vertex coordinates.",
     "fill_small_holes": "Fill isolated, consistently directed triangular or quadrilateral boundary loops.",
     "close_boundary_loops": "Cap every simple, consistently wound boundary loop of any length; branched, coincident, winding-inconsistent loops and caps facing strongly against the surrounding faces are left untouched.",
+    "cap_openings": "Cap simple boundary loops with a planar or trend-following curved patch fitted to the surrounding normals; skips designed planar openings and folded caps.",
     "remove_flaps": "Remove a face with two open edges attached to an edge shared by more than two faces.",
     "remove_flat_shells": (
         "Drop planar sliver shells (each at most 1% of the surface area) that overlap the object "

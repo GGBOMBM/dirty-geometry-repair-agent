@@ -182,6 +182,8 @@ class PlanningAgent:
         if d.open_edges or d.nonmanifold_edges or d.nonmanifold_vertices or not actions:
             actions.append("manifold_merge")
         if d.open_edges:
+            actions.append("cap_openings")
+        if d.open_edges:
             actions.append("close_boundary_loops")
         # A voxel rebuild is a reshaping fallback for substantial surfaces; a tiny
         # fragment (a couple of triangles) must not be inflated into a solid.

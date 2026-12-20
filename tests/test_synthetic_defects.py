@@ -24,6 +24,7 @@ from geometry.synthetic import (
 from mcp_servers.native_backend import _repeat_remove_self_intersections
 from mcp_servers.tools import (
     WindingConflict,
+    cap_openings,
     cleanup,
     close_boundary_loops,
     fill_small_holes,
@@ -253,6 +254,35 @@ class SyntheticOperatorTests(unittest.TestCase):
         self.assertIn("normal_trend_slope_deg", evidence[0])
         closed = close_boundary_loops(hole)
         self.assertEqual(inspect(closed).open_edges, 0)
+
+    def test_cap_openings_follows_surface_normals_and_protects_windows(self):
+        from geometry.mesh import edges as mesh_edges
+        from geometry.synthetic import sphere
+        surface = sphere(2)
+        counts = np.bincount(surface.faces.ravel())
+        centre = int(np.argmax(counts))
+        open_mesh = Mesh(surface.points, surface.faces[~np.any(surface.faces == centre, axis=1)])
+        self.assertEqual(inspect(open_mesh).open_edges, int(counts[centre]))
+        capped = cap_openings(open_mesh)
+        diagnostics = inspect(capped)
+        self.assertEqual(diagnostics.open_edges, 0)
+        self.assertEqual(diagnostics.tier, 2)
+        new_faces = capped.faces[len(open_mesh.faces):]
+        self.assertGreater(len(new_faces), 0)
+        triangles = capped.points[new_faces]
+        normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
+        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        centres = triangles.mean(axis=1)
+        radial = centres / np.linalg.norm(centres, axis=1)[:, None]
+        self.assertGreater(float(np.mean(np.sum(normals * radial, axis=1))), 0.5)
+        # A designed planar opening (frame) is left untouched.
+        points = np.array([[0, 0, 0], [2, 0, 0], [2, 2, 0], [0, 2, 0],
+                           [.5, .5, 0], [1.5, .5, 0], [1.5, 1.5, 0], [.5, 1.5, 0]], float)
+        frames = np.array([[0, 1, 5], [0, 5, 4], [1, 2, 6], [1, 6, 5],
+                           [2, 3, 7], [2, 7, 6], [3, 0, 4], [3, 4, 7]])
+        frame = Mesh(points, frames)
+        self.assertEqual(len(cap_openings(frame).faces), len(frame.faces))
+        self.assertEqual(len(mesh_edges(frame.faces)), len(mesh_edges(frames)))
 
     def test_remove_flat_shells_drops_only_sliver_debris(self):
         cube = build_family("clean")

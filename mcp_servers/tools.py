@@ -8,6 +8,7 @@ from trimesh import Trimesh, repair
 
 from geometry.localize import boundary_regions, face_normals, is_small_hole
 from geometry.mesh import Mesh, degenerate_mask, edges
+from geometry.openings import cap_openings
 from geometry.rebuild import voxel_rebuild
 from geometry.seams import find_seam_splits, surface_incidence
 from geometry.topology import face_components
@@ -454,6 +455,7 @@ TOOLS = {
     "remove_flaps": (remove_flaps, "numpy"),
     "fill_small_holes": (fill_small_holes, "trimesh"),
     "close_boundary_loops": (close_boundary_loops, "numpy"),
+    "cap_openings": (cap_openings, "mapbox_earcut"),
     "align_t_junction_seams": (align_t_junction_seams, "numpy"),
     "manifold_merge": (manifold_merge, "manifold3d"),
     "remove_flat_shells": (remove_flat_shells, "numpy"),

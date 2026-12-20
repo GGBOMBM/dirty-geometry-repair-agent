@@ -28,6 +28,7 @@ TOOL_DESCRIPTIONS = {
     "remove_flaps": "Remove faces with two open edges attached to a nonmanifold edge.",
     "fill_small_holes": "Fill isolated directed boundary loops of three or four vertices.",
     "close_boundary_loops": "Cap every simple, consistently wound boundary loop of any length with a planar patch; branched, coincident, winding-inconsistent loops and caps whose normal points strongly against the surrounding faces (folded seam slits) are left untouched.",
+    "cap_openings": "Cap simple boundary loops with a planar or trend-following curved patch (interior points fitted to the surrounding normals); skips designed planar openings (windows/portholes) and folded caps.",
     "voxel_rebuild": "Resample the surface from a per-shell winding field into a closed, consistently oriented manifold (reshapes the geometry; for open or inconsistently wound shells that surface-level tools cannot close).",
     "align_t_junction_seams": "Split a long boundary edge at an existing vertex to match two opposing short edges. Keeps vertex coordinates unchanged.",
     "remove_flat_shells": "Drop planar sliver shells (each at most 1% of the surface area) that overlap the object while non-flat shells own the surface. Does not touch flat sheet models.",
@@ -211,6 +212,9 @@ opening is bounded by a closed rim instead of an open boundary (a through-openin
 in a watertight mesh), filling it needs a cut along the rim and a cover whose face
 normals follow the adjacent sheet: write that as a source tool when no listed
 operator does it, and never merely sew the thin rim slits.
+For open boundaries, prefer cap_openings when a loop is curved or non-planar: it
+fits the surrounding normal trend and builds a planar or curved cover, while
+protecting designed planar openings. close_boundary_loops only caps planar loops.
 Boundary regions also report normal_spread_deg (how much the surrounding normals
 turn around the loop) and a linear normal-trend fit: normal_trend_slope_deg (how
 fast the normals rotate across the opening), normal_trend_residual_deg (how smooth
