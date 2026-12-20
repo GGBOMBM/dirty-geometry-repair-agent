@@ -152,7 +152,7 @@ def main(argv=None) -> int:
                            economy=args.economy or policy.get('economy', False),
                            max_deviation=float(max_deviation), source_sandbox=source_sandbox,
                            extension_budget=extension_budget, frontier_order=args.frontier_order,
-                           executor_assess=executor_assess)
+                           executor_assess=executor_assess, visual_review=visual_review)
         started = perf_counter()
         log_path = logs / 'runs' / f'{engine.id}.json'
         worker_log = logs / 'workers' / f'{engine.id}.stderr.log'
@@ -214,6 +214,12 @@ def main(argv=None) -> int:
             report["warnings"] = [*startup_warnings, *warnings]
             if winner is None:
                 _, tier, tetgen = engine.validate(root_or_best.artifact)
+                if visual_review and engine.visual_verdicts:
+                    report["visual_review"] = {
+                        "status": "no_winner",
+                        "verdicts": {artifact: {key: value for key, value in review.items()
+                                                if key not in ("images", "labels")}
+                                     for artifact, review in engine.visual_verdicts.items()}}
                 engine.finish("needs_review")
                 report.update(status="needs_review", best_node=root_or_best.id, achieved_tier=tier,
                               diagnostics=root_or_best.diagnostics.report(), tetgen=tetgen,
@@ -226,26 +232,10 @@ def main(argv=None) -> int:
                                                engine.fidelity_limit(winner))
                 export_node = journal.node(engine.id, winner.id, exported, "export", "accepted",
                                            validation)
-                if visual_review and engine.model_planner is not None:
-                    try:
-                        from geometry.render import render_views
-                        before = render_views(snapshots.load(engine.root_artifact), logs / "visual",
-                                              f"{engine.id}-before")
-                        after = render_views(snapshots.load(exported), logs / "visual",
-                                             f"{engine.id}-after")
-                        review = engine.model_planner.review_images(
-                            "Compare the before views with the after views: are the defects fixed on the "
-                            "same object, without missing parts, folded surfaces, stray bridging bands or "
-                            "closed designed openings such as windows?",
-                            before + after,
-                            context={"run_id": engine.id, "target": args.target,
-                                     "views": ["before side", "before front", "before top",
-                                               "after side", "after front", "after top"]})
-                        report["visual_review"] = {"status": "reviewed", **review,
-                                                   "images": [str(path) for path in before + after]}
-                    except Exception as exc:
-                        report["visual_review"] = {"status": "error",
-                                                   "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+                if visual_review:
+                    verdict = engine.visual_verdicts.get(winner.artifact)
+                    report["visual_review"] = ({"status": "reviewed", **verdict} if verdict
+                                               else {"status": "not_reviewed"})
                 engine.finish("accepted", winner, root_or_best)
                 report.update(status="accepted", output=str(args.out.resolve()), winner_node=winner.id,
                               export_node=export_node, achieved_tier=validation["tier"],

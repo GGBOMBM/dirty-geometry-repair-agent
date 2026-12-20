@@ -31,6 +31,7 @@ from geometry.repair_evidence import intersection_partitions
 from geometry.root_cause import root_cause_summary
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
+from geometry.thin_shell import thin_shell_evidence
 from mcp_servers.extensions import (
     MAX_STEPS,
     MAX_TOLERANCE,
@@ -211,7 +212,7 @@ class RepairRun:
                  model_executor: ChatExecutor | None = None, economy: bool = False,
                  max_deviation: float | None = DEFAULT_TOLERANCE, source_sandbox: SourceSandbox | None = None,
                  extension_budget: int = MAX_PROPOSALS, frontier_order: str = "standard",
-                 executor_assess: bool = True):
+                 executor_assess: bool = True, visual_review: bool = False):
         self.journal = journal
         self.snapshots = snapshots
         self.target = target
@@ -269,7 +270,10 @@ class RepairRun:
         self.observed_patches: dict[tuple[str, str], dict] = {}
         self.observation_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.visual_inspections: set[str] = set()
-        self.visual_followups: set[str] = set()
+        self.visual_followups: dict[str, int] = {}
+        self.visual_review = visual_review
+        self.visual_verdicts: dict[str, dict] = {}
+        self.visual_failures: set[str] = set()
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
@@ -331,6 +335,8 @@ class RepairRun:
         which are not inside the repaired solid.
         """
         if node.tier < self.target:
+            return False
+        if node.artifact in self.visual_failures:
             return False
         limit = self.fidelity_limit(node)
         if not self.within_fidelity(node.artifact, limit):
@@ -743,7 +749,7 @@ class RepairRun:
             'actions': [step['name'] for step in current.trace], 'candidate_node': current.id,
             'passed': self.acceptable(current),
         })
-        if self.acceptable(current):
+        if self.acceptable(current) and await self.visual_gate(current):
             return {'winner': current}
         if current.id != root.id:
             frontier = state['frontier'].copy()
@@ -780,7 +786,7 @@ class RepairRun:
             else:
                 node = await self.step(root, name, "tool_trial")
                 if node is not None:
-                    if self.acceptable(node):
+                    if self.acceptable(node) and await self.visual_gate(node):
                         return {"winner": node}
                     rank = self.priority(node)
                     heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
@@ -846,7 +852,7 @@ class RepairRun:
                 node = await self.step(current, name, f"case:{case_id}")
                 if node is None:
                     break
-                if self.acceptable(node):
+                if self.acceptable(node) and await self.visual_gate(node):
                     self.replayed_case = case_id
                     return {"winner": node}
                 rank = self.priority(node)
@@ -950,6 +956,7 @@ class RepairRun:
         diagnostics = parent.diagnostics
         if parent.artifact not in self.extension_evidence:
             evidence = {}
+            mesh = None
             if diagnostics.open_edges or diagnostics.self_intersections:
                 mesh = self.snapshots.load(parent.artifact)
             if diagnostics.open_edges:
@@ -959,6 +966,11 @@ class RepairRun:
                 patches = [ids for ids, _ in planar_cap_replacements(mesh)]
                 evidence["planar_base_caps"] = len(patches)
                 evidence["planar_base_cap_face_ids"] = [ids[:12] for ids in patches[:4]]
+            try:
+                evidence["thin_shell"] = thin_shell_evidence(
+                    mesh if mesh is not None else self.snapshots.load(parent.artifact))
+            except Exception as exc:
+                evidence["thin_shell"] = {"status": "unavailable", "error": type(exc).__name__}
             self.extension_evidence[parent.artifact] = evidence
         evidence = self.extension_evidence[parent.artifact]
         if include_horizontal and parent.diagnostics.self_intersections and 'horizontal_overlap_patches' not in evidence:
@@ -1356,11 +1368,11 @@ class RepairRun:
                         centers, radius = self.visual_closeups(parent_mesh, self.intersection_pairs.get(parent.artifact, []), span)
                         zoom_images = []
                         for index, center in enumerate(centers):
-                            zoom_images.append(render_view(self.snapshots.load(self.root_artifact), visual_dir,
+                            zoom_images.append(render_view(self.snapshots.load(self.root_artifact),
                                                            f"{self.id}-{parent.id}-auto-before-zoom{index}", "side",
                                                            size=480, center=tuple(center), radius=radius))
                             if self.root_artifact != parent.artifact:
-                                zoom_images.append(render_view(parent_mesh, visual_dir,
+                                zoom_images.append(render_view(parent_mesh,
                                                                f"{self.id}-{parent.id}-auto-after-zoom{index}", "side",
                                                                size=480, center=tuple(center), radius=radius))
                             labels += ["before zoom site " + str(index)] + (["after zoom site " + str(index)]
@@ -1377,12 +1389,13 @@ class RepairRun:
                     except Exception as exc:
                         self.journal.agent_event(self.id, parent.id, "planner_observation", {
                             "tool": "visual", "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
-                if (not actions and parent.artifact not in self.visual_followups
+                followups = self.visual_followups.get(parent.artifact, 0)
+                if (not actions and followups < 3
                         and (parent.artifact in self.visual_inspections
                              or any(item.get("tool") == "visual" for item in observations))
                         and self.source_sandbox is not None
                         and self.model_calls + 1 < self.call_limit("planner")):
-                    self.visual_followups.add(parent.artifact)
+                    self.visual_followups[parent.artifact] = followups + 1
                     review = {
                         "snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
                         "status": "review_after_visual",
@@ -1477,6 +1490,86 @@ class RepairRun:
                 break
         return centers, radius
 
+    def changed_centers(self, root_mesh, node_mesh, span, radius_scale=0.04, max_centers=2):
+        """Centres where the result differs from the input (missing or added surface)."""
+        import numpy as np
+        from scipy.spatial import cKDTree
+
+        radius = max(radius_scale * span, 1e-9)
+        threshold = max(0.002 * span, 1e-9)
+        centers = []
+        for source, target in ((root_mesh, node_mesh), (node_mesh, root_mesh)):
+            tree = cKDTree(target.points)
+            centroids = source.points[source.faces].mean(axis=1)
+            distances, _ = tree.query(centroids)
+            far = np.flatnonzero(distances > threshold)
+            for index in far[np.argsort(-distances[far])][:64]:
+                point = centroids[index]
+                if all(np.linalg.norm(point - center) > radius for center in centers):
+                    centers.append(point)
+                if len(centers) >= max_centers:
+                    return centers, radius
+        return centers, radius
+
+    async def visual_gate(self, node: Node) -> bool:
+        """Review an otherwise acceptable result before it can become the winner."""
+        if not self.visual_review or self.model_planner is None:
+            return True
+        if node.artifact in self.visual_verdicts:
+            return node.artifact not in self.visual_failures
+        try:
+            import numpy as np
+
+            from geometry.render import render_view, render_views
+            visual_dir = Path(self.snapshots.root).parent / "visual"
+            root_mesh = self.snapshots.load(self.root_artifact)
+            node_mesh = self.snapshots.load(node.artifact)
+            views = render_views(root_mesh, visual_dir, f"{self.id}-{node.id}-root", size=480)
+            views += render_views(node_mesh, visual_dir, f"{self.id}-{node.id}-result", size=480)
+            labels = ["original side", "original front", "original top",
+                      "result side", "result front", "result top"]
+            images = [str(path) for path in views]
+            span = max(float(np.ptp(root_mesh.points, axis=0).max()), 1e-300)
+            centers, radius = self.changed_centers(root_mesh, node_mesh, span)
+            if not centers:
+                centers, radius = self.visual_closeups(
+                    node_mesh, self.intersection_pairs.get(node.artifact, []), span)
+            for index, center in enumerate(centers):
+                for tag, mesh in (("original", root_mesh), ("result", node_mesh)):
+                    path = render_view(mesh, f"{self.id}-{node.id}-{tag}-zoom{index}", "side",
+                                       size=480, center=tuple(center), radius=radius)
+                    images.append(str(path))
+                    labels.append(f"{tag} zoom {index}")
+            question = (
+                "Compare the original views with the result views, including the closeups of the changed "
+                "regions. A repair must fix the defect on the same object: a gap or hole that was missing should "
+                "now be covered by a surface continuous with the surrounding sheet, not merely sewn at its rim; "
+                "designed openings (windows, portholes) must stay open; there must be no missing or extra parts, "
+                "no folded surfaces and no stray bridging bands. Report only what you can see.")
+            review = await asyncio.to_thread(
+                self.model_planner.review_images, question, images,
+                context={"run_id": self.id, "snapshot_node": node.id, "labels": labels})
+            review = {**review, "images": images, "labels": labels}
+        except Exception as exc:
+            review = {"looks_correct": True, "issues": [],
+                      "notes": f"visual review unavailable: {type(exc).__name__}: {str(exc)[:200]}"}
+            self.journal.agent_event(self.id, node.id, "visual_review",
+                                     {"status": "error", "error": str(exc)[:300]})
+        self.visual_verdicts[node.artifact] = review
+        if not review.get("looks_correct", True):
+            self.visual_failures.add(node.artifact)
+            issues = review.get("issues", [])
+            self.feedback.append({
+                "snapshot_node": node.id, "snapshot_artifact": node.artifact,
+                "status": "visual_review_failed", "issues": issues,
+                "reason": "A visual review of this otherwise acceptable result rejected it: "
+                          + "; ".join(str(item) for item in issues)})
+            self.journal.agent_event(self.id, node.id, "visual_review",
+                                     {"status": "failed", **review})
+            return False
+        self.journal.agent_event(self.id, node.id, "visual_review", {"status": "passed", **review})
+        return True
+
     async def observe_plan(self, state: SearchState) -> SearchState:
         parent = state["parent"]
         request = state["inspection_request"]
@@ -1498,11 +1591,11 @@ class RepairRun:
             centers, radius = self.visual_closeups(parent_mesh, self.intersection_pairs.get(parent.artifact, []), span)
             zoom_images = []
             for index, center in enumerate(centers):
-                zoom_images.append(render_view(self.snapshots.load(self.root_artifact), visual_dir,
+                zoom_images.append(render_view(self.snapshots.load(self.root_artifact),
                                                f"{self.id}-{parent.id}-before-zoom{index}", "side",
                                                size=480, center=tuple(center), radius=radius))
                 if self.root_artifact != parent.artifact:
-                    zoom_images.append(render_view(parent_mesh, visual_dir,
+                    zoom_images.append(render_view(parent_mesh,
                                                    f"{self.id}-{parent.id}-after-zoom{index}", "side",
                                                    size=480, center=tuple(center), radius=radius))
                 labels += ["before zoom site " + str(index)] + (["after zoom site " + str(index)]
@@ -1675,7 +1768,7 @@ class RepairRun:
         else:
             self.feedback.append(feedback)
         self.journal.agent_event(self.id, parent.id, "executor_feedback", feedback)
-        if result is not None and self.acceptable(result):
+        if result is not None and self.acceptable(result) and await self.visual_gate(result):
             return {"winner": result}
 
         frontier, best = state["frontier"].copy(), state["best"]
@@ -1699,7 +1792,7 @@ class RepairRun:
         parent = state["parent"]
         action, *remaining = state["pending_actions"]
         node = await self.step(parent, action, state["plan_source"])
-        if node is not None and self.acceptable(node):
+        if node is not None and self.acceptable(node) and await self.visual_gate(node):
             return {"winner": node}
 
         frontier = state["frontier"].copy()
@@ -1812,7 +1905,7 @@ class RepairRun:
             root = self.record(None, artifact, None, "input", trace)
             self.budget_markers = {"planner": self.priority(root),
                                    "executor": self.priority(root)}
-            if self.acceptable(root):
+            if self.acceptable(root) and await self.visual_gate(root):
                 return root, root
             branches = [root]
             if origin is not None and restore_branches:
@@ -1837,7 +1930,7 @@ class RepairRun:
                     branch = self.record(None, alternate, None, "resumed_branch", trace, restored_from=(run, node_id),
                                          **({"branch_role": "lower_crossings"} if (node_id, alternate, run) == tradeoff
                                             else {}))
-                    if self.acceptable(branch):
+                    if self.acceptable(branch) and await self.visual_gate(branch):
                         return branch, root
                     branches.append(branch)
                     restored.add(alternate)

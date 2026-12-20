@@ -216,6 +216,18 @@ operator does it, and never merely sew the thin rim slits.
 For open boundaries, prefer cap_openings when a loop is curved or non-planar: it
 fits the surrounding normal trend and builds a planar or curved cover, while
 protecting designed planar openings. close_boundary_loops only caps planar loops.
+extension_evidence.thin_shell supplies measured thin-sheet structure:
+paired_face_fraction and median_thickness (faces with an opposite-normal parallel
+twin one thickness away), sharp_paired_edge_count and rim_loop_candidates with
+vertex_ids, face_ids, surrounding layer_normal, thickness and centroid. A thin-shell
+gap - a missing patch through a wall that is still watertight - shows up as a rim
+candidate whose paired faces are perpendicular to the surrounding thin layers.
+When the evidence shows such a rim around an uncovered patch and the listed tools
+cannot remove it, write one source tool that removes the rim faces and caps each
+layer's new boundary loop with faces continuing that layer's normals and normal
+trend (the candidate face_ids/vertex_ids/coordinates are the data to start from),
+then check it with inspect. Leave regular, framed, repeated or aligned windows,
+portholes and doorways open.
 Boundary regions also report normal_spread_deg (how much the surrounding normals
 turn around the loop) and a linear normal-trend fit: normal_trend_slope_deg (how
 fast the normals rotate across the opening), normal_trend_residual_deg (how smooth
@@ -230,7 +242,9 @@ Manifold conversion. Use component union only when distinct outward closed shell
 intersect and the evidence supports treating them as one solid. Conditions inside a
 recipe apply to the intermediate mesh; leave several independent alternatives in
 actions when the order of operations is uncertain.
-If extension_operators are supplied and can
+Only the supplied candidate_tools can be returned in actions; extension_operators are
+usable inside an extension recipe and each recipe step still checks its own
+precondition on the current mesh. If extension_operators are supplied and can
 address that gap, optionally include "extension":{"steps":[{"op":"weld_boundary_vertices",
 "tolerance":0.000001}]} in the same JSON object. Use only the supplied operators
 and parameter bounds. The controller will test the recipe and assign its tool
