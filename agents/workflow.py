@@ -1536,7 +1536,7 @@ class RepairRun:
                     node_mesh, self.intersection_pairs.get(node.artifact, []), span)
             for index, center in enumerate(centers):
                 for tag, mesh in (("original", root_mesh), ("result", node_mesh)):
-                    path = render_view(mesh, f"{self.id}-{node.id}-{tag}-zoom{index}", "side",
+                    path = render_view(mesh, visual_dir / f"{self.id}-{node.id}-{tag}-zoom{index}", "side",
                                        size=480, center=tuple(center), radius=radius)
                     images.append(str(path))
                     labels.append(f"{tag} zoom {index}")
