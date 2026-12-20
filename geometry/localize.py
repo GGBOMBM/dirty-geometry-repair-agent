@@ -155,9 +155,15 @@ def boundary_regions(incidence, points, vertex_keys=None, face_normals=None, fac
         yield frozenset(vertices), [face for face, _ in neighbors], evidence
 
 
+def _cap_allowed(evidence: dict) -> bool:
+    """The same normal gates the fillers apply, so evidence and tools agree."""
+    return (evidence.get("normal_agreement_mean", 0.0) >= -0.5
+            and not evidence.get("design_like", False))
+
+
 def is_small_hole(evidence: dict) -> bool:
     return (evidence["consistent_winding"] and evidence["vertex_count"] in (3, 4)
-            and evidence["coincident_boundary_edges"] == 0)
+            and evidence["coincident_boundary_edges"] == 0 and _cap_allowed(evidence))
 
 
 # A boundary loop CGAL can triangulate. The 64-edge ceiling it used to carry was our
@@ -172,7 +178,7 @@ CONTACT_EPSILON = 1e-6
 
 def is_cgal_hole(evidence: dict) -> bool:
     return (evidence["consistent_winding"] and 3 <= evidence["vertex_count"] <= MAX_CGAL_HOLE_EDGES
-            and evidence["coincident_boundary_edges"] == 0)
+            and evidence["coincident_boundary_edges"] == 0 and _cap_allowed(evidence))
 
 
 def intersection_geometry(points, first, second, *, normalize=None):
