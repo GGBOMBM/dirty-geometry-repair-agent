@@ -1206,6 +1206,9 @@ class RepairRun:
                 context['economy_result'] = self.economy_fallback
             if observations:
                 context['observations'] = observations
+                visual_images = [path for item in observations for path in (item.get("images") or [])]
+                if visual_images:
+                    context['visual_images'] = visual_images
                 context['inspection_followup'] = (
                     "Evaluate a repair on the observed scope now. If still blocked, identify the missing "
                     "geometric measurement and request only that measurement."
@@ -1396,6 +1399,23 @@ class RepairRun:
     async def observe_plan(self, state: SearchState) -> SearchState:
         parent = state["parent"]
         request = state["inspection_request"]
+        if (request.kind == "visual" and not (request.region_ids or request.face_ids
+                                              or request.edge or request.zone_id or request.offset)):
+            from geometry.render import render_views
+            visual_dir = Path(self.snapshots.root).parent / "visual"
+            views = [render_views(self.snapshots.load(self.root_artifact), visual_dir,
+                                  f"{self.id}-{parent.id}-before", size=480)]
+            if self.root_artifact != parent.artifact:
+                views.append(render_views(self.snapshots.load(parent.artifact), visual_dir,
+                                          f"{self.id}-{parent.id}-after", size=480))
+            labels = ["before side", "before front", "before top"]
+            labels += ["after side", "after front", "after top"] if len(views) > 1 else []
+            observation = {"tool": "visual", "labels": labels,
+                           "images": [str(path) for group in views for path in group]}
+            self.journal.agent_event(self.id, parent.id, "planner_observation", {
+                "tool": "visual", "images": observation["images"]})
+            return {'observations': [*state.get('observations', []), observation],
+                    'inspection_request': None}
         key = (parent.artifact, request.cache_key())
         observation = self.observation_cache.get(key)
         if observation is None:

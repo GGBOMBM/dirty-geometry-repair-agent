@@ -225,25 +225,6 @@ if the trend contradicts the cap, do not force a planar cover. Openings with
 planar_surround / design_like true sit in a flat sheet (windows, portholes,
 doorways): they are normal features, not defects — never fill or close them, and
 do not propose cgal_fill_holes while design-like loops exist.
-Remote guess for a thin-shell gap: the input may come from extracting the boundary
-of a tetrahedralization of a thin shell. Where the tetrahedra missed a thin patch,
-the extracted surface is still watertight: the hole is a thin tunnel whose short
-wall faces (roughly perpendicular to the surrounding sheet normals) join two
-parallel layers about one wall thickness apart. A mere cap on the rim, or closing
-the thin slit between the layers, leaves the patch missing. When you see such a
-thin-shell opening (two parallel sheets, thickness one wall apart, a short rim wall
-around a gap) and the listed operators cannot fix it, write a source tool for it:
-identify the rim wall faces (normals roughly perpendicular to the adjacent sheet
-normals, a narrow band), remove them so each layer exposes its own boundary loop,
-then cap each loop with faces that continue that layer - take the normals of the
-faces around the loop, fit the local normal/surface trend (a linear normal trend
-and a quadratic height field in the loop plane, as cap_openings does), put each cap
-at its own layer so the two caps never coincide, and validate with inspect
-(open edges, nonmanifold, self-intersections). Treat regular, framed, repeated or
-aligned openings (windows, portholes) as designed features and leave them open; an
-irregular thin-shell gap whose surrounding normals follow a consistent smooth trend
-is the repair target. Try it as a bounded trial when the local evidence supports it,
-or state the counts that justify a global tool.
 Other eligible recipe operators include flap removal, small-hole filling and
 Manifold conversion. Use component union only when distinct outward closed shells
 intersect and the evidence supports treating them as one solid. Conditions inside a
@@ -310,6 +291,15 @@ retriangulation within the observed patch.
 Explain how the scope and independent measurements justify the proposed edit.
 If you need region-level evidence before choosing a repair, use the supplied
 read-only ReAct action and wait for its observation: {"inspect":{"kind":"intersection"}}.
+If the remaining problem may be a shape problem that counts and text evidence miss
+(a gap that stays open, a thin feature whose sides were only sewn together, a
+missing patch, a wrongly folded surface), ask for a visual look:
+{"inspect":{"kind":"visual"}}. The controller renders shaded orthographic views of
+the current snapshot and of the original input and attaches them as images to your
+next context. Use those images together with the measured evidence to work out the
+formation cause yourself (why the defect exists and what operation removes that
+cause), state it in root_cause, and then write the tool or choose the action that
+addresses it; do not wait for the user to name the cause.
 Use offset to page within a kind, or give up to eight snapshot region_ids. The
 region_counts directory includes kinds absent from the preview. For junctions,
 inspect {"edge":[36,264],"rings":1}, or {"face_ids":[313],"rings":1}.
@@ -556,9 +546,12 @@ class InspectRegions(BaseModel):
 class ChatPlanner(ChatModel):
     def _plan(self, candidates: list[str], context: dict, *, dual: bool):
         descriptions = {**TOOL_DESCRIPTIONS, **context.get("extension_tools", {})}
-        plan = self.complete(DUAL_PLANNER_PROMPT if dual else SYSTEM_PROMPT, {
-            **context, "candidate_tools": {name: descriptions[name] for name in candidates},
-        })
+        images = list(context.get("visual_images") or [])
+        payload = {**context, "candidate_tools": {name: descriptions[name] for name in candidates}}
+        if images:
+            plan = self.complete(DUAL_PLANNER_PROMPT if dual else SYSTEM_PROMPT, payload, images=images)
+        else:
+            plan = self.complete(DUAL_PLANNER_PROMPT if dual else SYSTEM_PROMPT, payload)
         if dual and 'inspect' in plan:
             # Only the "inspect" object is required; a reply that also carries
             # reason/diagnosis (or even actions) is still a well-formed request.

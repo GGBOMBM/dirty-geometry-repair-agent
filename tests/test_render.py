@@ -78,5 +78,20 @@ class VisualReviewTests(unittest.TestCase):
         self.assertIsInstance(captured["messages"][1][1], str)
 
 
+class PlannerVisualRequestTests(unittest.TestCase):
+    def test_planner_passes_visual_images_to_the_model_call(self):
+        from agents.planner import ChatPlanner
+        planner = ChatPlanner(PlannerConfig("http://localhost:1/v1", "vision-model", "test-key"))
+        captured = {}
+
+        def fake_complete(prompt, context, images=None):
+            captured["images"] = images
+            return {"actions": [], "reason": "look", "diagnosis": "d", "root_cause": "r"}
+
+        planner.complete = fake_complete
+        planner._plan([], {"visual_images": ["before-side.png"]}, dual=True)
+        self.assertEqual(captured["images"], ["before-side.png"])
+
+
 if __name__ == "__main__":
     unittest.main()
