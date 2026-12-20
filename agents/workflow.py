@@ -268,6 +268,7 @@ class RepairRun:
         self.local_evidence_reviews: set[str] = set()
         self.observed_patches: dict[tuple[str, str], dict] = {}
         self.observation_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
+        self.visual_inspections: set[str] = set()
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
@@ -1334,6 +1335,30 @@ class RepairRun:
                 return {'inspection_request': proposal, 'pending_actions': []}
             if proposal is None:
                 d = parent.diagnostics
+                if (not actions and parent.artifact not in self.visual_inspections
+                        and self.source_sandbox is not None and self.model_calls + 1 < self.call_limit("planner")):
+                    self.visual_inspections.add(parent.artifact)
+                    try:
+                        from geometry.render import render_views
+                        visual_dir = Path(self.snapshots.root).parent / "visual"
+                        views = [render_views(self.snapshots.load(self.root_artifact), visual_dir,
+                                              f"{self.id}-{parent.id}-auto-before", size=480)]
+                        if self.root_artifact != parent.artifact:
+                            views.append(render_views(self.snapshots.load(parent.artifact), visual_dir,
+                                                      f"{self.id}-{parent.id}-auto-after", size=480))
+                        labels = ["before side", "before front", "before top"]
+                        labels += ["after side", "after front", "after top"] if len(views) > 1 else []
+                        observation = {"tool": "visual", "labels": labels,
+                                       "images": [str(path) for group in views for path in group],
+                                       "note": "No text candidate was left. Look at these views, identify how the "
+                                               "remaining defect arose, then propose the operation that removes that cause."}
+                        observations = [*observations, observation]
+                        self.journal.agent_event(self.id, parent.id, "planner_observation", {
+                            "tool": "visual", "images": observation["images"]})
+                        continue
+                    except Exception as exc:
+                        self.journal.agent_event(self.id, parent.id, "planner_observation", {
+                            "tool": "visual", "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
                 if (not actions and self.source_sandbox and self.extension_proposals < self.extension_budget
                         and (zones or analysis.get("winding_cycles")) and source == "model"
                         and parent.artifact not in self.local_evidence_reviews
