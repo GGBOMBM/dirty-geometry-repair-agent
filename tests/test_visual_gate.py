@@ -48,7 +48,6 @@ class VisualGateTests(unittest.TestCase):
         result = self.snapshots.save(Mesh(TETRA[0], TETRA[1].copy()))
         engine.root_artifact = root
         node = engine.record(None, result, None, "input", [])
-        self.assertTrue(engine.acceptable(node) or True)  # tier is checked below
         self.assertFalse(asyncio.run(engine.visual_gate(node)))
         self.assertIn(node.artifact, engine.visual_failures)
         self.assertFalse(engine.acceptable(node))
