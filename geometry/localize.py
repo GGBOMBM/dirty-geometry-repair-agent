@@ -156,9 +156,12 @@ def boundary_regions(incidence, points, vertex_keys=None, face_normals=None, fac
 
 
 def _cap_allowed(evidence: dict) -> bool:
-    """The same normal gates the fillers apply, so evidence and tools agree."""
-    return (evidence.get("normal_agreement_mean", 0.0) >= -0.5
-            and not evidence.get("design_like", False))
+    """The protection the fillers apply, so evidence and tools agree.
+
+    Only designed planar openings are excluded here; the normal agreement is
+    reported as evidence for the Planner, not used as a hard gate, because a
+    legitimate cap on a shallow convex corner also faces away from its neighbours."""
+    return not evidence.get("design_like", False)
 
 
 def is_small_hole(evidence: dict) -> bool:
