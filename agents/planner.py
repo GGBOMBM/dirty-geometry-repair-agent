@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import re
@@ -408,12 +409,22 @@ class ChatModel:
         )
         self.client = client.bind(response_format={"type": "json_object"})
 
-    def complete(self, prompt: str, context: dict) -> dict:
+    def complete(self, prompt: str, context: dict, *, images=None) -> dict:
         usage = ACTIVE_USAGE.get()
         capture = RequestUsage(usage, self.usage_role, self.config) if usage is not None else None
         try:
             options = {"max_tokens": 4096} if context.get("source_tool_environment") else {}
-            message = self.client.invoke([("system", prompt), ("human", json.dumps(context))],
+            if images:
+                human = [{"type": "text", "text": json.dumps(context)}]
+                for image in images:
+                    data = Path(image).read_bytes()
+                    mime = "image/jpeg" if str(image).lower().endswith((".jpg", ".jpeg")) else "image/png"
+                    human.append({"type": "image_url",
+                                  "image_url": {"url": f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"}})
+                content = human
+            else:
+                content = json.dumps(context)
+            message = self.client.invoke([("system", prompt), ("human", content)],
                                          config={"callbacks": [capture]} if capture else None, **options)
         except APIStatusError as exc:
             body = exc.body if isinstance(exc.body, dict) else {}
@@ -444,8 +455,38 @@ class ChatModel:
             raise PlannerError("model returned an invalid JSON response") from exc
         return reply
 
+    def review_images(self, question: str, images, context: dict | None = None) -> dict:
+        """Ask a vision-capable model to review rendered before/after views."""
+        reply = self.complete(VISUAL_REVIEW_PROMPT, {"question": question, **(context or {})},
+                              images=list(images))
+        looks = reply.get("looks_correct")
+        if not isinstance(looks, bool):
+            raise PlannerError("visual review returned an invalid verdict")
+        issues = reply.get("issues") or []
+        if not isinstance(issues, list):
+            raise PlannerError("visual review returned invalid issues")
+        return {"looks_correct": looks,
+                "issues": [str(item) for item in issues][:8],
+                "notes": str(reply.get("notes", ""))[:1000]}
+
     def clean_text(self, value: str) -> str:
         return value.replace(self.config.api_key, "[redacted]")[:1000]
+
+
+VISUAL_REVIEW_PROMPT = """You are reviewing before/after shaded renders of a surface mesh repair.
+Images are attached in this order: before views (side, front, top), then the same
+views of the repaired mesh. Each view is an orthographic render of all triangles.
+Judge visually whether the repair fixed the defects on the same object:
+- holes in a sheet should be covered by a patch that continues the surrounding
+  surface; merely sewing the thin rim between the two sides of a hole, or leaving
+  the opening visible, is wrong;
+- do not close designed openings such as windows, portholes or doorways;
+- the repaired shape must be the same object: no missing or extra parts, no folded
+  or inverted surfaces, no bridging bands between unrelated parts;
+- a legitimate repair may remove internal/hidden surfaces or split touching shells.
+Return one JSON object: {"looks_correct": true|false, "issues": ["..."], "notes": "..."}
+with "issues" empty when it looks correct. Only report what you can actually see.
+"""
 
 
 class PlanReply(BaseModel):

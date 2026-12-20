@@ -119,6 +119,9 @@ def main(argv=None) -> int:
         executor_assess = policy.get("executor_assess", True)
         if type(executor_assess) is not bool:
             raise ValueError("[repair_policy].executor_assess must be a boolean")
+        visual_review = policy.get("visual_review", False)
+        if type(visual_review) is not bool:
+            raise ValueError("[repair_policy].visual_review must be a boolean")
         source_config = settings.get('source_tools', {})
         if not isinstance(source_config, dict) or not isinstance(source_config.get('image', ''), str):
             raise ValueError('[source_tools].image must be a string')
@@ -223,6 +226,26 @@ def main(argv=None) -> int:
                                                engine.fidelity_limit(winner))
                 export_node = journal.node(engine.id, winner.id, exported, "export", "accepted",
                                            validation)
+                if visual_review and engine.model_planner is not None:
+                    try:
+                        from geometry.render import render_views
+                        before = render_views(snapshots.load(engine.root_artifact), logs / "visual",
+                                              f"{engine.id}-before")
+                        after = render_views(snapshots.load(exported), logs / "visual",
+                                             f"{engine.id}-after")
+                        review = engine.model_planner.review_images(
+                            "Compare the before views with the after views: are the defects fixed on the "
+                            "same object, without missing parts, folded surfaces, stray bridging bands or "
+                            "closed designed openings such as windows?",
+                            before + after,
+                            context={"run_id": engine.id, "target": args.target,
+                                     "views": ["before side", "before front", "before top",
+                                               "after side", "after front", "after top"]})
+                        report["visual_review"] = {"status": "reviewed", **review,
+                                                   "images": [str(path) for path in before + after]}
+                    except Exception as exc:
+                        report["visual_review"] = {"status": "error",
+                                                   "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
                 engine.finish("accepted", winner, root_or_best)
                 report.update(status="accepted", output=str(args.out.resolve()), winner_node=winner.id,
                               export_node=export_node, achieved_tier=validation["tier"],
