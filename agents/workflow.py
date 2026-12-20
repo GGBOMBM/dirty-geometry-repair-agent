@@ -269,6 +269,7 @@ class RepairRun:
         self.observed_patches: dict[tuple[str, str], dict] = {}
         self.observation_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
         self.visual_inspections: set[str] = set()
+        self.visual_followups: set[str] = set()
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
@@ -1359,6 +1360,22 @@ class RepairRun:
                     except Exception as exc:
                         self.journal.agent_event(self.id, parent.id, "planner_observation", {
                             "tool": "visual", "error": f"{type(exc).__name__}: {str(exc)[:200]}"})
+                if (not actions and parent.artifact not in self.visual_followups
+                        and any(item.get("tool") == "visual" for item in observations)
+                        and self.source_sandbox is not None
+                        and self.model_calls + 1 < self.call_limit("planner")):
+                    self.visual_followups.add(parent.artifact)
+                    review = {
+                        "snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
+                        "status": "review_after_visual",
+                        "reason": "You have just seen the rendered before/after views. Empty actions are not "
+                                  "acceptable now: either propose a source tool (extension) that removes the cause "
+                                  "you see, or state the concrete geometric blocker with its measured counts. Use "
+                                  "face_normals, the boundary/normal evidence and the view geometry to build it.",
+                    }
+                    self.feedback.append(review)
+                    self.journal.agent_event(self.id, parent.id, "planner_review", review)
+                    continue
                 if (not actions and self.source_sandbox and self.extension_proposals < self.extension_budget
                         and (zones or analysis.get("winding_cycles")) and source == "model"
                         and parent.artifact not in self.local_evidence_reviews
