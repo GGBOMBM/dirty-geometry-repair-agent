@@ -225,6 +225,25 @@ if the trend contradicts the cap, do not force a planar cover. Openings with
 planar_surround / design_like true sit in a flat sheet (windows, portholes,
 doorways): they are normal features, not defects — never fill or close them, and
 do not propose cgal_fill_holes while design-like loops exist.
+Remote guess for a thin-shell gap: the input may come from extracting the boundary
+of a tetrahedralization of a thin shell. Where the tetrahedra missed a thin patch,
+the extracted surface is still watertight: the hole is a thin tunnel whose short
+wall faces (roughly perpendicular to the surrounding sheet normals) join two
+parallel layers about one wall thickness apart. A mere cap on the rim, or closing
+the thin slit between the layers, leaves the patch missing. When you see such a
+thin-shell opening (two parallel sheets, thickness one wall apart, a short rim wall
+around a gap) and the listed operators cannot fix it, write a source tool for it:
+identify the rim wall faces (normals roughly perpendicular to the adjacent sheet
+normals, a narrow band), remove them so each layer exposes its own boundary loop,
+then cap each loop with faces that continue that layer - take the normals of the
+faces around the loop, fit the local normal/surface trend (a linear normal trend
+and a quadratic height field in the loop plane, as cap_openings does), put each cap
+at its own layer so the two caps never coincide, and validate with inspect
+(open edges, nonmanifold, self-intersections). Treat regular, framed, repeated or
+aligned openings (windows, portholes) as designed features and leave them open; an
+irregular thin-shell gap whose surrounding normals follow a consistent smooth trend
+is the repair target. Try it as a bounded trial when the local evidence supports it,
+or state the counts that justify a global tool.
 Other eligible recipe operators include flap removal, small-hole filling and
 Manifold conversion. Use component union only when distinct outward closed shells
 intersect and the evidence supports treating them as one solid. Conditions inside a
