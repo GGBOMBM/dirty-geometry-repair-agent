@@ -1368,11 +1368,11 @@ class RepairRun:
                         centers, radius = self.visual_closeups(parent_mesh, self.intersection_pairs.get(parent.artifact, []), span)
                         zoom_images = []
                         for index, center in enumerate(centers):
-                            zoom_images.append(render_view(self.snapshots.load(self.root_artifact),
+                            zoom_images.append(render_view(self.snapshots.load(self.root_artifact), visual_dir /
                                                            f"{self.id}-{parent.id}-auto-before-zoom{index}", "side",
                                                            size=480, center=tuple(center), radius=radius))
                             if self.root_artifact != parent.artifact:
-                                zoom_images.append(render_view(parent_mesh,
+                                zoom_images.append(render_view(parent_mesh, visual_dir /
                                                                f"{self.id}-{parent.id}-auto-after-zoom{index}", "side",
                                                                size=480, center=tuple(center), radius=radius))
                             labels += ["before zoom site " + str(index)] + (["after zoom site " + str(index)]
@@ -1591,11 +1591,11 @@ class RepairRun:
             centers, radius = self.visual_closeups(parent_mesh, self.intersection_pairs.get(parent.artifact, []), span)
             zoom_images = []
             for index, center in enumerate(centers):
-                zoom_images.append(render_view(self.snapshots.load(self.root_artifact),
+                zoom_images.append(render_view(self.snapshots.load(self.root_artifact), visual_dir /
                                                f"{self.id}-{parent.id}-before-zoom{index}", "side",
                                                size=480, center=tuple(center), radius=radius))
                 if self.root_artifact != parent.artifact:
-                    zoom_images.append(render_view(parent_mesh,
+                    zoom_images.append(render_view(parent_mesh, visual_dir /
                                                    f"{self.id}-{parent.id}-after-zoom{index}", "side",
                                                    size=480, center=tuple(center), radius=radius))
                 labels += ["before zoom site " + str(index)] + (["after zoom site " + str(index)]
