@@ -1577,13 +1577,21 @@ class RepairRun:
         if not review.get("looks_correct", True):
             self.visual_failures.add(node.artifact)
             issues = review.get("issues", [])
-            diff = {"status": "unavailable"}
+            diff = {"last_step": {"status": "unavailable"},
+                    "vs_original": {"status": "unavailable"}}
             try:
+                node_mesh = self.snapshots.load(node.artifact)
                 predecessor = self.predecessor_artifact(node)
                 if predecessor and predecessor != node.artifact:
-                    diff = changed_face_regions(self.snapshots.load(predecessor),
-                                                self.snapshots.load(node.artifact))
-                    diff["predecessor_artifact"] = predecessor
+                    last_step = changed_face_regions(self.snapshots.load(predecessor), node_mesh,
+                                                     max_face_ids=4)
+                    last_step["predecessor_artifact"] = predecessor
+                    diff["last_step"] = last_step
+                if self.root_artifact and self.root_artifact != node.artifact:
+                    original = changed_face_regions(self.snapshots.load(self.root_artifact), node_mesh,
+                                                    max_face_ids=4)
+                    original["predecessor_artifact"] = self.root_artifact
+                    diff["vs_original"] = original
             except Exception as exc:
                 diff = {"status": "error", "error": type(exc).__name__}
             reason = ("A visual review of this otherwise acceptable result rejected it: "
@@ -1593,8 +1601,11 @@ class RepairRun:
                 "labels": review.get("labels", []), "images": review.get("images", []),
                 "issues": [str(item) for item in issues],
                 "note": "These are the images that rejected the result. feedback.visual_evidence "
-                        "lists the faces added and removed between the predecessor snapshot and this "
-                        "result (face_ids, centroids, normals, area, region clusters); scope a source "
+                        "has two face-level diffs: last_step (predecessor snapshot to this result) and "
+                        "vs_original (the run's original input to this result), each with region "
+                        "clusters, up to 4 face_ids per region, centroids, normals and areas. A visual "
+                        "artifact may have been added by an earlier step, so use vs_original to pick "
+                        "the region and inspect_regions with at most 4 face_ids, then scope the source "
                         "tool to exactly those faces or state the measured blocker.",
             }
             self.visual_gate_observations[node.artifact] = observation
