@@ -601,6 +601,22 @@ class ChatPlanner(ChatModel):
             # reason/diagnosis (or even actions) is still a well-formed request.
             # The previous whole-object schema rejected those and cost the planner
             # a model call for a reply that was perfectly clear.
+            if isinstance(plan['inspect'], dict):
+                inspect = dict(plan['inspect'])
+                pixel = inspect.get("pixel")
+                if isinstance(pixel, dict):
+                    inspect["pixel"] = [pixel.get("x"), pixel.get("y")]
+                if isinstance(inspect.get("pixel"), list) and all(
+                        isinstance(item, (int, float)) and not isinstance(item, bool) for item in inspect["pixel"]):
+                    inspect["pixel"] = [int(item) for item in inspect["pixel"]]
+                if "rings" in inspect and inspect["rings"] not in (0, 1, 2):
+                    inspect.pop("rings", None)
+                if isinstance(inspect.get("image"), str):
+                    label = inspect["image"].strip().lower()
+                    label = label.replace(" view", "")
+                    label = " ".join(label.split())
+                    inspect["image"] = label
+                plan["inspect"] = inspect
             try:
                 request = InspectRegions.model_validate(plan['inspect'])
             except ValueError as exc:
@@ -611,6 +627,7 @@ class ChatPlanner(ChatModel):
                     f'with at most {MAX_INSPECTED_REGIONS} region ids, {{"visual_region":"V1"}}, '
                     'or one neighborhood selector (face_ids up to 64, edge, zone_id, or image+pixel)'
                     + (f'; {detail}' if detail else '')
+                    + f'; got {json.dumps(plan["inspect"])[:240]}'
                 ) from exc
             available = context.get('inspection_available')
             if available is None:

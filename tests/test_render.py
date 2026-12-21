@@ -78,6 +78,19 @@ class VisualReviewTests(unittest.TestCase):
         self.assertIsInstance(captured["messages"][1][1], str)
 
 
+class InspectNormalizationTests(unittest.TestCase):
+    def test_pixel_dict_and_float_coordinates_are_normalized(self):
+        from agents.planner import ChatPlanner, PlannerConfig
+        planner = ChatPlanner(PlannerConfig("http://localhost:1/v1", "vision-model", "test-key"))
+        planner.complete = lambda prompt, context, images=None: {
+            "inspect": {"image": "result zoom 0 view", "pixel": {"x": 293.0, "y": 252.0}, "rings": 7}}
+        actions, reason, diagnosis, request = planner._plan([], {"inspection_available": ["visual"]}, dual=True)
+        self.assertEqual(actions, [])
+        self.assertEqual(request.image, "result zoom 0")
+        self.assertEqual(request.pixel, [293, 252])
+        self.assertEqual(request.rings, 1)
+
+
 class PlannerVisualRequestTests(unittest.TestCase):
     def test_planner_passes_visual_images_to_the_model_call(self):
         from agents.planner import ChatPlanner
