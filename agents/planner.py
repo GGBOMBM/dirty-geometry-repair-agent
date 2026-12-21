@@ -321,6 +321,14 @@ Use that evidence to scope the source tool that replaces or removes exactly the 
 geometry (a cap that intrudes into a porthole, a notch cut into a spar, a new crescent on
 rigging) instead of guessing from the renders; the rejected result is already watertight,
 so the tool must keep it so.
+When a visual diff shows an added result region and a removed original region that are
+the same piece of surface (equal region sizes and matching boundary edges), you may ask
+the controller to swap the original faces back with one request:
+{"restore":{"current_region":"V3","original_region":"V7"}}. It deletes the current
+region's faces, adds the original region's faces and welds shared vertices by coordinate;
+the new snapshot is recorded and measured like any trial. Original input seams can
+return as non-manifold edges after the swap, so inspect the result and follow up with the
+seam/cleanup tools if the measurement shows them.
 If the remaining problem may be a shape problem that counts and text evidence miss
 (a gap that stays open, a thin feature whose sides were only sewn together, a
 missing patch, a wrongly folded surface), ask for a visual look:
@@ -587,6 +595,13 @@ class InspectRegions(BaseModel):
         return json.dumps(selection, sort_keys=True)
 
 
+class RestoreRequest(BaseModel):
+    """Swap an original surface region back into the result (visual diff regions)."""
+    model_config = ConfigDict(strict=True, extra='forbid')
+    current_region: Annotated[str, StringConstraints(pattern=r'^V[1-9]\d{0,2}$')]
+    original_region: Annotated[str, StringConstraints(pattern=r'^V[1-9]\d{0,2}$')]
+
+
 class ChatPlanner(ChatModel):
     def _plan(self, candidates: list[str], context: dict, *, dual: bool):
         descriptions = {**TOOL_DESCRIPTIONS, **context.get("extension_tools", {})}
@@ -648,6 +663,16 @@ class ChatPlanner(ChatModel):
             if request.cache_key() in context.get('observed_requests', ()):
                 raise PlannerError("model returned an invalid inspection request: this evidence is already supplied; "
                                    "use it to propose a trial or identify a different missing measurement")
+            return [], '', '', request
+        if dual and 'restore' in plan:
+            try:
+                request = RestoreRequest.model_validate(plan['restore'])
+            except ValueError as exc:
+                raise PlannerError(
+                    'model returned an invalid restore request: expected '
+                    '{"restore":{"current_region":"V3","original_region":"V7"}}'
+                    + f'; {str(exc)[:240]}'
+                    + f'; got {json.dumps(plan["restore"])[:200]}') from exc
             return [], '', '', request
         try:
             if not dual:

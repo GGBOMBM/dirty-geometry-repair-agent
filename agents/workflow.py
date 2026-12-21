@@ -33,6 +33,7 @@ from geometry.root_cause import root_cause_summary
 from geometry.surface_patches import patch_evidence
 from geometry.tetgen import run_tetgen
 from geometry.thin_shell import thin_shell_evidence
+from geometry.transplant import transplant_regions
 from mcp_servers.extensions import (
     MAX_STEPS,
     MAX_TOLERANCE,
@@ -71,7 +72,7 @@ from .extensions import (
     released_entry,
 )
 from .observations import inspect_snapshot
-from .planner import ChatPlanner, InspectRegions, PlannerError
+from .planner import ChatPlanner, InspectRegions, PlannerError, RestoreRequest
 from .usage import ACTIVE_USAGE, ModelUsage
 
 FEEDBACK_BUDGET_BYTES = 24_000
@@ -157,6 +158,7 @@ class SearchState(TypedDict, total=False):
     dispatch_reason: str
     result_node: Node | None
     inspection_request: InspectRegions | None
+    restore_request: object | None
     observations: list[dict]
     economy_route: str
     resume_branches: list[Node]
@@ -1357,6 +1359,8 @@ class RepairRun:
                     await asyncio.sleep(0.5)
             if isinstance(proposal, InspectRegions):
                 return {'inspection_request': proposal, 'pending_actions': []}
+            if isinstance(proposal, RestoreRequest):
+                return {'restore_request': proposal, 'pending_actions': []}
             if proposal is None:
                 d = parent.diagnostics
                 if (not actions and parent.artifact not in self.visual_inspections
@@ -1838,6 +1842,80 @@ class RepairRun:
             return {"result_node": None}
         return {"result_node": await self.step(state["parent"], action, "dual_agent")}
 
+    async def restore_source(self, state: SearchState) -> SearchState:
+        """Replace a result region with the same original region (visual diff V ids)."""
+        parent, request = state["parent"], state["restore_request"]
+        regions = self.visual_regions.get(parent.artifact, {})
+        current_region = regions.get(request.current_region)
+        original_region = regions.get(request.original_region)
+        problem = None
+        if current_region is None or original_region is None:
+            problem = "unknown visual region id for this snapshot"
+        elif current_region.get("side") != "added" or current_region.get("mesh") != "current":
+            problem = (f"{request.current_region} is not an added region of the result; "
+                       "restore needs a current added region")
+        elif original_region.get("side") != "removed" or original_region.get("mesh") != "original":
+            problem = (f"{request.original_region} is not a removed region of the original; "
+                       "restore needs an original removed region")
+        if problem is not None:
+            feedback = {"snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
+                        "status": "restore_rejected", "reason": problem,
+                        "current_region": request.current_region,
+                        "original_region": request.original_region}
+            self.feedback.append(feedback)
+            self.journal.agent_event(self.id, parent.id, "executor_feedback", feedback)
+            return {"restore_request": None, "pending_actions": []}
+        action = f"restore_source_region:{request.current_region}<-{request.original_region}"
+        key = (parent.artifact, action)
+        frontier = state["frontier"].copy()
+        best = state["best"]
+        if key in self.attempts or len(self.attempts) >= self.budget:
+            return {"restore_request": None, "pending_actions": []}
+        self.attempts[key] = None
+        try:
+            current_mesh = self.snapshots.load(parent.artifact)
+            original_mesh = self.snapshots.load(self.root_artifact)
+            mesh, stats = transplant_regions(current_mesh, original_mesh,
+                                             current_region["face_ids"], original_region["face_ids"])
+            artifact = self.snapshots.save(mesh)
+            step = {"name": "restore_source_region", "version": "restore-v1",
+                    "restore": {"current_region": request.current_region,
+                                "original_region": request.original_region}}
+            trace = [*parent.trace, step]
+            node = self.record(parent.id, artifact, "restore_source_region", "visual_restore", trace,
+                               depth=parent.depth + 1, trace_step=step, restore=stats)
+        except Exception as exc:
+            self.attempts[key] = None
+            feedback = {"snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
+                        "status": "restore_failed", "reason": f"{type(exc).__name__}: {str(exc)[:300]}",
+                        "current_region": request.current_region,
+                        "original_region": request.original_region}
+            self.feedback.append(feedback)
+            self.journal.agent_event(self.id, parent.id, "executor_feedback", feedback)
+            return {"restore_request": None, "pending_actions": []}
+        self.attempts[key] = node
+        feedback = {
+            "snapshot_node": parent.id, "snapshot_artifact": parent.artifact,
+            "action": "restore_source_region", "status": "restored",
+            "current_region": request.current_region, "original_region": request.original_region,
+            "restore": stats, "before": parent.diagnostics.report(),
+            "after": node.diagnostics.report(), "achieved_tier": node.tier,
+            "measured_changes": {name: getattr(node.diagnostics, name) - getattr(parent.diagnostics, name)
+                                 for name in ("vertices", "faces", "degenerate_faces", "duplicate_faces",
+                                              "open_edges", "reversed_edges", "nonmanifold_edges",
+                                              "self_intersections", "nonmanifold_vertices")},
+        }
+        self.feedback.append(feedback)
+        self.journal.agent_event(self.id, parent.id, "executor_feedback", feedback)
+        if self.acceptable(node) and await self.visual_gate(node):
+            return {"winner": node, "restore_request": None, "pending_actions": []}
+        rank = self.priority(node)
+        heapq.heappush(frontier, (self.frontier_priority(node), node.id, node))
+        if rank < self.priority(best):
+            best = node
+        heapq.heappush(frontier, (self.frontier_priority(parent), parent.id, parent))
+        return {"frontier": frontier, "best": best, "restore_request": None, "pending_actions": []}
+
     async def return_feedback(self, state: SearchState) -> SearchState:
         parent, action, result = state["parent"], state["dispatched_action"], state["result_node"]
         detail = None
@@ -2003,14 +2081,19 @@ class RepairRun:
         if self.dual_agents:
             graph.add_node('observe_plan', self.observe_plan)
             graph.add_edge('observe_plan', 'plan_snapshot')
+            graph.add_node('restore_source', self.restore_source)
+            graph.add_conditional_edges(
+                'restore_source', lambda state: END if "winner" in state else 'select_snapshot',
+                [END, 'select_snapshot'])
             graph.add_node("dispatch_plan", self.dispatch_plan)
             graph.add_node("execute_dispatch", self.execute_dispatch)
             graph.add_node("return_feedback", self.return_feedback)
             graph.add_conditional_edges(
                 "plan_snapshot", lambda state: (END if state.get("halt") else
                                                 'observe_plan' if state.get('inspection_request') else
+                                                'restore_source' if state.get('restore_request') else
                                                 'dispatch_plan' if state['pending_actions'] else 'select_snapshot'),
-                [END, 'observe_plan', 'dispatch_plan', 'select_snapshot'],
+                [END, 'observe_plan', 'restore_source', 'dispatch_plan', 'select_snapshot'],
             )
             graph.add_conditional_edges(
                 "dispatch_plan",
