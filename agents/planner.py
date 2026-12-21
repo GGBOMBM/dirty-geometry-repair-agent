@@ -305,6 +305,12 @@ retriangulation within the observed patch.
 Explain how the scope and independent measurements justify the proposed edit.
 If you need region-level evidence before choosing a repair, use the supplied
 read-only ReAct action and wait for its observation: {"inspect":{"kind":"intersection"}}.
+If a visual review rejected a result (feedback.visual_evidence), it names the faces added
+and removed between the predecessor snapshot and the rejected result, clustered into
+regions with centroids, normals and areas. Use those face_ids to scope the source tool
+that removes or replaces exactly those faces (for example a cap that intrudes into a
+porthole, a notch cut into a spar, a new crescent on rigging), rather than guessing from
+the renders; the rejected result is already watertight, so the tool must keep it so.
 If the remaining problem may be a shape problem that counts and text evidence miss
 (a gap that stays open, a thin feature whose sides were only sewn together, a
 missing patch, a wrongly folded surface), ask for a visual look:

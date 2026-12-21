@@ -17,6 +17,7 @@ from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from geometry.diff import changed_face_regions
 from geometry.fidelity import (
     DEFAULT_TOLERANCE,
     DROPPED_SHELL_AREA_LIMIT,
@@ -274,6 +275,8 @@ class RepairRun:
         self.visual_review = visual_review
         self.visual_verdicts: dict[str, dict] = {}
         self.visual_failures: set[str] = set()
+        self.visual_gate_observations: dict[str, dict] = {}
+        self.resume_origin = None
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
         self.native_registry = {name: (tool, tool.version) for name, tool in self.native_tools.items()}
@@ -1218,6 +1221,9 @@ class RepairRun:
                 ]
             if self.economy_fallback is not None:
                 context['economy_result'] = self.economy_fallback
+            gate_observation = self.visual_gate_observations.get(parent.artifact)
+            if gate_observation is not None and not any(item.get("visual_gate") for item in observations):
+                observations = [*observations, gate_observation]
             if observations:
                 context['observations'] = observations
                 visual_images = [path for item in observations for path in (item.get("images") or [])]
@@ -1511,6 +1517,18 @@ class RepairRun:
                     return centers, radius
         return centers, radius
 
+    def predecessor_artifact(self, node: Node) -> str | None:
+        """Artifact this node was produced from (its own parent, or the resumed node's parent)."""
+        db = self.journal.db
+        row = db.execute("SELECT parent FROM nodes WHERE id=?", (node.id,)).fetchone()
+        if (not row or row[0] is None) and self.resume_origin is not None:
+            row = db.execute("SELECT parent FROM nodes WHERE id=?", (self.resume_origin[1],)).fetchone()
+        if row and row[0] is not None:
+            parent = db.execute("SELECT artifact FROM nodes WHERE id=?", (row[0],)).fetchone()
+            if parent:
+                return parent[0]
+        return None
+
     async def visual_gate(self, node: Node) -> bool:
         """Review an otherwise acceptable result before it can become the winner."""
         if not self.visual_review or self.model_planner is None:
@@ -1559,13 +1577,33 @@ class RepairRun:
         if not review.get("looks_correct", True):
             self.visual_failures.add(node.artifact)
             issues = review.get("issues", [])
+            diff = {"status": "unavailable"}
+            try:
+                predecessor = self.predecessor_artifact(node)
+                if predecessor and predecessor != node.artifact:
+                    diff = changed_face_regions(self.snapshots.load(predecessor),
+                                                self.snapshots.load(node.artifact))
+                    diff["predecessor_artifact"] = predecessor
+            except Exception as exc:
+                diff = {"status": "error", "error": type(exc).__name__}
+            reason = ("A visual review of this otherwise acceptable result rejected it: "
+                      + "; ".join(str(item) for item in issues))
+            observation = {
+                "tool": "visual", "visual_gate": True,
+                "labels": review.get("labels", []), "images": review.get("images", []),
+                "issues": [str(item) for item in issues],
+                "note": "These are the images that rejected the result. feedback.visual_evidence "
+                        "lists the faces added and removed between the predecessor snapshot and this "
+                        "result (face_ids, centroids, normals, area, region clusters); scope a source "
+                        "tool to exactly those faces or state the measured blocker.",
+            }
+            self.visual_gate_observations[node.artifact] = observation
             self.feedback.append({
                 "snapshot_node": node.id, "snapshot_artifact": node.artifact,
                 "status": "visual_review_failed", "issues": issues,
-                "reason": "A visual review of this otherwise acceptable result rejected it: "
-                          + "; ".join(str(item) for item in issues)})
+                "visual_evidence": diff, "reason": reason})
             self.journal.agent_event(self.id, node.id, "visual_review",
-                                     {"status": "failed", **review})
+                                     {"status": "failed", **review, "visual_evidence": diff})
             return False
         self.journal.agent_event(self.id, node.id, "visual_review", {"status": "passed", **review})
         return True
@@ -1887,6 +1925,7 @@ class RepairRun:
     async def search(self, artifact: str, source: str, origin=None, *,
                      tool_trial: dict | None = None, restore_branches: bool = False) -> tuple[Node | None, Node]:
         self.tool_trial = tool_trial
+        self.resume_origin = origin
         self.seed_attempts(origin, artifact)
         self.root_artifact = self.journal.original_artifact(origin[0]) if origin is not None else artifact
         if not (self.snapshots.root / f"{self.root_artifact}.npz").is_file():
