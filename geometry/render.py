@@ -1,10 +1,9 @@
 """Small dependency-free software renderer for visual review of a repair.
 
 Orthographic shaded views written as PNG (grayscale, z-buffer).  No PIL / OpenGL /
-matplotlib is required: Pillow is not part of the minimal environment, so the PNG
-is written directly with ``zlib`` and ``struct``.  The planner can attach the PNGs
-to a multimodal message to check a repair visually (holes still open, parts lost,
-surfaces folded the wrong way).
+matplotlib is required: the PNG is written directly with ``zlib`` and ``struct``.
+``render_face_buffer`` returns the aligned per-pixel face ID and depth buffers so a
+reviewer can map a pixel of a rendered view back to the face that is visible there.
 """
 
 from __future__ import annotations
@@ -33,17 +32,15 @@ def _write_png(path: Path, gray: np.ndarray) -> None:
                      + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
 
 
-def render_view(mesh: Mesh, path: Path, view: str = "side", *, size: int = 640,
-                center: tuple[float, float, float] | None = None,
-                radius: float | None = None,
-                light: tuple[float, float, float] = (0.3, -0.5, 0.8)) -> Path:
-    """Render one shaded orthographic view (or a zoomed window) to ``path``."""
+def _rasterize(mesh: Mesh, view: str, size: int, center, radius, light):
     horizontal, vertical, depth_axis = VIEWS[view]
     points = mesh.points.astype(np.float64)
     faces = mesh.faces.astype(np.int64)
+    image = np.full((size, size), 255, dtype=np.uint8)
+    face_buffer = np.full((size, size), -1, dtype=np.int32)
+    depth_buffer = np.full((size, size), np.inf)
     if not len(faces):
-        _write_png(Path(path), np.full((size, size), 255, dtype=np.uint8))
-        return Path(path)
+        return image, face_buffer, depth_buffer
     triangles = points[faces]
     normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
     lengths = np.linalg.norm(normals, axis=1)
@@ -61,19 +58,11 @@ def render_view(mesh: Mesh, path: Path, view: str = "side", *, size: int = 640,
     u = (points[:, horizontal] - low[horizontal]) / span * (size - 30) + 15
     v = (points[:, vertical] - low[vertical]) / span * (size - 30) + 15
     depth = points[:, depth_axis]
-    image = np.full((size, size), 255, dtype=np.uint8)
-    zbuffer = np.full((size, size), np.inf)
-
-    def inside_window(triangle_ids: np.ndarray) -> np.ndarray:
-        triangle_u = u[faces[triangle_ids]]
-        triangle_v = v[faces[triangle_ids]]
-        return ((triangle_u.max(axis=1) >= 0) & (triangle_u.min(axis=1) < size)
-                & (triangle_v.max(axis=1) >= 0) & (triangle_v.min(axis=1) < size))
-
-    visible = inside_window(np.arange(len(faces)))
+    window = ((u[faces].max(axis=1) >= 0) & (u[faces].min(axis=1) < size)
+              & (v[faces].max(axis=1) >= 0) & (v[faces].min(axis=1) < size))
     face_order = np.argsort(-(depth[faces].mean(axis=1)))
     for face in face_order:
-        if not visible[face]:
+        if not window[face]:
             continue
         a, b, c = faces[face]
         x0, x1, x2 = u[a], u[b], u[c]
@@ -96,21 +85,42 @@ def render_view(mesh: Mesh, path: Path, view: str = "side", *, size: int = 640,
         if not inside.any():
             continue
         z = w0 * depth[a] + w1 * depth[b] + w2 * depth[c]
-        sub = zbuffer[min_y:max_y + 1, min_x:max_x + 1]
-        closer = inside & (z < sub)
+        sub_depth = depth_buffer[min_y:max_y + 1, min_x:max_x + 1]
+        closer = inside & (z < sub_depth)
         if closer.any():
-            sub[closer] = z[closer]
+            sub_depth[closer] = z[closer]
             image[min_y:max_y + 1, min_x:max_x + 1][closer] = np.uint8(255 * (1 - shade[face]) * 0.9 + 25)
+            face_buffer[min_y:max_y + 1, min_x:max_x + 1][closer] = int(face)
+    return image, face_buffer, depth_buffer
+
+
+def render_view(mesh: Mesh, path: Path, view: str = "side", *, size: int = 640,
+                center: tuple[float, float, float] | None = None,
+                radius: float | None = None,
+                light: tuple[float, float, float] = (0.3, -0.5, 0.8)) -> Path:
+    """Render one shaded orthographic view (or a zoomed window) to ``path``."""
+    image, _, _ = _rasterize(mesh, view, size, center, radius, light)
     _write_png(Path(path), image)
     return Path(path)
 
 
+def render_face_buffer(mesh: Mesh, view: str = "side", *, size: int = 480,
+                       center: tuple[float, float, float] | None = None,
+                       radius: float | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel visible face ID (``-1`` for background) and depth, same framing as render_view."""
+    _, face_buffer, depth_buffer = _rasterize(mesh, view, size, center, radius, (0.3, -0.5, 0.8))
+    return face_buffer, depth_buffer
+
+
 def render_views(mesh: Mesh, out_dir: Path, prefix: str, *, views: tuple[str, ...] = ("side", "front", "top"),
-                 size: int = 640) -> list[Path]:
+                 size: int = 640,
+                 center: tuple[float, float, float] | None = None,
+                 radius: float | None = None) -> list[Path]:
     """Render the requested full-model views into ``out_dir`` and return their paths."""
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    return [render_view(mesh, out_dir / f"{prefix}-{view}.png", view, size=size) for view in views]
+    return [render_view(mesh, out_dir / f"{prefix}-{view}.png", view, size=size,
+                        center=center, radius=radius) for view in views]
 
 
 def main(argv: list[str] | None = None) -> int:

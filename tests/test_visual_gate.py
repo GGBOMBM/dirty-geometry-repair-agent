@@ -119,5 +119,56 @@ class VisualRegionInspectionTests(unittest.TestCase):
         self.assertEqual(len(request.face_ids), 64)
 
 
+class PixelProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        self.snapshots = Snapshots(Path(self.directory.name) / "objects")
+
+    def test_pixel_probe_resolves_result_and_original_visible_faces(self):
+        import numpy as np
+
+        from agents.planner import InspectRegions
+        from geometry.render import render_face_buffer
+
+        engine = RepairRun(Journal(self.db), self.snapshots, 2, 1, 5, "tetgen")
+        root = self.snapshots.save(Mesh(*TETRA))
+        current = self.snapshots.save(Mesh(*TETRA))
+        engine.root_artifact = root
+        node = engine.record(None, current, None, "input", [])
+        mesh = self.snapshots.load(current)
+        low, high = mesh.points.min(axis=0), mesh.points.max(axis=0)
+        center = [float(c) for c in (low + high) / 2]
+        radius = float(np.ptp(mesh.points, axis=0).max()) / 2
+        engine.visual_views[node.artifact] = {
+            "result side": {"artifact": current, "view": "side", "center": center, "radius": radius, "size": 64},
+            "original side": {"artifact": root, "view": "side", "center": center, "radius": radius, "size": 64},
+        }
+        face_buffer, _ = render_face_buffer(mesh, "side", size=64, center=tuple(center), radius=radius)
+        ys, xs = np.nonzero(face_buffer >= 0)
+        x, y = int(xs[0]), int(ys[0])
+        request = InspectRegions.model_validate({"image": "result side", "pixel": [x, y]})
+        state = {"parent": node, "inspection_request": request, "observations": []}
+        result = asyncio.run(engine.observe_plan(state))
+        observation = result["observations"][-1]
+        self.assertEqual(observation["tool"], "pixel_probe")
+        self.assertEqual(observation["probes"]["result side"]["face_id"], int(face_buffer[y, x]))
+        self.assertIn("face", observation["probes"]["result side"])
+        self.assertIn("original side", observation["probes"])
+        self.assertEqual(observation["probes"]["original side"]["face_id"],
+                         int(face_buffer[y, x]))
+
+    def test_pixel_requires_an_image_and_cannot_mix_selectors(self):
+        from pydantic import ValidationError
+
+        from agents.planner import InspectRegions
+        for bad in ({"pixel": [1, 2]}, {"image": "result side"}, {"image": "result side", "pixel": [1, 2],
+                                                                     "face_ids": [0]}, {"image": "nope", "pixel": [1, 2]}):
+            with self.assertRaises(ValidationError):
+                InspectRegions.model_validate(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

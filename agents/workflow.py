@@ -277,6 +277,7 @@ class RepairRun:
         self.visual_failures: set[str] = set()
         self.visual_gate_observations: dict[str, dict] = {}
         self.visual_regions: dict[str, dict[str, dict]] = {}
+        self.visual_views: dict[str, dict[str, dict]] = {}
         self.resume_origin = None
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
@@ -1546,22 +1547,39 @@ class RepairRun:
             visual_dir = Path(self.snapshots.root).parent / "visual"
             root_mesh = self.snapshots.load(self.root_artifact)
             node_mesh = self.snapshots.load(node.artifact)
-            views = render_views(root_mesh, visual_dir, f"{self.id}-{node.id}-root", size=480)
-            views += render_views(node_mesh, visual_dir, f"{self.id}-{node.id}-result", size=480)
+            low = root_mesh.points.min(axis=0)
+            high = root_mesh.points.max(axis=0)
+            window_center = [float(c) for c in (low + high) * 0.5]
+            span = max(float(np.ptp(root_mesh.points, axis=0).max()), 1e-300)
+            window_radius = span / 2.0
+            views = render_views(root_mesh, visual_dir, f"{self.id}-{node.id}-root", size=480,
+                                 center=tuple(window_center), radius=window_radius)
+            views += render_views(node_mesh, visual_dir, f"{self.id}-{node.id}-result", size=480,
+                                  center=tuple(window_center), radius=window_radius)
             labels = ["original side", "original front", "original top",
                       "result side", "result front", "result top"]
             images = [str(path) for path in views]
-            span = max(float(np.ptp(root_mesh.points, axis=0).max()), 1e-300)
+            mapping = {}
+            for view in ("side", "front", "top"):
+                mapping[f"original {view}"] = {"artifact": self.root_artifact, "view": view,
+                                               "center": window_center, "radius": window_radius, "size": 480}
+                mapping[f"result {view}"] = {"artifact": node.artifact, "view": view,
+                                             "center": window_center, "radius": window_radius, "size": 480}
             centers, radius = self.changed_centers(root_mesh, node_mesh, span)
             if not centers:
                 centers, radius = self.visual_closeups(
                     node_mesh, self.intersection_pairs.get(node.artifact, []), span)
             for index, center in enumerate(centers):
-                for tag, mesh in (("original", root_mesh), ("result", node_mesh)):
+                for tag, mesh, artifact in (("original", root_mesh, self.root_artifact),
+                                            ("result", node_mesh, node.artifact)):
                     path = render_view(mesh, visual_dir / f"{self.id}-{node.id}-{tag}-zoom{index}", "side",
                                        size=480, center=tuple(center), radius=radius)
                     images.append(str(path))
                     labels.append(f"{tag} zoom {index}")
+                    mapping[f"{tag} zoom {index}"] = {"artifact": artifact, "view": "side",
+                                                      "center": [float(c) for c in center],
+                                                      "radius": float(radius), "size": 480}
+            self.visual_views[node.artifact] = mapping
             question = (
                 "Compare the original views with the result views, including the closeups of the changed "
                 "regions. A repair must fix the defect on the same object: a gap or hole that was missing should "
@@ -1649,6 +1667,51 @@ class RepairRun:
     async def observe_plan(self, state: SearchState) -> SearchState:
         parent = state["parent"]
         request = state["inspection_request"]
+        if request.image is not None and request.pixel is not None:
+            import numpy as np
+
+            from geometry.localize import face_normals
+            from geometry.render import render_face_buffer
+            x, y = request.pixel
+            probes = {}
+            counterpart = request.image
+            for first, second in (("original", "result"), ("result", "original"),
+                                  ("before", "after"), ("after", "before")):
+                if counterpart.startswith(first + " "):
+                    counterpart = second + counterpart[len(first):]
+                    break
+            for label in dict.fromkeys((request.image, counterpart)):
+                info = self.visual_views.get(parent.artifact, {}).get(label)
+                if info is None:
+                    probes[label] = {"error": "image label is not available on this snapshot"}
+                    continue
+                size = int(info["size"])
+                center = tuple(info["center"]) if info.get("center") is not None else None
+                mesh = self.snapshots.load(info["artifact"])
+                face_buffer, depth_buffer = render_face_buffer(
+                    mesh, info["view"], size=size, center=center, radius=info.get("radius"))
+                if not (0 <= x < size and 0 <= y < size):
+                    probes[label] = {"error": "pixel outside the image"}
+                    continue
+                face_id = int(face_buffer[y, x])
+                window = np.unique(face_buffer[max(0, y - 1):y + 2, max(0, x - 1):x + 2])
+                probe = {"artifact": info["artifact"], "view": info["view"],
+                         "face_id": face_id,
+                         "window_face_ids": [int(item) for item in window if item >= 0],
+                         "depth": round(float(depth_buffer[y, x]), 8) if face_id >= 0 else None}
+                if face_id >= 0:
+                    probe["face"] = {
+                        "vertex_ids": [int(v) for v in mesh.faces[face_id]],
+                        "points": [[round(float(c), 8) for c in point]
+                                   for point in mesh.points[mesh.faces[face_id]]],
+                        "normal": [round(float(c), 6) for c in face_normals(mesh.points, mesh.faces)[face_id]],
+                    }
+                probes[label] = probe
+            observation = {"tool": "pixel_probe", "image": request.image, "pixel": [x, y],
+                           "probes": probes}
+            self.journal.agent_event(self.id, parent.id, "planner_observation", observation)
+            return {'observations': [*state.get('observations', []), observation],
+                    'inspection_request': None}
         if request.visual_region:
             from geometry.diff import region_evidence
             region = self.visual_regions.get(parent.artifact, {}).get(request.visual_region)

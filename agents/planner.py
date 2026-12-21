@@ -313,10 +313,14 @@ been introduced by an earlier step, so use vs_original when last_step is tiny. I
 whole region with {"inspect":{"visual_region":"V1","rings":0}} - added regions are read
 from the result, removed regions from the original (or predecessor) surface, so the
 observation returns the actual faces, normals and adjacency; seed inspections accept up
-to 64 face_ids per request. Use that evidence to scope the source tool that replaces or
-removes exactly the offending geometry (a cap that intrudes into a porthole, a notch cut
-into a spar, a new crescent on rigging) instead of guessing from the renders; the
-rejected result is already watertight, so the tool must keep it so.
+to 64 face_ids per request. If the review names a pixel and an image label (for example
+"result zoom 0" at [295, 245]), resolve the visible face directly with
+{"inspect":{"image":"result zoom 0","pixel":[295,245]}}; the paired label ("original zoom
+0") shows the original surface at the same pixel because both images share one window.
+Use that evidence to scope the source tool that replaces or removes exactly the offending
+geometry (a cap that intrudes into a porthole, a notch cut into a spar, a new crescent on
+rigging) instead of guessing from the renders; the rejected result is already watertight,
+so the tool must keep it so.
 If the remaining problem may be a shape problem that counts and text evidence miss
 (a gap that stays open, a thin feature whose sides were only sewn together, a
 missing patch, a wrongly folded surface), ask for a visual look:
@@ -550,6 +554,9 @@ class InspectRegions(BaseModel):
     edge: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=2)
     zone_id: Annotated[str, StringConstraints(pattern=r'^Z(?:0|[1-9]\d{0,2})$')] | None = None
     visual_region: Annotated[str, StringConstraints(pattern=r'^V[1-9]\d{0,2}$')] | None = None
+    image: Annotated[str, StringConstraints(
+        pattern=r'^(?:original|result|before|after) (?:side|front|top|zoom(?: site)? [0-9]{1,2})$')] | None = None
+    pixel: list[Annotated[int, Field(ge=0, le=2047)]] | None = Field(default=None, min_length=2, max_length=2)
     rings: int = Field(default=1, ge=0, le=2)
 
     @model_validator(mode="after")
@@ -558,9 +565,16 @@ class InspectRegions(BaseModel):
             raise ValueError("Select two distinct edge vertices or up to 64 seed faces")
         if self.zone_id and (self.edge or self.face_ids or self.visual_region):
             raise ValueError("Select one of a zone, a visual region, seed faces or an edge")
-        if self.visual_region and (self.edge or self.face_ids or self.kind or self.region_ids or self.offset):
+        if self.visual_region and (self.edge or self.face_ids or self.kind or self.region_ids or self.offset
+                                   or self.image or self.pixel):
             raise ValueError("A visual region cannot be combined with other selectors")
-        if (self.edge or self.face_ids or self.zone_id or self.visual_region) and (self.kind or self.region_ids or self.offset):
+        if (self.image is None) != (self.pixel is None):
+            raise ValueError("Give both image and pixel [x, y]")
+        if self.image and (self.edge or self.face_ids or self.zone_id or self.visual_region
+                           or self.kind or self.region_ids or self.offset):
+            raise ValueError("An image pixel cannot be combined with other selectors")
+        if (self.edge or self.face_ids or self.zone_id or self.visual_region or self.image) and (
+                self.kind or self.region_ids or self.offset):
             raise ValueError("Neighborhood selectors cannot be combined with region pagination")
         return self
 
@@ -593,8 +607,9 @@ class ChatPlanner(ChatModel):
                 detail = self._inspection_error_detail(exc)
                 raise PlannerError(
                     'model returned an invalid inspection request: expected '
-                    '{"inspect":{"kind":"..."}} or {"inspect":{"region_ids":["R1", ...]}} '
-                    f'with at most {MAX_INSPECTED_REGIONS} region ids, or one neighborhood selector'
+                    '{"inspect":{"kind":"..."}}, {"inspect":{"region_ids":["R1", ...]}} '
+                    f'with at most {MAX_INSPECTED_REGIONS} region ids, {"visual_region":"V1"}, '
+                    'or one neighborhood selector (face_ids up to 64, edge, zone_id, or image+pixel)'
                     + (f'; {detail}' if detail else '')
                 ) from exc
             available = context.get('inspection_available')
