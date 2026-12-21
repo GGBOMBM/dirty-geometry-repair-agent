@@ -89,7 +89,7 @@ class InspectionRequestTests(unittest.TestCase):
 
     def test_a_malformed_inspection_names_the_rejected_field(self):
         with self.assertRaises(PlannerError) as caught:
-            plan_request({"inspect": {"face_ids": [1, 2, 3, 4, 5]}})
+            plan_request({"inspect": {"face_ids": list(range(65))}})
         self.assertIn("face_ids:", str(caught.exception))
 
 
