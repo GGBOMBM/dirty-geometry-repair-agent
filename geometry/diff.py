@@ -63,11 +63,13 @@ def _clusters(mesh: Mesh, mask: np.ndarray, max_regions: int, max_face_ids: int)
             "mean_normal": [round(float(c), 6) for c in normals[members].mean(axis=0)],
         })
     regions.sort(key=lambda item: (-item["area"], -item["face_count"]))
+    for region in regions:
+        region["face_ids_truncated"] = region.get("face_count", 0) > len(region.get("face_ids", []))
     return regions[:max_regions]
 
 
 def changed_face_regions(before: Mesh, after: Mesh, *, max_regions: int = 4,
-                         max_face_ids: int = 12) -> dict:
+                         max_face_ids: int = 512) -> dict:
     """Report faces present only in ``after`` (added) or only in ``before`` (removed)."""
     span = max(float(np.ptp(before.points, axis=0).max()),
                float(np.ptp(after.points, axis=0).max()), 1e-300)

@@ -276,6 +276,7 @@ class RepairRun:
         self.visual_verdicts: dict[str, dict] = {}
         self.visual_failures: set[str] = set()
         self.visual_gate_observations: dict[str, dict] = {}
+        self.visual_regions: dict[str, dict[str, dict]] = {}
         self.resume_origin = None
         self.versions = tool_versions()
         self.native_tools = discover_native(native_dir, native_wsl, self.executor.native_timeout)
@@ -1198,7 +1199,8 @@ class RepairRun:
                 "tetgen_status": tetgen["status"] if tetgen else None,
                 "remaining_tool_calls": self.budget - len(self.attempts),
                 "remaining_model_calls": self.call_limit("planner") - self.model_calls,
-                "observations_left": max(0, 2 - len(observations)),
+                "observations_left": max(0, 8 - len(observations)
+                                         if parent.artifact in self.visual_regions else 2 - len(observations)),
                 "extension_proposals_left": max(0, self.extension_budget - self.extension_proposals),
                 "current_trace": [step["name"] for step in parent.trace],
                 "feedback": bounded_entries([*other[-4:], *related[-6:]], FEEDBACK_BUDGET_BYTES, 8),
@@ -1239,7 +1241,9 @@ class RepairRun:
                     context['observations'] = cached[-2:]
             if supplied := context.get('observations'):
                 context["observed_requests"] = [item["request_key"] for item in supplied if "request_key" in item]
-            if regions and len(observations) < 2 and self.model_calls + 1 < self.call_limit("planner"):
+            visual_rejected = parent.artifact in self.visual_regions
+            observation_limit = 8 if visual_rejected else 2
+            if (regions or visual_rejected) and len(observations) < observation_limit and self.model_calls + 1 < self.call_limit("planner"):
                 context['inspection_available'] = sorted(analysis.get("region_counts") or
                                                          {region['kind'] for region in regions})
                 if zones:
@@ -1579,19 +1583,43 @@ class RepairRun:
             issues = review.get("issues", [])
             diff = {"last_step": {"status": "unavailable"},
                     "vs_original": {"status": "unavailable"}}
+            region_map: dict[str, dict] = {}
+            public_regions = []
             try:
                 node_mesh = self.snapshots.load(node.artifact)
                 predecessor = self.predecessor_artifact(node)
+                raw = {}
                 if predecessor and predecessor != node.artifact:
-                    last_step = changed_face_regions(self.snapshots.load(predecessor), node_mesh,
-                                                     max_face_ids=4)
-                    last_step["predecessor_artifact"] = predecessor
-                    diff["last_step"] = last_step
+                    raw["last_step"] = changed_face_regions(self.snapshots.load(predecessor), node_mesh,
+                                                            max_face_ids=2000)
                 if self.root_artifact and self.root_artifact != node.artifact:
-                    original = changed_face_regions(self.snapshots.load(self.root_artifact), node_mesh,
-                                                    max_face_ids=4)
-                    original["predecessor_artifact"] = self.root_artifact
-                    diff["vs_original"] = original
+                    raw["vs_original"] = changed_face_regions(self.snapshots.load(self.root_artifact), node_mesh,
+                                                              max_face_ids=2000)
+                for diff_name, data in raw.items():
+                    entry = {"face_counts": data.get("face_counts"), "regions": []}
+                    for side in ("added", "removed"):
+                        mesh_kind = ("current" if side == "added" or diff_name == "last_step"
+                                     else "original")
+                        for region in data.get(f"{side}_regions", []):
+                            region_id = f"V{len(region_map) + 1}"
+                            face_ids = list(region.get("face_ids", []))
+                            region_map[region_id] = {
+                                "face_ids": face_ids, "mesh": mesh_kind,
+                                "predecessor": predecessor if mesh_kind == "predecessor" else None,
+                                "side": side, "diff": diff_name,
+                            }
+                            public = {"region_id": region_id, "diff": diff_name, "side": side,
+                                      "face_count": region.get("face_count"),
+                                      "face_ids_truncated": region.get("face_ids_truncated", False),
+                                      "sample_face_ids": face_ids[:4],
+                                      "area": region.get("area"), "centroid": region.get("centroid"),
+                                      "bbox_diagonal": region.get("bbox_diagonal"),
+                                      "mean_normal": region.get("mean_normal")}
+                            entry["regions"].append(public)
+                            public_regions.append(public)
+                    diff[diff_name] = entry
+                diff["regions"] = public_regions
+                self.visual_regions[node.artifact] = region_map
             except Exception as exc:
                 diff = {"status": "error", "error": type(exc).__name__}
             reason = ("A visual review of this otherwise acceptable result rejected it: "
@@ -1601,12 +1629,11 @@ class RepairRun:
                 "labels": review.get("labels", []), "images": review.get("images", []),
                 "issues": [str(item) for item in issues],
                 "note": "These are the images that rejected the result. feedback.visual_evidence "
-                        "has two face-level diffs: last_step (predecessor snapshot to this result) and "
-                        "vs_original (the run's original input to this result), each with region "
-                        "clusters, up to 4 face_ids per region, centroids, normals and areas. A visual "
-                        "artifact may have been added by an earlier step, so use vs_original to pick "
-                        "the region and inspect_regions with at most 4 face_ids, then scope the source "
-                        "tool to exactly those faces or state the measured blocker.",
+                        "has face-level diffs (last_step and vs_original). Inspect a whole region with "
+                        "{\"inspect\":{\"visual_region\":\"V1\",\"rings\":0}} (added regions come from "
+                        "the result, removed regions from the original or predecessor surface), or seed "
+                        "up to 64 face_ids; then scope the source tool to those faces or state the "
+                        "measured blocker.",
             }
             self.visual_gate_observations[node.artifact] = observation
             self.feedback.append({
@@ -1622,6 +1649,24 @@ class RepairRun:
     async def observe_plan(self, state: SearchState) -> SearchState:
         parent = state["parent"]
         request = state["inspection_request"]
+        if request.visual_region:
+            from geometry.neighborhood import neighborhood
+            region = self.visual_regions.get(parent.artifact, {}).get(request.visual_region)
+            if region is None:
+                observation = {"tool": "inspect_regions", "error": f"unknown visual region {request.visual_region}"}
+            else:
+                artifact = {"current": parent.artifact, "original": self.root_artifact,
+                            "predecessor": region.get("predecessor")}[region["mesh"]]
+                mesh = self.snapshots.load(artifact)
+                pairs = self.intersection_pairs.get(artifact, [])
+                patch = neighborhood(mesh, pairs, region["face_ids"], [], request.rings)
+                observation = {"tool": "inspect_regions", "visual_region": request.visual_region,
+                               "mesh": region["mesh"], "region": {key: value for key, value in region.items()
+                                                                  if key != "face_ids"},
+                               "neighborhood": patch}
+            self.journal.agent_event(self.id, parent.id, "planner_observation", observation)
+            return {'observations': [*state.get('observations', []), observation],
+                    'inspection_request': None}
         if (request.kind == "visual" and not (request.region_ids or request.face_ids
                                               or request.edge or request.zone_id or request.offset)):
             import numpy as np

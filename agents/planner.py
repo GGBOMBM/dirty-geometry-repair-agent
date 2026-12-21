@@ -305,15 +305,18 @@ retriangulation within the observed patch.
 Explain how the scope and independent measurements justify the proposed edit.
 If you need region-level evidence before choosing a repair, use the supplied
 read-only ReAct action and wait for its observation: {"inspect":{"kind":"intersection"}}.
-If a visual review rejected a result (feedback.visual_evidence), it carries two face-level
-diffs: last_step (predecessor snapshot to the rejected result) and vs_original (the run's
-original input to the result), each clustered into regions with up to 4 face_ids,
-centroids, normals and areas. A visual artifact can have been introduced by an earlier
-step, so use vs_original when last_step is tiny, and inspect_regions accepts at most 4
-face_ids per request. Use those faces to scope the source tool that removes or replaces
-exactly the offending geometry (a cap that intrudes into a porthole, a notch cut into a
-spar, a new crescent on rigging) rather than guessing from the renders; the rejected
-result is already watertight, so the tool must keep it so.
+If a visual review rejected a result (feedback.visual_evidence), it carries last_step
+(predecessor snapshot to the rejected result) and vs_original (the run's original input to
+the result), each with region clusters (region_id V1, V2, ..., side added/removed,
+face_count, area, centroid, mean_normal, sample_face_ids). A visual artifact can have
+been introduced by an earlier step, so use vs_original when last_step is tiny. Inspect a
+whole region with {"inspect":{"visual_region":"V1","rings":0}} - added regions are read
+from the result, removed regions from the original (or predecessor) surface, so the
+observation returns the actual faces, normals and adjacency; seed inspections accept up
+to 64 face_ids per request. Use that evidence to scope the source tool that replaces or
+removes exactly the offending geometry (a cap that intrudes into a porthole, a notch cut
+into a spar, a new crescent on rigging) instead of guessing from the renders; the
+rejected result is already watertight, so the tool must keep it so.
 If the remaining problem may be a shape problem that counts and text evidence miss
 (a gap that stays open, a thin feature whose sides were only sewn together, a
 missing patch, a wrongly folded surface), ask for a visual look:
@@ -535,6 +538,7 @@ RegionId = Annotated[str, StringConstraints(pattern=r'^R[1-9]\d{0,5}$')]
 # Regions returned by one observation. The planner picks ids from local_analysis;
 # the cap bounds the context, not how many regions exist.
 MAX_INSPECTED_REGIONS = 8
+MAX_SEED_FACES = 64
 
 
 class InspectRegions(BaseModel):
@@ -542,18 +546,21 @@ class InspectRegions(BaseModel):
     kind: str | None = None
     region_ids: list[RegionId] = Field(default_factory=list, max_length=MAX_INSPECTED_REGIONS)
     offset: int = Field(default=0, ge=0)
-    face_ids: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=4)
+    face_ids: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=MAX_SEED_FACES)
     edge: list[Annotated[int, Field(ge=0)]] = Field(default_factory=list, max_length=2)
     zone_id: Annotated[str, StringConstraints(pattern=r'^Z(?:0|[1-9]\d{0,2})$')] | None = None
+    visual_region: Annotated[str, StringConstraints(pattern=r'^V[1-9]\d{0,2}$')] | None = None
     rings: int = Field(default=1, ge=0, le=2)
 
     @model_validator(mode="after")
     def validate_selection(self):
         if self.edge and (len(self.edge) != 2 or self.edge[0] == self.edge[1] or self.face_ids):
-            raise ValueError("Select two distinct edge vertices or up to four seed faces")
-        if self.zone_id and (self.edge or self.face_ids):
-            raise ValueError("Select a zone, seed faces or an edge")
-        if (self.edge or self.face_ids or self.zone_id) and (self.kind or self.region_ids or self.offset):
+            raise ValueError("Select two distinct edge vertices or up to 64 seed faces")
+        if self.zone_id and (self.edge or self.face_ids or self.visual_region):
+            raise ValueError("Select one of a zone, a visual region, seed faces or an edge")
+        if self.visual_region and (self.edge or self.face_ids or self.kind or self.region_ids or self.offset):
+            raise ValueError("A visual region cannot be combined with other selectors")
+        if (self.edge or self.face_ids or self.zone_id or self.visual_region) and (self.kind or self.region_ids or self.offset):
             raise ValueError("Neighborhood selectors cannot be combined with region pagination")
         return self
 
@@ -561,7 +568,7 @@ class InspectRegions(BaseModel):
         selection = self.model_dump()
         for key in ("edge", "face_ids", "region_ids"):
             selection[key] = sorted(set(selection[key]))
-        if not (self.edge or self.face_ids or self.zone_id):
+        if not (self.edge or self.face_ids or self.zone_id or self.visual_region):
             selection.pop("rings")
         return json.dumps(selection, sort_keys=True)
 
