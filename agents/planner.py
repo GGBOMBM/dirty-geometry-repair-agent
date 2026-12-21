@@ -608,7 +608,7 @@ class ChatPlanner(ChatModel):
                 raise PlannerError(
                     'model returned an invalid inspection request: expected '
                     '{"inspect":{"kind":"..."}}, {"inspect":{"region_ids":["R1", ...]}} '
-                    f'with at most {MAX_INSPECTED_REGIONS} region ids, {"visual_region":"V1"}, '
+                    f'with at most {MAX_INSPECTED_REGIONS} region ids, {{"visual_region":"V1"}}, '
                     'or one neighborhood selector (face_ids up to 64, edge, zone_id, or image+pixel)'
                     + (f'; {detail}' if detail else '')
                 ) from exc
