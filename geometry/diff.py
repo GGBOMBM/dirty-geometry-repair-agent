@@ -87,3 +87,43 @@ def changed_face_regions(before: Mesh, after: Mesh, *, max_regions: int = 4,
         "added_regions": _clusters(after, added_mask, max_regions, max_face_ids),
         "removed_regions": _clusters(before, removed_mask, max_regions, max_face_ids),
     }
+
+
+def region_evidence(mesh: Mesh, face_ids, *, max_face_ids: int = 256,
+                    max_sample_faces: int = 4, max_boundary_edges: int = 16) -> dict:
+    """Compact description of one region: faces, boundary edges, neighbours, samples.
+
+    A whole visual-diff region can be much larger than the 48-face neighborhood limit,
+    so it is described directly instead of through the generic neighborhood tool.
+    """
+    ids = sorted({int(face) for face in face_ids})
+    region = set(ids)
+    normals = face_normals(mesh.points, mesh.faces)
+    triangles = mesh.points[mesh.faces[ids]] if ids else np.zeros((0, 3, 3))
+    areas = (0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0],
+                                           triangles[:, 2] - triangles[:, 0]), axis=1)
+             if ids else np.zeros(0))
+    boundary = []
+    outside: set[int] = set()
+    for (first, second), items in edges(mesh.faces).items():
+        inside = [face for face, _ in items if face in region]
+        if len(inside) == 1:
+            boundary.append([int(first), int(second)])
+        if inside and len(inside) < len(items):
+            outside.update(face for face, _ in items if face not in region)
+    samples = [{"face_id": face, "vertex_ids": [int(v) for v in mesh.faces[face]],
+                "points": [[round(float(c), 8) for c in point] for point in mesh.points[mesh.faces[face]]],
+                "normal": [round(float(c), 6) for c in normals[face]],
+                "area": round(float(area), 10)}
+               for face, area in zip(ids[:max_sample_faces], areas[:max_sample_faces], strict=True)]
+    return {
+        "face_count": len(ids),
+        "face_ids": ids[:max_face_ids],
+        "face_ids_truncated": len(ids) > max_face_ids,
+        "boundary_edge_count": len(boundary),
+        "boundary_edges": boundary[:max_boundary_edges],
+        "boundary_edges_truncated": len(boundary) > max_boundary_edges,
+        "adjacent_outside_face_count": len(outside),
+        "adjacent_outside_face_ids": sorted(outside)[:16],
+        "sample_faces": samples,
+    }

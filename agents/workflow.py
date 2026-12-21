@@ -1650,7 +1650,7 @@ class RepairRun:
         parent = state["parent"]
         request = state["inspection_request"]
         if request.visual_region:
-            from geometry.neighborhood import neighborhood
+            from geometry.diff import region_evidence
             region = self.visual_regions.get(parent.artifact, {}).get(request.visual_region)
             if region is None:
                 observation = {"tool": "inspect_regions", "error": f"unknown visual region {request.visual_region}"}
@@ -1658,12 +1658,11 @@ class RepairRun:
                 artifact = {"current": parent.artifact, "original": self.root_artifact,
                             "predecessor": region.get("predecessor")}[region["mesh"]]
                 mesh = self.snapshots.load(artifact)
-                pairs = self.intersection_pairs.get(artifact, [])
-                patch = neighborhood(mesh, pairs, region["face_ids"], [], request.rings)
+                evidence = region_evidence(mesh, region["face_ids"])
                 observation = {"tool": "inspect_regions", "visual_region": request.visual_region,
-                               "mesh": region["mesh"], "region": {key: value for key, value in region.items()
-                                                                  if key != "face_ids"},
-                               "neighborhood": patch}
+                               "mesh": region["mesh"],
+                               "region": {key: value for key, value in region.items() if key != "face_ids"},
+                               "evidence": evidence}
             self.journal.agent_event(self.id, parent.id, "planner_observation", observation)
             return {'observations': [*state.get('observations', []), observation],
                     'inspection_request': None}

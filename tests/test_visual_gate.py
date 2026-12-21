@@ -103,7 +103,8 @@ class VisualRegionInspectionTests(unittest.TestCase):
             observation = result["observations"][-1]
             self.assertEqual(observation["visual_region"], region_id)
             self.assertEqual(observation["mesh"], mesh_kind)
-            self.assertIn("neighborhood", observation)
+            self.assertIn("evidence", observation)
+            self.assertEqual(observation["evidence"]["face_count"], 2)
             self.assertEqual(result["inspection_request"], None)
 
     def test_visual_region_cannot_be_combined_with_other_selectors(self):
