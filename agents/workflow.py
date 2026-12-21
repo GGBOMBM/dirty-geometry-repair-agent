@@ -1598,8 +1598,8 @@ class RepairRun:
                 for diff_name, data in raw.items():
                     entry = {"face_counts": data.get("face_counts"), "regions": []}
                     for side in ("added", "removed"):
-                        mesh_kind = ("current" if side == "added" or diff_name == "last_step"
-                                     else "original")
+                        mesh_kind = ("current" if side == "added"
+                                     else ("predecessor" if diff_name == "last_step" else "original"))
                         for region in data.get(f"{side}_regions", []):
                             region_id = f"V{len(region_map) + 1}"
                             face_ids = list(region.get("face_ids", []))
